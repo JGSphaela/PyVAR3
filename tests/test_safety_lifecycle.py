@@ -761,3 +761,179 @@ def test_live_unt_discovery_beats_manual_slots_and_rejects_conflicts(tmp_path):
         assert inv_fb.slots[4].module_type == SMUModuleType.E5281B
     finally:
         b_fb.close()
+
+
+def test_canonical_visa_keys_aliases_and_legacy_markers(tmp_path):
+    import hashlib
+    from pathlib import Path
+
+    import pyvisa
+
+    from pyvar3.instruments.resource_id import canonicalize_resource_name
+    from pyvar3.instruments.safety import default_latch_dir
+
+    # 1. All equivalent VISA spellings canonicalize to the exact same key.
+    assert canonicalize_resource_name("GPIB::17") == "GPIB0::17::INSTR"
+    assert canonicalize_resource_name("gpib::17") == "GPIB0::17::INSTR"
+    assert canonicalize_resource_name("gpib0::17::instr") == "GPIB0::17::INSTR"
+    assert (
+        canonicalize_resource_name("tcpip::192.168.1.10::inst0::instr")
+        == canonicalize_resource_name("TCPIP0::192.168.1.10::INSTR")
+    )
+    assert canonicalize_resource_name("asrl1") == canonicalize_resource_name("ASRL1::INSTR")
+
+    # 2. ENERGIZED / fault marker persisted under long spelling blocks short & mixed-case!
+    latch_long = SafetyLatch("GPIB0::17::INSTR")
+    latch_long.mark_energized()
+    assert SafetyLatch("GPIB::17").state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SafetyLatch("gpib0::17::instr").assert_can_energize()
+    SafetyLatch("gpib::17").acknowledge_recovery("Verified GPIB0::17::INSTR outputs OFF")
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.SAFE
+
+    # 3. Legacy marker written under pre-canonicalization sha256("GPIB::17") filename still blocks!
+    legacy_digest = hashlib.sha256(b"GPIB::17").hexdigest()[:24]
+    legacy_dir: Path = default_latch_dir()
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = legacy_dir / f"{legacy_digest}.json"
+    legacy_file.write_text(
+        json.dumps(
+            {
+                "resource": "GPIB::17",
+                "normalized_resource": "GPIB::17",
+                "state": "UNKNOWN_OUTPUT_STATE",
+                "fault_reason": "Legacy pre-canonical shutdown failure",
+            }
+        ),
+        encoding="utf-8",
+    )
+    latch_canon = SafetyLatch("GPIB0::17::INSTR")
+    assert latch_canon.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    latch_canon.acknowledge_recovery("Cleared legacy short-spelling marker")
+    assert not legacy_file.exists()
+    assert latch_canon.state == SafetyState.SAFE
+
+    # 4. Cross-process exclusive lock blocks alternate VISA spellings!
+    ready_file = tmp_path / "canon_lock_ready.txt"
+    stop_file = tmp_path / "canon_lock_stop.txt"
+    holder_code = """
+import sys, time
+from pathlib import Path
+from pyvar3.instruments.session import VisaSessionOwner
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+res, ready, stop = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+emu = FlexInstrumentEmulator()
+with VisaSessionOwner(res, transport_factory=lambda _r, _t: MockVisaTransport(emu)):
+    ready.write_text("LOCKED", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not stop.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            holder_code,
+            "GPIB0::17::INSTR",
+            str(ready_file),
+            str(stop_file),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_file.is_file()
+
+        with pytest.raises(ResourceBusyError):
+            VisaSessionOwner(
+                "GPIB::17",
+                transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+            ).open()
+        with pytest.raises(ResourceBusyError):
+            VisaSessionOwner(
+                "gpib::17",
+                transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+            ).open()
+        assert (
+            cli_main(
+                [
+                    "safe-shutdown",
+                    "--resource",
+                    "GPIB::17",
+                    "--acknowledge-offline-note",
+                    "Must fail while GPIB0::17::INSTR is locked",
+                ]
+            )
+            == 2
+        )
+    finally:
+        stop_file.write_text("STOP", encoding="utf-8")
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        assert proc.returncode == 0
+
+    with VisaSessionOwner(
+        "GPIB::17",
+        transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+    ) as owner_after:
+        assert owner_after.is_open
+
+    # 5. Configured VISA alias resolved via ResourceManager shares latch and exclusive lock!
+    mock_rm = MagicMock()
+    mock_rm.resource_info.return_value = pyvisa.highlevel.ResourceInfo(
+        pyvisa.constants.InterfaceType.gpib,
+        0,
+        "INSTR",
+        "GPIB0::17::INSTR",
+        "E5270B_LAB",
+    )
+
+    SafetyLatch("GPIB0::17::INSTR").mark_energized()
+    emu_alias = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    t_alias = MockVisaTransport(emu_alias)
+    b_alias = E5270BBackend(
+        "E5270B_LAB",
+        resource_manager=mock_rm,
+        transport_factory=lambda _r, _t: t_alias,
+    )
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_alias).run(_resistor_plan(), tmp_path / "alias_blocked")
+    assert [entry for entry in t_alias.history if entry[0] != "CLOSE"] == []
+
+    # Active session opened by alias locks out alternate canonical spelling!
+    sd_rep = run_verified_safe_shutdown(
+        "E5270B_LAB",
+        family=InstrumentFamily.E5270B,
+        resource_manager=mock_rm,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_alias),
+    )
+    assert sd_rep["confirmed_safe"] is True
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.SAFE
+
+    s_alias = VisaSessionOwner(
+        "E5270B_LAB",
+        resource_manager=mock_rm,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_alias),
+    )
+    s_alias.open()
+    try:
+        with pytest.raises(ResourceBusyError):
+            VisaSessionOwner(
+                "GPIB::17",
+                transport_factory=lambda _r, _t: MockVisaTransport(emu_alias),
+            ).open()
+    finally:
+        s_alias.close()

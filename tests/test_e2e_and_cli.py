@@ -377,3 +377,92 @@ def test_hil_resistor_rejects_ignored_abort_and_fast_uninterrupted_sweep(tmp_pat
     assert fast_report["overall_pass"] is False
     assert fast_report["checks"]["active_abort_check"]["xe_observed_in_flight"] is False
     assert fast_report["checks"]["active_abort_check"]["passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("readback_mode", "expect_err_substr"),
+    [
+        ("timeout", "timeout"),
+        ("truncate", "Corrupt abort readback"),
+        ("garbage", "Corrupt abort readback"),
+        ("bad_nub", "Invalid NUB? response"),
+    ],
+)
+def test_hil_resistor_rejects_ignored_abort_when_readback_times_out_or_corrupts(
+    tmp_path, readback_mode, expect_err_substr
+):
+    call_idx = {"n": 0}
+
+    def _factory(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        # First 3 HIL sweeps run normally; only the 4th (101-pt abort check) faults readback!
+        if idx == 3:
+            emu = FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+                step_delay_sim_s=0.003,
+            )
+            tr = MockVisaTransport(emu, faults=FaultInjectionConfig(ignore_abort_write=True))
+            orig_write = tr.write
+            orig_read = tr.read
+            orig_query = tr.query
+            armed = {"active": False}
+
+            def _arm_on_ab(cmd: str) -> None:
+                orig_write(cmd)
+                if cmd.strip().upper() == "AB":
+                    armed["active"] = True
+                    if readback_mode == "timeout":
+                        tr.faults.timeout_on_read = True
+
+            def _fault_once_read() -> str:
+                if armed["active"] and readback_mode == "timeout":
+                    armed["active"] = False
+                    try:
+                        return orig_read()
+                    finally:
+                        tr.faults.timeout_on_read = False
+                data = orig_read()
+                if armed["active"] and readback_mode in ("truncate", "garbage"):
+                    armed["active"] = False
+                    return data[:40] if readback_mode == "truncate" else (data + ",BADTOKEN")
+                return data
+
+            def _fault_once_query(cmd: str) -> str:
+                resp = orig_query(cmd)
+                if armed["active"] and readback_mode == "bad_nub" and cmd.strip().upper() == "NUB?":
+                    armed["active"] = False
+                    return "NOT_AN_INT\r\n"
+                return resp
+
+            tr.write = _arm_on_ab  # type: ignore[method-assign]
+            tr.read = _fault_once_read  # type: ignore[method-assign]
+            tr.query = _fault_once_query  # type: ignore[method-assign]
+            return tr
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        return MockVisaTransport(emu)
+
+    report = run_resistor_hil(
+        f"MOCK::READBACK_FAIL::{readback_mode}",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_bad_rb",
+        transport_factory=_factory,
+    )
+    assert report["overall_pass"] is False
+    chk = report["checks"]["active_abort_check"]
+    assert chk["xe_observed_in_flight"] is True
+    assert chk["aborted_mid_sweep"] is True
+    assert chk["escalated_to_device_clear"] is False
+    assert chk["interrupted_by_ab_or_dcl"] is False
+    assert chk["readback_ok"] is False
+    assert expect_err_substr in str(chk["readback_error"])
+    assert chk["shutdown_confirmed"] is True
+    assert chk["passed"] is False

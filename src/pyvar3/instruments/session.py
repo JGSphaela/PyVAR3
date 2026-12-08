@@ -1,0 +1,244 @@
+"""Exclusive VISA session ownership, bounded timeouts, and safe close (Issue #5)."""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+import pyvisa
+
+from pyvar3.exceptions import (
+    CommunicationLostError,
+    DeviceNotConnectedError,
+    InstrumentTimeoutError,
+    ResourceBusyError,
+    TransportError,
+)
+from pyvar3.sim.flex_emulator import create_sim_transport
+from pyvar3.sim.transport import VisaTransport
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_resource_name(resource: str) -> str:
+    stripped = resource.strip()
+    if not stripped:
+        raise ValueError("VISA resource string must be non-empty")
+    return stripped.upper() if not stripped.lower().startswith("sim://") else stripped.lower()
+
+
+@dataclass(frozen=True)
+class TimeoutPolicy:
+    """Finite operation-specific deadlines (in seconds). Infinite waits are prohibited."""
+
+    connect_s: float = 5.0
+    command_s: float = 5.0
+    poll_interval_s: float = 0.025
+    sweep_s: float = 120.0
+    abort_s: float = 3.0
+    shutdown_s: float = 5.0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "connect_s",
+            "command_s",
+            "poll_interval_s",
+            "sweep_s",
+            "abort_s",
+            "shutdown_s",
+        ):
+            val = getattr(self, field_name)
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+                raise ValueError(f"{field_name} must be finite numeric, got {val!r}")
+            if val <= 0.0:
+                raise ValueError(f"{field_name} must be > 0, got {val!r}")
+
+
+class PyVisaTransport:
+    """Real PyVISA transport wrapper enforcing finite timeouts and safe termination."""
+
+    def __init__(self, device: pyvisa.resources.MessageBasedResource, timeout_ms: float) -> None:
+        self._device = device
+        self.timeout_ms = timeout_ms
+        self._device.read_termination = "\n"
+        self._device.write_termination = "\n"
+
+    @property
+    def timeout_ms(self) -> float:
+        val = self._device.timeout
+        return float(val) if val is not None else 5000.0
+
+    @timeout_ms.setter
+    def timeout_ms(self, value: float) -> None:
+        if value is None or not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"VISA timeout must be finite > 0 ms, got {value!r}")
+        self._device.timeout = float(value)
+
+    def _map_visa_error(self, exc: pyvisa.VisaIOError, action: str) -> TransportError:
+        err_code = getattr(exc, "error_code", None)
+        if err_code == pyvisa.constants.VI_ERROR_TMO:
+            return InstrumentTimeoutError(f"VISA timeout during {action}: {exc}")
+        if err_code in (
+            pyvisa.constants.VI_ERROR_CONN_LOST,
+            pyvisa.constants.VI_ERROR_NLISTENERS,
+            pyvisa.constants.VI_ERROR_IO,
+        ):
+            return CommunicationLostError(f"VISA connection lost during {action}: {exc}")
+        return TransportError(f"VISA error during {action}: {exc}")
+
+    def write(self, command: str) -> None:
+        try:
+            self._device.write(command)
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, f"write({command!r})") from exc
+
+    def read(self) -> str:
+        try:
+            return str(self._device.read())
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, "read()") from exc
+
+    def query(self, command: str) -> str:
+        try:
+            return str(self._device.query(command))
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, f"query({command!r})") from exc
+
+    def read_stb(self) -> int:
+        try:
+            return int(self._device.read_stb())
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, "read_stb()") from exc
+
+    def clear(self) -> None:
+        try:
+            self._device.clear()
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, "clear()") from exc
+
+    def close(self) -> None:
+        self._device.close()
+
+
+class VisaSessionOwner:
+    """Exclusive owner of one VISA resource handle and optional ResourceManager."""
+
+    _registry_lock = threading.Lock()
+    _active_resources: set[str] = set()
+
+    def __init__(
+        self,
+        resource: str,
+        *,
+        timeouts: TimeoutPolicy | None = None,
+        transport_factory: Callable[[str, TimeoutPolicy], VisaTransport] | None = None,
+        resource_manager: pyvisa.ResourceManager | None = None,
+    ) -> None:
+        self.resource = resource.strip()
+        self.normalized_resource = normalize_resource_name(self.resource)
+        self.timeouts = timeouts or TimeoutPolicy()
+        self._transport_factory = transport_factory
+        self._external_rm = resource_manager
+        self._owned_rm: pyvisa.ResourceManager | None = None
+        self._transport: VisaTransport | None = None
+        self._lock_held: bool = False
+
+    @property
+    def is_open(self) -> bool:
+        return self._transport is not None
+
+    @property
+    def transport(self) -> VisaTransport:
+        if self._transport is None:
+            raise DeviceNotConnectedError(
+                f"Instrument session for {self.resource!r} is not open"
+            )
+        return self._transport
+
+    def open(self) -> VisaTransport:
+        if self._transport is not None:
+            raise ResourceBusyError(f"Session for {self.resource!r} is already open")
+
+        with self._registry_lock:
+            if self.normalized_resource in self._active_resources:
+                raise ResourceBusyError(
+                    f"VISA resource {self.resource!r} is already owned by an active session"
+                )
+            self._active_resources.add(self.normalized_resource)
+            self._lock_held = True
+
+        try:
+            if self._transport_factory is not None:
+                transport = self._transport_factory(self.resource, self.timeouts)
+                transport.timeout_ms = self.timeouts.command_s * 1000.0
+                self._transport = transport
+                return transport
+
+            if self.normalized_resource.startswith("sim://"):
+                transport = create_sim_transport(self.normalized_resource)
+                transport.timeout_ms = self.timeouts.command_s * 1000.0
+                self._transport = transport
+                return transport
+
+            rm = self._external_rm
+            if rm is None:
+                rm = pyvisa.ResourceManager()
+                self._owned_rm = rm
+            raw_res = rm.open_resource(
+                self.resource,
+                open_timeout=int(self.timeouts.connect_s * 1000),
+            )
+            if not isinstance(raw_res, pyvisa.resources.MessageBasedResource):
+                raw_res.close()
+                raise TransportError(f"Resource {self.resource!r} is not message-based")
+            self._transport = PyVisaTransport(raw_res, timeout_ms=self.timeouts.command_s * 1000.0)
+            return self._transport
+        except Exception:
+            self.close()
+            raise
+
+    def set_deadline_s(self, seconds: float) -> None:
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            raise ValueError(f"Deadline must be finite > 0 s, got {seconds!r}")
+        self.transport.timeout_ms = seconds * 1000.0
+
+    def close(self) -> list[str]:
+        """Close transport and owned ResourceManager, always releasing resource ownership lock."""
+        errors: list[str] = []
+        transport = self._transport
+        self._transport = None
+
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception as exc:
+                errors.append(f"transport close error: {exc}")
+                logger.exception("Error closing transport for %s", self.resource)
+
+        owned_rm = self._owned_rm
+        self._owned_rm = None
+        if owned_rm is not None:
+            try:
+                owned_rm.close()
+            except Exception as exc:
+                errors.append(f"ResourceManager close error: {exc}")
+                logger.exception("Error closing ResourceManager for %s", self.resource)
+
+        if self._lock_held:
+            with self._registry_lock:
+                self._active_resources.discard(self.normalized_resource)
+            self._lock_held = False
+
+        return errors
+
+    def __enter__(self) -> VisaSessionOwner:
+        self.open()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        errors = self.close()
+        if errors and exc_type is None:
+            raise TransportError("; ".join(errors))

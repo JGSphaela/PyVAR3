@@ -1,0 +1,489 @@
+"""Instrument family and per-slot SMU capability models.
+
+Grounded in Keysight E5260/E5270 Programming Guide (E5260-90010, Ed. 4),
+Tables 4-1 through 4-7, and the E5270B Data Sheet (5989-1355EN).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import Enum, IntEnum
+from typing import Any
+
+
+class InstrumentFamily(str, Enum):
+    """Supported parametric analyzer mainframe families."""
+
+    E5270B = "E5270B"
+    B1500 = "B1500"
+
+
+class SMUModuleType(str, Enum):
+    """Supported SMU module types across E5270B and B1500 mainframes."""
+
+    E5281B = "E5281B"  # MPSMU (100 V, 100 mA, 1 nA min range)
+    E5287A = "E5287A"  # HRSMU (100 V, 100 mA, 10 pA min; 1 pA requires E5288A ASU)
+    E5280B = "E5280B"  # HPSMU (200 V, 1 A, 2 slots, 1 nA min range)
+    B1517A = "B1517A"  # B1500 HRSMU (100 V, 100 mA, 10 pA min; 1 pA requires ASU)
+    B1511B = "B1511B"  # B1500 MPSMU (100 V, 100 mA, 1 nA min range)
+    B1510A = "B1510A"  # B1500 HPSMU (200 V, 1 A, 1 nA min range)
+    UNKNOWN = "UNKNOWN"
+
+
+class ADCType(IntEnum):
+    """E5270B / B1500 A/D converter selector (`AAD` command)."""
+
+    HSADC = 0
+    HRADC = 1
+
+
+class SweepMode(IntEnum):
+    """Staircase sweep mode (`WV` / `WI` command parameter)."""
+
+    LINEAR_SINGLE = 1
+    LOG_SINGLE = 2
+    LINEAR_DOUBLE = 3
+    LOG_DOUBLE = 4
+
+    @property
+    def is_log(self) -> bool:
+        return self in (SweepMode.LOG_SINGLE, SweepMode.LOG_DOUBLE)
+
+    @property
+    def is_double(self) -> bool:
+        return self in (SweepMode.LINEAR_DOUBLE, SweepMode.LOG_DOUBLE)
+
+    @property
+    def branch_multiplier(self) -> int:
+        return 2 if self.is_double else 1
+
+
+# Voltage range code -> nominal full-scale magnitude in volts (Table 4-2 / 4-4).
+VOLTAGE_RANGE_FULLSCALE_V: dict[int, float] = {
+    5: 0.5,
+    11: 2.0,
+    20: 2.0,
+    50: 5.0,
+    12: 20.0,
+    200: 20.0,
+    13: 40.0,
+    400: 40.0,
+    14: 100.0,
+    1000: 100.0,
+    15: 200.0,
+    2000: 200.0,
+}
+
+# Voltage range full-scale -> setting resolution in volts (Table 4-6).
+VOLTAGE_RESOLUTION_BY_FULLSCALE_V: tuple[tuple[float, float], ...] = (
+    (0.5, 25e-6),
+    (2.0, 100e-6),
+    (5.0, 250e-6),
+    (20.0, 1e-3),
+    (40.0, 2e-3),
+    (100.0, 5e-3),
+    (200.0, 10e-3),
+)
+
+# Current range code (magnitude) -> nominal full-scale magnitude in amps (Table 4-3 / 4-5).
+CURRENT_RANGE_FULLSCALE_A: dict[int, float] = {
+    8: 1e-12,   # 1 pA (E5287A + verified E5288A ASU only)
+    9: 10e-12,  # 10 pA (HRSMU)
+    10: 100e-12,  # 100 pA (HRSMU)
+    11: 1e-9,
+    12: 10e-9,
+    13: 100e-9,
+    14: 1e-6,
+    15: 10e-6,
+    16: 100e-6,
+    17: 1e-3,
+    18: 10e-3,
+    19: 100e-3,
+    20: 1.0,    # 1 A (HPSMU) or 200 mA (E5291A)
+}
+
+_STD_100V_V_SRC = frozenset({0, 5, 11, 20, 50, 12, 200, 13, 400, 14, 1000})
+_STD_100V_V_MEAS = _STD_100V_V_SRC | frozenset({-c for c in _STD_100V_V_SRC if c > 0})
+_HPSMU_200V_V_SRC = frozenset({0, 11, 20, 12, 200, 13, 400, 14, 1000, 15, 2000})
+_HPSMU_200V_V_MEAS = _HPSMU_200V_V_SRC | frozenset({-c for c in _HPSMU_200V_V_SRC if c > 0})
+
+_MPSMU_I_SRC = frozenset(range(11, 20)) | {0}        # 0, 11..19 (1 nA .. 100 mA)
+_HRSMU_NO_ASU_I_SRC = frozenset(range(9, 20)) | {0}  # 0, 9..19 (10 pA .. 100 mA)
+_HRSMU_ASU_I_SRC = frozenset(range(8, 20)) | {0}     # 0, 8..19 (1 pA .. 100 mA)
+_HPSMU_I_SRC = frozenset(range(11, 21)) | {0}        # 0, 11..20 (1 nA .. 1 A)
+
+
+def _with_fixed(codes: frozenset[int]) -> frozenset[int]:
+    return codes | frozenset({-c for c in codes if c > 0})
+
+
+@dataclass(frozen=True)
+class SMUSlotCapability:
+    """Electrical, ranging, and compliance capability of one physical SMU slot."""
+
+    slot: int
+    module_type: SMUModuleType
+    revision: str
+    max_voltage_v: float
+    max_power_w: float
+    valid_v_source_ranges: frozenset[int]
+    valid_v_meas_ranges: frozenset[int]
+    valid_i_source_ranges: frozenset[int]
+    valid_i_meas_ranges: frozenset[int]
+    has_verified_asu: bool = False
+    supports_hsadc: bool = True
+    supports_hradc: bool = True
+    slot_span: int = 1
+
+    def max_icomp_for_voltage(self, abs_voltage_v: float) -> float:
+        """Return maximum allowed current compliance (A) for a peak voltage magnitude."""
+        if abs_voltage_v < 0:
+            raise ValueError("abs_voltage_v must be non-negative")
+        if abs_voltage_v > self.max_voltage_v:
+            raise ValueError(
+                f"Voltage {abs_voltage_v} V exceeds {self.module_type.value} limit "
+                f"{self.max_voltage_v} V"
+            )
+        if self.module_type in (SMUModuleType.E5280B, SMUModuleType.B1510A):
+            if abs_voltage_v <= 20.0:
+                return 1.0
+            if abs_voltage_v <= 40.0:
+                return 0.5
+            if abs_voltage_v <= 100.0:
+                return 0.125
+            return 0.05
+        # E5281B, E5287A, B1517A, B1511B (Table 4-6)
+        if abs_voltage_v <= 20.0:
+            return 0.1
+        if abs_voltage_v <= 40.0:
+            return 0.05
+        return 0.02
+
+    def voltage_resolution_v(self, abs_voltage_v: float) -> float:
+        """Return voltage DAC resolution (V) for the minimum range covering ``abs_voltage_v``."""
+        for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
+            if full_scale > self.max_voltage_v:
+                break
+            if abs_voltage_v <= full_scale:
+                return res
+        raise ValueError(
+            f"Voltage {abs_voltage_v} V exceeds {self.module_type.value} limit "
+            f"{self.max_voltage_v} V"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "module_type": self.module_type.value,
+            "revision": self.revision,
+            "max_voltage_v": self.max_voltage_v,
+            "max_power_w": self.max_power_w,
+            "has_verified_asu": self.has_verified_asu,
+            "supports_hsadc": self.supports_hsadc,
+            "supports_hradc": self.supports_hradc,
+            "slot_span": self.slot_span,
+        }
+
+
+def build_slot_capability(
+    slot: int,
+    module_type: SMUModuleType,
+    revision: str = "",
+    *,
+    has_verified_asu: bool = False,
+) -> SMUSlotCapability:
+    """Construct a validated SMUSlotCapability for a known module type."""
+    if not (1 <= slot <= 10):
+        raise ValueError(f"SMU slot must be between 1 and 10, got {slot}")
+
+    if module_type == SMUModuleType.E5281B:
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=100.0,
+            max_power_w=2.0,
+            valid_v_source_ranges=_STD_100V_V_SRC,
+            valid_v_meas_ranges=_STD_100V_V_MEAS,
+            valid_i_source_ranges=_MPSMU_I_SRC,
+            valid_i_meas_ranges=_with_fixed(_MPSMU_I_SRC),
+            has_verified_asu=False,
+        )
+    if module_type == SMUModuleType.E5287A:
+        i_src = _HRSMU_ASU_I_SRC if has_verified_asu else _HRSMU_NO_ASU_I_SRC
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=100.0,
+            max_power_w=2.0,
+            valid_v_source_ranges=_STD_100V_V_SRC,
+            valid_v_meas_ranges=_STD_100V_V_MEAS,
+            valid_i_source_ranges=i_src,
+            valid_i_meas_ranges=_with_fixed(i_src),
+            has_verified_asu=has_verified_asu,
+        )
+    if module_type == SMUModuleType.E5280B:
+        if slot not in (2, 3, 4, 6, 7, 8):
+            raise ValueError(f"E5280B occupies 2 slots and cannot use primary channel {slot}")
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=200.0,
+            max_power_w=20.0,
+            valid_v_source_ranges=_HPSMU_200V_V_SRC,
+            valid_v_meas_ranges=_HPSMU_200V_V_MEAS,
+            valid_i_source_ranges=_HPSMU_I_SRC,
+            valid_i_meas_ranges=_with_fixed(_HPSMU_I_SRC),
+            has_verified_asu=False,
+            slot_span=2,
+        )
+    if module_type == SMUModuleType.B1517A:
+        i_src = _HRSMU_ASU_I_SRC if has_verified_asu else _HRSMU_NO_ASU_I_SRC
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=100.0,
+            max_power_w=2.0,
+            valid_v_source_ranges=_STD_100V_V_SRC,
+            valid_v_meas_ranges=_STD_100V_V_MEAS,
+            valid_i_source_ranges=i_src,
+            valid_i_meas_ranges=_with_fixed(i_src),
+            has_verified_asu=has_verified_asu,
+        )
+    if module_type == SMUModuleType.B1511B:
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=100.0,
+            max_power_w=2.0,
+            valid_v_source_ranges=_STD_100V_V_SRC,
+            valid_v_meas_ranges=_STD_100V_V_MEAS,
+            valid_i_source_ranges=_MPSMU_I_SRC,
+            valid_i_meas_ranges=_with_fixed(_MPSMU_I_SRC),
+            has_verified_asu=False,
+        )
+    if module_type == SMUModuleType.B1510A:
+        return SMUSlotCapability(
+            slot=slot,
+            module_type=module_type,
+            revision=revision,
+            max_voltage_v=200.0,
+            max_power_w=20.0,
+            valid_v_source_ranges=_HPSMU_200V_V_SRC,
+            valid_v_meas_ranges=_HPSMU_200V_V_MEAS,
+            valid_i_source_ranges=_HPSMU_I_SRC,
+            valid_i_meas_ranges=_with_fixed(_HPSMU_I_SRC),
+            has_verified_asu=False,
+            slot_span=2,
+        )
+    raise ValueError(f"Unsupported or unknown SMU module type: {module_type}")
+
+
+_UNT_TOKEN_RE = re.compile(r"^\s*([^,;]*?)\s*,\s*([^,;]*?)\s*$")
+
+
+def _normalize_module_type(model_token: str) -> SMUModuleType | None:
+    token = model_token.strip().upper()
+    if not token or token in {"0", "NONE", "EMPTY", "N/A"}:
+        return None
+    for member in SMUModuleType:
+        if token == member.value or token.startswith(member.value):
+            return member
+    return SMUModuleType.UNKNOWN
+
+
+def parse_unt_response(
+    raw_unt: str,
+    *,
+    mode: int = 1,
+    asu_slots: frozenset[int] = frozenset(),
+) -> tuple[str, dict[int, SMUSlotCapability]]:
+    """Parse ``UNT? 0`` or ``UNT? 1`` into ``(control_unit_info, slots)``.
+
+    E5260-90010 p. 4-128:
+      - ``UNT? 0`` returns 8 semicolon-separated ``model,rev`` entries (slots 1..8).
+      - ``UNT? 1`` prepends ``control_part,control_rev;`` before slot 1..8.
+
+    Note: ASU availability is NEVER inferred from ``E5287A``; callers must
+    explicitly supply confirmed ``asu_slots``.
+    """
+    stripped = raw_unt.strip()
+    if not stripped:
+        raise ValueError("Empty UNT? response")
+
+    entries = [part for part in stripped.split(";")]
+    control_info = ""
+    if mode == 1:
+        if len(entries) < 2:
+            raise ValueError(f"Malformed UNT? 1 response (missing control unit/slots): {raw_unt!r}")
+        control_info = entries[0].strip()
+        slot_entries = entries[1:]
+    elif mode == 0:
+        slot_entries = entries
+    else:
+        raise ValueError(f"UNT? mode must be 0 or 1, got {mode}")
+
+    if len(slot_entries) > 10:
+        raise ValueError(
+            f"Unexpected slot count ({len(slot_entries)}) in UNT? response: {raw_unt!r}"
+        )
+
+    slots: dict[int, SMUSlotCapability] = {}
+    for idx, entry in enumerate(slot_entries, start=1):
+        match = _UNT_TOKEN_RE.match(entry)
+        if not match:
+            raise ValueError(f"Malformed UNT? slot {idx} entry {entry!r} in {raw_unt!r}")
+        model_str, rev_str = match.group(1).strip(), match.group(2).strip()
+        mod_type = _normalize_module_type(model_str)
+        if mod_type is None:
+            continue
+        if mod_type == SMUModuleType.UNKNOWN:
+            raise ValueError(f"Unrecognized SMU model {model_str!r} in slot {idx}")
+        has_asu = idx in asu_slots
+        if has_asu and mod_type not in (SMUModuleType.E5287A, SMUModuleType.B1517A):
+            raise ValueError(f"ASU cannot be attached to {mod_type.value} in slot {idx}")
+        slots[idx] = build_slot_capability(
+            idx,
+            mod_type,
+            revision=rev_str,
+            has_verified_asu=has_asu,
+        )
+
+    return control_info, slots
+
+
+@dataclass(frozen=True)
+class MainframeInventory:
+    """Verified or manually confirmed hardware inventory for one analyzer mainframe."""
+
+    family: InstrumentFamily
+    model: str
+    firmware: str
+    raw_idn: str
+    raw_unt: str
+    slots: dict[int, SMUSlotCapability]
+    verified_via_discovery: bool = True
+    supports_lop_query: bool = True
+    supports_wz_query: bool = True
+
+    def format_unt(self, mode: int = 1, max_slots: int = 8) -> str:
+        """Render a canonical ``UNT?`` response string for simulation/export."""
+        parts = []
+        if mode == 1:
+            parts.append(f"{self.model},{self.firmware}")
+        for slot_num in range(1, max_slots + 1):
+            cap = self.slots.get(slot_num)
+            if cap is None:
+                parts.append("0,0")
+            else:
+                parts.append(f"{cap.module_type.value},{cap.revision or '1'}")
+        return ";".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family": self.family.value,
+            "model": self.model,
+            "firmware": self.firmware,
+            "raw_idn": self.raw_idn,
+            "raw_unt": self.raw_unt,
+            "verified_via_discovery": self.verified_via_discovery,
+            "supports_lop_query": self.supports_lop_query,
+            "supports_wz_query": self.supports_wz_query,
+            "slots": {str(k): v.to_dict() for k, v in sorted(self.slots.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MainframeInventory:
+        family = InstrumentFamily(data["family"])
+        slots: dict[int, SMUSlotCapability] = {}
+        for key, item in data["slots"].items():
+            slot_num = int(key)
+            slots[slot_num] = build_slot_capability(
+                slot_num,
+                SMUModuleType(item["module_type"]),
+                revision=str(item.get("revision", "")),
+                has_verified_asu=bool(item.get("has_verified_asu", False)),
+            )
+        return cls(
+            family=family,
+            model=str(data["model"]),
+            firmware=str(data.get("firmware", "")),
+            raw_idn=str(data.get("raw_idn", "")),
+            raw_unt=str(data.get("raw_unt", "")),
+            slots=slots,
+            verified_via_discovery=bool(data.get("verified_via_discovery", False)),
+            supports_lop_query=bool(data.get("supports_lop_query", True)),
+            supports_wz_query=bool(data.get("supports_wz_query", True)),
+        )
+
+
+def default_lab_e5270b_inventory(
+    *,
+    asu_slots: frozenset[int] = frozenset(),
+    verified_via_discovery: bool = False,
+) -> MainframeInventory:
+    """Default inventory matching issue #12 target lab E5270B (slots 1-3 E5281B, 4-8 E5287A)."""
+    slots: dict[int, SMUSlotCapability] = {}
+    for s in (1, 2, 3):
+        slots[s] = build_slot_capability(s, SMUModuleType.E5281B, revision="0")
+    for s in (4, 5, 6, 7, 8):
+        slots[s] = build_slot_capability(
+            s,
+            SMUModuleType.E5287A,
+            revision="0",
+            has_verified_asu=(s in asu_slots),
+        )
+    inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots=slots,
+        verified_via_discovery=verified_via_discovery,
+        supports_lop_query=True,
+        supports_wz_query=True,
+    )
+    return MainframeInventory(
+        family=inv.family,
+        model=inv.model,
+        firmware=inv.firmware,
+        raw_idn=inv.raw_idn,
+        raw_unt=inv.format_unt(mode=1),
+        slots=inv.slots,
+        verified_via_discovery=inv.verified_via_discovery,
+        supports_lop_query=True,
+        supports_wz_query=True,
+    )
+
+
+def default_b1500_inventory(*, verified_via_discovery: bool = False) -> MainframeInventory:
+    """Default 4-HRSMU inventory for B1500 simulation and dry-run validation."""
+    slots = {s: build_slot_capability(s, SMUModuleType.B1517A, revision="0") for s in (1, 2, 3, 4)}
+    inv = MainframeInventory(
+        family=InstrumentFamily.B1500,
+        model="B1500A",
+        firmware="A.01.00",
+        raw_idn="Agilent Technologies,B1500A,0,A.01.00",
+        raw_unt="",
+        slots=slots,
+        verified_via_discovery=verified_via_discovery,
+        supports_lop_query=True,
+        supports_wz_query=True,
+    )
+    return MainframeInventory(
+        family=inv.family,
+        model=inv.model,
+        firmware=inv.firmware,
+        raw_idn=inv.raw_idn,
+        raw_unt=inv.format_unt(mode=1, max_slots=10),
+        slots=inv.slots,
+        verified_via_discovery=inv.verified_via_discovery,
+        supports_lop_query=True,
+        supports_wz_query=True,
+    )

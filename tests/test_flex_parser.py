@@ -144,3 +144,34 @@ def test_timestamps_enabled_parsing():
     assert res.is_complete is True
     assert res.points[0].timestamps[1].numeric_value == pytest.approx(1e-3)
     assert res.points[0].timestamps[4].numeric_value == pytest.approx(1.1e-3)
+
+
+def test_fmt_5_15_25_terminal_comma_and_strict_interior_empty_fields():
+    # Documented trailing comma terminator on FMT 5, 15, and 25 parses cleanly with exact NUB?
+    raw25 = "000AI+1.000000E-06,000DI+2.000000E-11,  EDv+0.500000E+00,"
+    res25 = parse_sweep_response(raw25, _schema(fmt=25, steps=1), expected_nub=3)
+    assert res25.is_complete is True
+    assert res25.anomalies == ()
+    assert len(res25.points) == 1
+
+    raw15 = "NAI+1.000000E-06,NDI+2.000000E-11,EDV+0.500000E+00,"
+    res15 = parse_sweep_response(raw15, _schema(fmt=15, steps=1), expected_nub=3)
+    assert res15.is_complete is True
+
+    raw5 = "NAI+1.00000E-06,NDI+2.00000E-11,EDV+0.50000E+00,"
+    res5 = parse_sweep_response(raw5, _schema(fmt=5, steps=1), expected_nub=3)
+    assert res5.is_complete is True
+
+    # Double trailing commas and interior empty fields remain rejected even on FMT 25!
+    res_dbl_comma = parse_sweep_response(raw25 + ",", _schema(fmt=25, steps=1), expected_nub=3)
+    assert res_dbl_comma.is_complete is False
+    assert any("Empty comma-separated" in a for a in res_dbl_comma.anomalies)
+
+    raw_interior = "000AI+1.000000E-06,,000DI+2.000000E-11,  EDv+0.500000E+00,"
+    res_interior = parse_sweep_response(raw_interior, _schema(fmt=25, steps=1))
+    assert res_interior.is_complete is False
+    assert any("Empty comma-separated" in a for a in res_interior.anomalies)
+
+    # Non-comma-terminated formats (e.g. FMT 21) STILL reject trailing commas.
+    res21_trailing = parse_sweep_response(raw25, _schema(fmt=21, steps=1), expected_nub=3)
+    assert res21_trailing.is_complete is False

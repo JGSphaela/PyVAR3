@@ -154,3 +154,54 @@ def test_emulator_high_voltage_cl_semantics():
     assert _check_no_err(emu) == []
     assert emu.handle_query("WZ?").strip() == "0"
     assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+
+
+def test_emulator_enforces_e5270b_limits_and_comma_terminator_for_fmt25():
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    # HRADC manual mode allows 1..127, PLC caps at 100.
+    emu.handle_write("AIT 1,1,127")
+    assert _check_no_err(emu) == []
+    emu.handle_write("AIT 1,1,128")
+    assert 120 in _check_no_err(emu)
+    emu.handle_write("AIT 1,2,101")
+    assert 120 in _check_no_err(emu)
+
+    # WAT 3 is rejected on E5270B.
+    emu.handle_write("WAT 3,1.0,0.0")
+    assert 120 in _check_no_err(emu)
+
+    # WV > 1,001 steps rejected on E5270B, accepted on B1500.
+    emu.handle_write("WV 4,1,0,0.0,1.0,1002,0.01")
+    assert 120 in _check_no_err(emu)
+
+    emu_b = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+    emu_b.handle_write("WAT 3,1.0,0.0")
+    emu_b.handle_write("WV 1,1,0,0.0,1.0,1002,0.01")
+    assert _check_no_err(emu_b) == []
+
+    # FMT 25 emits trailing comma terminator matching NUB? and parses cleanly.
+    emu.handle_write("FMT 25,1")
+    emu.handle_write("MM 16,4,5")
+    emu.handle_write("CN 4,5")
+    emu.handle_write("DV 5,0,0.0,0.01")
+    emu.handle_write("WV 4,1,0,0.0,0.5,3,0.01")
+    emu.handle_write("XE")
+    nub = int(emu.handle_query("NUB?").strip())
+    raw = emu.handle_read()
+    assert raw.endswith(",")
+    schema25 = ExpectedSweepSchema(
+        fmt=25,
+        fmt_mode=1,
+        measured_channels=(4, 5),
+        measured_types={4: "I", 5: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=3,
+    )
+    parsed = parse_sweep_response(raw, schema25, expected_nub=nub)
+    assert parsed.is_complete is True
+    assert len(parsed.points) == 3

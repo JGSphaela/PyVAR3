@@ -187,3 +187,33 @@ def test_storage_failure_during_sweep_preserves_cleanup_and_prior_chunks(tmp_pat
     assert len(rec.committed_chunks) == 1
     assert len(rec.dataframe) == 5
     assert rec.status["state"] == "FAILED"
+
+
+def test_run_store_recovers_committed_rows_after_torn_csv_and_missing_csv(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::TORN_CSV", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path)
+
+    csv_path = res.run_dir / "data.csv"
+    orig_csv = csv_path.read_text(encoding="utf-8")
+
+    # 1. Append a malformed trailing CSV row (simulating crash mid-append after 10 valid rows).
+    csv_path.write_text(
+        orig_csv + '999,corrupt_row,"unterminated_quote,broken,fields\n',
+        encoding="utf-8",
+    )
+    rec_torn = RunStore.recover(res.run_dir)
+    assert rec_torn.is_clean is False
+    assert len(rec_torn.dataframe) == 10
+    assert any("recovering committed prefix" in e for e in rec_torn.integrity_errors)
+
+    # 2. If data.csv is deleted, recover() rebuilds committed rows from verified raw!
+    csv_path.unlink()
+    rec_rebuilt = RunStore.recover(res.run_dir)
+    assert rec_rebuilt.is_clean is False
+    assert len(rec_rebuilt.dataframe) == 10
+    assert any("verified raw chunk" in e for e in rec_rebuilt.integrity_errors)

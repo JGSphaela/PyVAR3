@@ -5,7 +5,7 @@ import math
 import pytest
 
 from pyvar3.instruments import flex_commands as fc
-from pyvar3.instruments.capabilities import ADCType, SweepMode
+from pyvar3.instruments.capabilities import ADCType, InstrumentFamily, SweepMode
 
 
 def test_fl_uses_comma_separated_syntax_not_space():
@@ -57,10 +57,37 @@ def test_wv_and_dv_guard_finiteness_negative_ranges_and_positional_args():
 def test_ait_bounds_per_table_4_8():
     assert fc.cmd_adc_integration(ADCType.HSADC, 2, 1) == "AIT 0,2,1"
     assert fc.cmd_adc_integration(ADCType.HRADC, 0, 6) == "AIT 1,0,6"
+    assert fc.cmd_adc_integration(ADCType.HRADC, 1, 127) == "AIT 1,1,127"
+    assert fc.cmd_adc_integration(ADCType.HRADC, 2, 100) == "AIT 1,2,100"
     with pytest.raises(ValueError):
         fc.cmd_adc_integration(ADCType.HSADC, 2, 101)
     with pytest.raises(ValueError):
         fc.cmd_adc_integration(ADCType.HRADC, 0, 128)
+    with pytest.raises(ValueError):
+        fc.cmd_adc_integration(ADCType.HRADC, 1, 128)
+    with pytest.raises(ValueError):
+        fc.cmd_adc_integration(ADCType.HRADC, 2, 101)
+
+
+def test_wv_step_limits_and_wat_types_by_family():
+    # E5270B WV caps staircase sweep at 1,001 steps (E5260-90010 p. 4-148).
+    assert fc.cmd_voltage_sweep(
+        4, SweepMode.LINEAR_SINGLE, 0, 0.0, 1.0, 1001, 0.01, family=InstrumentFamily.E5270B
+    ).endswith(",1001,0.01")
+    with pytest.raises(ValueError, match="1..1001 for E5270B"):
+        fc.cmd_voltage_sweep(
+            4, SweepMode.LINEAR_SINGLE, 0, 0.0, 1.0, 1002, 0.01, family=InstrumentFamily.E5270B
+        )
+    assert fc.cmd_voltage_sweep(
+        1, SweepMode.LINEAR_SINGLE, 0, 0.0, 1.0, 1002, 0.01, family=InstrumentFamily.B1500
+    ).endswith(",1002,0.01")
+
+    # E5270B WAT allows only types 1 and 2 (p. 4-130); type 3 is B1500-only.
+    assert fc.cmd_wait_time(1, 1.0, 0.0, family=InstrumentFamily.E5270B) == "WAT 1,1.0,0.0"
+    assert fc.cmd_wait_time(2, 0.5, 0.01, family=InstrumentFamily.E5270B) == "WAT 2,0.5,0.01"
+    with pytest.raises(ValueError, match="E5270B"):
+        fc.cmd_wait_time(3, 1.0, 0.0, family=InstrumentFamily.E5270B)
+    assert fc.cmd_wait_time(3, 1.0, 0.0, family=InstrumentFamily.B1500) == "WAT 3,1.0,0.0"
 
 
 def test_shutdown_and_query_commands():

@@ -252,10 +252,55 @@ def test_compiler_scopes_ait_bounds_to_active_adcs():
     assert compiled.execution_config.hradc_mode == 0
     assert compiled.execution_config.hradc_n == 6
 
-    # When a measured terminal uses HRADC, N=256 MUST still be rejected.
+    # When a measured terminal uses HRADC mode=1, manual allows 1..127 so N=256 fails.
     d_hradc = _base_plan_dict()
     d_hradc["terminals"][0]["adc_type"] = 1
     d_hradc["acquisition"]["adc_mode"] = 1
     d_hradc["acquisition"]["adc_n"] = 256
-    with pytest.raises(PlanValidationError, match="HRADC AIT N must be 1..100"):
+    with pytest.raises(PlanValidationError, match="HRADC AIT N must be 1..127"):
         PlanCompiler.compile(ExperimentPlan.from_dict(d_hradc), inv)
+
+    # N=127 succeeds in HRADC manual mode, whereas N=128 fails.
+    d_hradc["acquisition"]["adc_n"] = 127
+    compiled_127 = PlanCompiler.compile(ExperimentPlan.from_dict(d_hradc), inv)
+    assert compiled_127.execution_config.hradc_n == 127
+
+    d_hradc["acquisition"]["adc_n"] = 128
+    with pytest.raises(PlanValidationError, match="HRADC AIT N must be 1..127"):
+        PlanCompiler.compile(ExperimentPlan.from_dict(d_hradc), inv)
+
+
+def test_compiler_validates_resolved_default_compliance_and_e5270b_step_cap():
+    inv_e5270b = default_lab_e5270b_inventory()
+
+    # Even with require_explicit_compliance=False, omitted compliance defaults to 100 uA and MUST
+    # be validated against max_abs_current_by_role (e.g. 1 uA)!
+    d_def = _base_plan_dict()
+    d_def["protection"]["require_explicit_compliance"] = False
+    d_def["protection"]["max_abs_current_by_role"] = {
+        "Gate": 1e-6,
+        "Drain": 1e-6,
+        "Source": 1e-6,
+        "Bulk": 1e-6,
+    }
+    d_def["inner_sweep"]["current_compliance_a"] = None
+    d_def["outer_axes"][0]["current_compliance_a"] = None
+    with pytest.raises(SafetyViolationError, match="exceeds protection limit 1e-06 A"):
+        PlanCompiler.compile(ExperimentPlan.from_dict(d_def), inv_e5270b)
+
+    # E5270B enforces WV 1,001-step limit (1,002 rejected); 1,001 allowed.
+    d_steps = _base_plan_dict()
+    d_steps["inner_sweep"]["steps"] = 1002
+    with pytest.raises(PlanValidationError, match="1..1001 for E5270B"):
+        PlanCompiler.compile(ExperimentPlan.from_dict(d_steps), inv_e5270b)
+
+    d_steps["inner_sweep"]["steps"] = 1001
+    assert PlanCompiler.compile(ExperimentPlan.from_dict(d_steps), inv_e5270b).total_curves == 2
+
+    from pyvar3.instruments.capabilities import default_b1500_inventory
+
+    inv_b1500 = default_b1500_inventory()
+    d_b1500 = _base_plan_dict()
+    d_b1500["instrument_family"] = "B1500"
+    d_b1500["inner_sweep"]["steps"] = 1002
+    assert PlanCompiler.compile(ExperimentPlan.from_dict(d_b1500), inv_b1500).total_curves == 2

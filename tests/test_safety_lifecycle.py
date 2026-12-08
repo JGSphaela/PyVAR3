@@ -11,9 +11,11 @@ from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
     InstrumentTimeoutError,
     MeasurementAbortedError,
+    ProtocolError,
     ResourceBusyError,
     SafetyLatchError,
     ShutdownError,
+    TransportError,
 )
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -24,7 +26,13 @@ from pyvar3.experiment.plan import (
     ProtectionPolicy,
     TerminalMapping,
 )
-from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.hil.bringup import run_verified_safe_shutdown
+from pyvar3.instruments.capabilities import (
+    InstrumentFamily,
+    SMUModuleType,
+    build_slot_capability,
+    default_lab_e5270b_inventory,
+)
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.safety import CancellationToken, SafetyState
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
@@ -245,3 +253,169 @@ def test_observer_callback_exception_does_not_corrupt_store_or_skip_shutdown(tmp
     assert res.shutdown_report.confirmed_safe is True
     assert len(res.observer_errors) == 1
     assert backend.safety_latch.state == SafetyState.SAFE
+
+
+def test_read_stb_failure_during_xe_and_ab_interrupts_via_device_clear(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    transport = MockVisaTransport(emu)
+    orig_write = transport.write
+    orig_stb = transport.read_stb
+
+    def _write_arm_poll_failure(cmd: str) -> None:
+        orig_write(cmd)
+        if cmd.strip().upper() == "XE":
+            # Simulate poll failing mid-acquisition AND during AB follow-up poll!
+            transport.faults.fail_read_stb = True
+
+    transport.write = _write_arm_poll_failure  # type: ignore[method-assign]
+    backend = E5270BBackend(
+        "MOCK::POLL_FAIL",
+        timeouts=TimeoutPolicy(command_s=1.0, poll_interval_s=0.01, abort_s=0.05, sweep_s=2.0),
+        transport_factory=lambda _res, _to: transport,
+    )
+    with pytest.raises(TransportError, match="Injected read_stb failure"):
+        SweepEngine(backend).run(_resistor_plan(), tmp_path)
+
+    # Active sweep MUST have been interrupted via AB + DCL before shutdown IN/CL!
+    assert emu.executing_xe is False
+    assert emu.enabled_channels == set()
+    ops = transport.history
+    xe_idx = next(i for i, (op, cmd) in enumerate(ops) if op == "WRITE" and cmd == "XE")
+    in_idx = next(i for i, (op, cmd) in enumerate(ops) if op == "WRITE" and cmd == "IN")
+    dcl_indices = [i for i, (op, _) in enumerate(ops) if op == "CLEAR"]
+    assert any(xe_idx < i < in_idx for i in dcl_indices)
+    assert backend.safety_latch.state == SafetyState.SAFE
+
+    # Also verify poll failure inside active-abort's AB wait loop escalates directly to DCL.
+    transport.read_stb = orig_stb  # type: ignore[method-assign]
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.04,
+    )
+    t2 = MockVisaTransport(emu2)
+    token2 = CancellationToken()
+
+    def _break_stb_on_ab(cmd: str) -> None:
+        MockVisaTransport.write(t2, cmd)
+        if cmd.strip().upper() == "AB":
+            t2.faults.fail_read_stb = True
+
+    t2.write = _break_stb_on_ab  # type: ignore[method-assign]
+    b2 = E5270BBackend(
+        "MOCK::AB_POLL_FAIL",
+        timeouts=TimeoutPolicy(command_s=1.0, poll_interval_s=0.01, abort_s=0.2, sweep_s=2.0),
+        transport_factory=lambda _res, _to: t2,
+    )
+    with pytest.raises(MeasurementAbortedError) as exc2:
+        SweepEngine(b2).run(
+            _resistor_plan(),
+            tmp_path / "ab_poll",
+            cancel_token=token2,
+            on_xe_in_flight=lambda: token2.request_active_abort("abort during poll test"),
+        )
+    assert exc2.value.shutdown_report is not None
+    assert exc2.value.shutdown_report.abort_escalated_to_device_clear is True
+    assert exc2.value.shutdown_report.confirmed_safe is True
+
+
+@pytest.mark.parametrize("bad_lop", ["LOP", "LOP00,00", "LOP00,XX,00,00,00,00,00,00"])
+def test_incomplete_or_malformed_lop_rejected_even_when_wz_zero(tmp_path, bad_lop):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    transport = MockVisaTransport(emu)
+    orig_query = transport.query
+
+    def _bad_lop_query(cmd: str) -> str:
+        resp = orig_query(cmd)
+        if cmd.strip().upper() == "LOP?":
+            return f"{bad_lop}\r\n"
+        return resp
+
+    transport.query = _bad_lop_query  # type: ignore[method-assign]
+    backend = E5270BBackend(
+        f"MOCK::BAD_LOP::{bad_lop}",
+        transport_factory=lambda _res, _to: transport,
+    )
+    with pytest.raises(ShutdownError) as exc:
+        SweepEngine(backend).run(_resistor_plan(), tmp_path)
+
+    assert exc.value.shutdown_report.confirmed_safe is False
+    assert backend.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+
+def test_persisted_safety_latch_blocks_new_backend_and_recovers_via_safe_shutdown(tmp_path):
+    resource = "MOCK::PERSIST_RESOURCE"
+    emu_bad = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    bad_transport = MockVisaTransport(
+        emu_bad, faults=FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    )
+    b1 = E5270BBackend(resource, transport_factory=lambda _r, _t: bad_transport)
+    with pytest.raises(ShutdownError):
+        SweepEngine(b1).run(_resistor_plan(), tmp_path / "run1")
+
+    # A completely fresh backend (and mixed-case VISA string) stays latched in UNKNOWN_OUTPUT_STATE!
+    emu_ok = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    clean_transport = MockVisaTransport(emu_ok)
+    b2 = E5270BBackend(resource.lower(), transport_factory=lambda _r, _t: clean_transport)
+    with pytest.raises(SafetyLatchError, match="safe-shutdown"):
+        SweepEngine(b2).run(_resistor_plan(), tmp_path / "run2")
+    # Never opened or emitted commands on the blocked backend!
+    assert clean_transport.history == []
+
+    # Verified safe-shutdown queries IN -> CL -> LOP? -> WZ? and clears the persisted latch.
+    sd_report = run_verified_safe_shutdown(
+        resource,
+        family=InstrumentFamily.E5270B,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_ok),
+    )
+    assert sd_report["confirmed_safe"] is True
+    assert sd_report["latch_state"] == "SAFE"
+
+    # Now a third fresh backend can energize cleanly!
+    b3 = E5270BBackend(resource, transport_factory=lambda _r, _t: MockVisaTransport(emu_ok))
+    res3 = SweepEngine(b3).run(_resistor_plan(), tmp_path / "run3")
+    assert res3.final_state == "COMPLETED"
+
+
+def test_inventory_override_still_verifies_live_instrument_and_slots(tmp_path):
+    supplied_e5270b = default_lab_e5270b_inventory(verified_via_discovery=True)
+
+    # 1. Wrong mainframe family connected (B1500 instead of E5270B) must fail BEFORE energizing!
+    emu_b1500 = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+    t_b1500 = MockVisaTransport(emu_b1500)
+    b_mismatch = E5270BBackend("MOCK::MISMATCH", transport_factory=lambda _r, _t: t_b1500)
+    with pytest.raises(ProtocolError, match="does not identify as E5270"):
+        SweepEngine(b_mismatch).run(_resistor_plan(), tmp_path / "m1", inventory=supplied_e5270b)
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_b1500.history
+    )
+    assert any(op == "QUERY_TX" and cmd == "*IDN?" for op, cmd in t_b1500.history)
+
+    # 2. Same E5270B mainframe model, but slot 4 has E5281B instead of expected E5287A!
+    slots_modified = dict(supplied_e5270b.slots)
+    slots_modified[4] = build_slot_capability(4, SMUModuleType.E5281B, revision="0")
+    inv_different_slot = default_lab_e5270b_inventory(verified_via_discovery=True)
+    from dataclasses import replace
+
+    inv_wrong = replace(inv_different_slot, slots=slots_modified)
+    emu_wrong_card = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=inv_wrong)
+    t_card = MockVisaTransport(emu_wrong_card)
+    b_card = E5270BBackend("MOCK::SLOT_MISMATCH", transport_factory=lambda _r, _t: t_card)
+    with pytest.raises(ProtocolError, match="failed --inventory identity verification"):
+        SweepEngine(b_card).run(_resistor_plan(), tmp_path / "m2", inventory=supplied_e5270b)
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_card.history
+    )

@@ -7,6 +7,7 @@ import pytest
 
 from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import SafetyLatchError
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
     ConstantBias,
@@ -16,9 +17,11 @@ from pyvar3.experiment.plan import (
     ProtectionPolicy,
     TerminalMapping,
 )
-from pyvar3.hil.bringup import run_read_only_probe
+from pyvar3.hil.bringup import run_read_only_probe, run_resistor_hil
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+from pyvar3.instruments.safety import SafetyLatch, SafetyState, ShutdownReport
+from pyvar3.sim.dut_models import OpenCircuitDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
 from pyvar3.sim.transport import MockVisaTransport
 from pyvar3.storage.run_store import RunStore
@@ -207,7 +210,17 @@ def test_cli_hil_resistor_capture_golden_and_recover(tmp_path):
     assert report["checks"]["fmt_21_sweep"]["measured_ohms_median"] == pytest.approx(
         1000.0, rel=1e-3
     )
+    assert report["checks"]["fmt_21_sweep"]["measured_return_ohms_median"] == pytest.approx(
+        1000.0, rel=1e-3
+    )
+    assert report["checks"]["fmt_21_sweep"]["all_nonzero_valid"] is True
     assert report["checks"]["compliance_flag_check"]["passed"] is True
+    abort_chk = report["checks"]["active_abort_check"]
+    assert abort_chk["xe_observed_in_flight"] is True
+    assert abort_chk["aborted_mid_sweep"] is True
+    assert abort_chk["interrupted_by_ab_or_dcl"] is True
+    assert abort_chk["shutdown_confirmed"] is True
+    assert abort_chk["passed"] is True
 
     gold_dir = tmp_path / "golden"
     assert (
@@ -237,3 +250,60 @@ def test_cli_hil_resistor_capture_golden_and_recover(tmp_path):
         cli_main(["recover", str(raw_run), "--export-csv", str(tmp_path / "recovered.csv")]) == 0
     )
     assert (tmp_path / "recovered.csv").is_file()
+
+
+def test_hil_resistor_fails_on_open_return_lead_and_cli_latch_recovery(tmp_path):
+    # Open circuit (missing Return continuity) must fail hil-resistor overall_pass!
+    emu_open = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=OpenCircuitDUT(leakage_a=1e-12),
+    )
+    open_report = run_resistor_hil(
+        "MOCK::OPEN_RES",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_open",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_open),
+    )
+    assert open_report["overall_pass"] is False
+
+    # CLI safe-shutdown clears persisted latch both via live verify and offline ack.
+    latch = SafetyLatch("sim://e5270b")
+    latch.record_shutdown(ShutdownReport(confirmed_safe=False, reason="simulated power drop"))
+    nmos_plan = EXAMPLES_DIR / "e5270b_nmos_idvg.json"
+    assert (
+        cli_main(
+            [
+                "run",
+                str(nmos_plan),
+                "--resource",
+                "sim://e5270b",
+                "--out-dir",
+                str(tmp_path / "blk"),
+            ]
+        )
+        == 2
+    )
+    assert cli_main(["safe-shutdown", "--resource", "sim://e5270b", "--backend", "e5270b"]) == 0
+    assert SafetyLatch("sim://e5270b").state == SafetyState.SAFE
+
+    latch2 = SafetyLatch("MOCK::OFFLINE_LATCH")
+    latch2.record_shutdown(ShutdownReport(confirmed_safe=False, reason="brownout"))
+    with pytest.raises(SafetyLatchError):
+        latch2.assert_can_energize()
+    assert (
+        cli_main(
+            [
+                "safe-shutdown",
+                "--resource",
+                "MOCK::OFFLINE_LATCH",
+                "--acknowledge-offline-note",
+                "Verified powered OFF",
+            ]
+        )
+        == 0
+    )
+    assert SafetyLatch("MOCK::OFFLINE_LATCH").state == SafetyState.SAFE

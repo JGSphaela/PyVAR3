@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from pyvar3.exceptions import StorageError
 from pyvar3.storage.run_store import RunStore, _atomic_write_text
 
 
@@ -15,8 +16,16 @@ def export_derivative_csv(
     include_invalid: bool = True,
 ) -> Path:
     """Export a recovered RunStore dataset into a self-contained CSV with JSON metadata headers."""
-    report = RunStore.recover(run_dir)
+    run_root = Path(run_dir).resolve()
     dest = Path(destination)
+    dest_abs = dest.resolve()
+    if dest_abs == run_root or run_root in dest_abs.parents:
+        raise StorageError(
+            f"Refusing to write derivative export inside source RunStore directory "
+            f"{run_root}: {dest_abs}"
+        )
+
+    report = RunStore.recover(run_dir)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     df = report.dataframe.copy()

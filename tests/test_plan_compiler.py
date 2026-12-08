@@ -374,3 +374,240 @@ def test_compiler_rejects_nonfinite_and_invalid_protection_limits_direct_python(
         SweepEngine(backend).run(mutated, tmp_path / "nan_policy_blocked")
     sent_writes = [cmd for op, cmd in transport.history if op == "WRITE"]
     assert sent_writes == []
+
+
+def test_compiler_rejects_non_bool_protection_flags_and_timing_upper_bounds():
+    inv = default_lab_e5270b_inventory()
+    base = ExperimentPlan.from_dict(_base_plan_dict())
+
+    for bad_flag in ("false", 1, 0):
+        hv_plan = ExperimentPlan(
+            name=base.name,
+            instrument_family=base.instrument_family,
+            terminals=base.terminals,
+            inner_sweep=InnerSweepAxis(
+                role="Gate",
+                start_v=0.0,
+                stop_v=50.0,
+                steps=3,
+                current_compliance_a=0.01,
+            ),
+            outer_axes=base.outer_axes,
+            constant_biases=base.constant_biases,
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Gate": 60.0, "Drain": 2.0, "Source": 0.5, "Bulk": 1.0},
+                max_abs_current_by_role={"Gate": 0.02, "Drain": 0.02, "Source": 0.02, "Bulk": 0.02},
+                allow_high_voltage_above_42v=bad_flag,  # type: ignore[arg-type]
+            ),
+            acquisition=base.acquisition,
+        )
+        with pytest.raises(
+            SafetyViolationError, match="allow_high_voltage_above_42v must be a bool"
+        ):
+            PlanCompiler.compile(hv_plan, inv)
+
+        comp_plan = ExperimentPlan(
+            name=base.name,
+            instrument_family=base.instrument_family,
+            terminals=base.terminals,
+            inner_sweep=base.inner_sweep,
+            outer_axes=base.outer_axes,
+            constant_biases=base.constant_biases,
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role=base.protection.max_abs_voltage_by_role,
+                max_abs_current_by_role=base.protection.max_abs_current_by_role,
+                require_explicit_compliance=bad_flag,  # type: ignore[arg-type]
+            ),
+            acquisition=base.acquisition,
+        )
+        with pytest.raises(
+            SafetyViolationError, match="require_explicit_compliance must be a bool"
+        ):
+            PlanCompiler.compile(comp_plan, inv)
+
+    for bad_acq in (
+        AcquisitionSettings(hold_s=655.36),
+        AcquisitionSettings(delay_s=65.536),
+        AcquisitionSettings(step_delay_s=1.01),
+        AcquisitionSettings(wait_source_offset_s=1.01),
+        AcquisitionSettings(wait_meas_offset_s=1.01),
+    ):
+        timed_plan = ExperimentPlan(
+            name=base.name,
+            instrument_family=base.instrument_family,
+            terminals=base.terminals,
+            inner_sweep=base.inner_sweep,
+            outer_axes=base.outer_axes,
+            constant_biases=base.constant_biases,
+            protection=base.protection,
+            acquisition=bad_acq,
+        )
+        with pytest.raises(PlanValidationError, match="must be in 0\\.\\."):
+            PlanCompiler.compile(timed_plan, inv)
+
+
+def test_compiler_enforces_source_range_floor_and_pcomp_icomp_rules(tmp_path):
+    from pyvar3.sim.dut_models import ResistorDUT
+
+    inv = default_lab_e5270b_inventory()
+
+    def _pcomp_plan(
+        *,
+        stop_v: float,
+        src_rng: int,
+        icomp_a: float,
+        pcomp_w: float | None = None,
+        const_rng: int = 0,
+        const_icomp_a: float = 0.01,
+    ) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="source_range_pcomp_check",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=2, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=stop_v,
+                steps=3,
+                source_range_code=src_rng,
+                current_compliance_a=icomp_a,
+                power_compliance_w=pcomp_w,
+            ),
+            constant_biases=(
+                ConstantBias(
+                    role="Return",
+                    voltage_v=0.0,
+                    source_range_code=const_rng,
+                    current_compliance_a=const_icomp_a,
+                ),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 60.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.1, "Return": 0.1},
+                allow_high_voltage_above_42v=True,
+            ),
+            acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+        )
+
+    # Limited-auto 100 V floor (code 14) derates max Icomp to 20 mA even on a 1 V sweep.
+    with pytest.raises(SafetyViolationError, match="limited-auto range floor 100.0 V"):
+        PlanCompiler.compile(_pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.05), inv)
+
+    # Same limited-auto 100 V floor enforcement applies to ConstantBias DV channels.
+    with pytest.raises(SafetyViolationError, match="limited-auto range floor 100.0 V"):
+        PlanCompiler.compile(
+            _pcomp_plan(stop_v=1.0, src_rng=0, icomp_a=0.01, const_rng=14, const_icomp_a=0.05),
+            inv,
+        )
+
+    # At 50 V without Pcomp, 50 mA violates the 20 mA high-voltage ceiling; WITH Pcomp=2 W,
+    # E5260-90010 p. 4-148 allows max module Icomp across ranges in both PlanCompiler & emulator.
+    with pytest.raises(SafetyViolationError, match="max 0.02 A at 50.0 V"):
+        PlanCompiler.compile(_pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=None), inv)
+
+    valid_pcomp = _pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=2.0)
+    compiled = PlanCompiler.compile(valid_pcomp, inv)
+    assert any(cmd.startswith("WV 4,1,0,0.0,50.0,3,0.05,2.0") for cmd in compiled.preview_commands)
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        inventory=inv,
+        dut=ResistorDUT(slot_a=4, slot_b=2, resistance_ohm=10000.0),
+        interlock_closed=True,
+    )
+    backend = E5270BBackend("MOCK::PCOMP", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    res = SweepEngine(backend).run(valid_pcomp, tmp_path / "pcomp_run")
+    assert res.final_state == "COMPLETED"
+    assert res.shutdown_report.confirmed_safe is True
+
+
+def test_compiled_channel_provenance_and_auto_current_range_defaults():
+    import json
+    from pathlib import Path
+
+    inv = default_lab_e5270b_inventory()
+    plans_dir = Path(__file__).resolve().parents[1] / "examples" / "plans"
+    for preset_name in (
+        "e5270b_nmos_idvg.json",
+        "e5270b_pmos_idvg.json",
+        "e5270b_nmos_idvd_vsub.json",
+    ):
+        plan = ExperimentPlan.from_dict(
+            json.loads((plans_dir / preset_name).read_text(encoding="utf-8"))
+        )
+        for term in plan.terminals:
+            if term.measure_current:
+                assert term.current_range_code == 0, preset_name
+        compiled = PlanCompiler.compile(plan, inv)
+        for term in plan.terminals:
+            if term.measure_current:
+                assert f"RI {term.slot},0" in compiled.preview_commands
+        meta = compiled.to_dict()
+        gate_ch = next(c for c in meta["channels"] if c["role"] == "Gate")
+        assert gate_ch["programmed_current_range"] == {
+            "code": 0,
+            "mode": "AUTO",
+            "floor_a": None,
+            "full_scale_a": None,
+        }
+        assert gate_ch["actual_current_range"] == "unknown"
+        assert gate_ch["source_compliance_a"] == pytest.approx(0.01)
+
+    # Verify LIMITED_AUTO and FIXED range provenance metadata + non-inference from Icomp.
+    mixed = ExperimentPlan(
+        name="mixed_range_provenance",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(
+                role="Gate",
+                slot=4,
+                measure_current=True,
+                current_range_code=11,
+                adc_type=ADCType.HRADC,
+                filter_enabled=True,
+            ),
+            TerminalMapping(
+                role="Drain",
+                slot=1,
+                measure_current=True,
+                current_range_code=-14,
+                adc_type=ADCType.HSADC,
+            ),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate", start_v=0.0, stop_v=1.0, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Drain", voltage_v=0.5, current_compliance_a=0.05),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0},
+            max_abs_current_by_role={"Gate": 0.05, "Drain": 0.05},
+        ),
+        acquisition=AcquisitionSettings(adc_mode=2, adc_n=4, auto_zero=True),
+    )
+    meta = PlanCompiler.compile(mixed, inv).to_dict()
+    by_role = {c["role"]: c for c in meta["channels"]}
+    assert by_role["Gate"]["programmed_current_range"] == {
+        "code": 11,
+        "mode": "LIMITED_AUTO",
+        "floor_a": pytest.approx(1e-9),
+        "full_scale_a": pytest.approx(1e-9),
+    }
+    assert by_role["Gate"]["actual_current_range"] == "unknown"
+    assert by_role["Gate"]["source_compliance_a"] == pytest.approx(0.01)
+    assert by_role["Gate"]["adc_type"] == "HRADC"
+    assert by_role["Gate"]["adc_integration_mode_name"] == "PLC"
+    assert by_role["Gate"]["adc_integration_n"] == 4
+    assert by_role["Gate"]["auto_zero"] is True
+    assert by_role["Gate"]["filter_enabled"] is True
+
+    assert by_role["Drain"]["programmed_current_range"] == {
+        "code": -14,
+        "mode": "FIXED",
+        "floor_a": None,
+        "full_scale_a": pytest.approx(1e-6),
+    }
+    assert by_role["Drain"]["actual_current_range"] == "unknown"
+    assert by_role["Drain"]["source_compliance_a"] == pytest.approx(0.05)

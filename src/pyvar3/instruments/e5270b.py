@@ -50,8 +50,12 @@ class E5270BBackend(SMUInstrumentBackend):
             raise ProtocolError("E5270B returned empty *IDN? response")
 
         idn_parts = [p.strip() for p in raw_idn.split(",")]
-        model = idn_parts[1] if len(idn_parts) >= 2 else "E5270B"
-        firmware = idn_parts[3] if len(idn_parts) >= 4 else ""
+        if len(idn_parts) != 4 or not idn_parts[0] or not idn_parts[1]:
+            raise ProtocolError(
+                f"Malformed E5270B *IDN? response (expected 4 IEEE 488.2 fields): {raw_idn!r}"
+            )
+        model = idn_parts[1]
+        firmware = idn_parts[3]
         if "E5270" not in model.upper() and "E526" not in model.upper():
             raise ProtocolError(
                 f"Connected instrument *IDN? {raw_idn!r} does not identify as E5270/E5260 family"

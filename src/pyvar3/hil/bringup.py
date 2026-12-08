@@ -26,9 +26,9 @@ from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken
+from pyvar3.instruments.safety import CancellationToken, _fsync_directory
 from pyvar3.instruments.session import TimeoutPolicy
-from pyvar3.storage.run_store import RunStore
+from pyvar3.storage.run_store import RunStore, _atomic_write_text
 
 
 def _make_backend(
@@ -442,30 +442,81 @@ def run_verified_safe_shutdown(
         backend.close()
 
 
-def _find_orphaned_golden_backups(dest_abs: Path) -> list[Path]:
-    """Return sibling ``.<name>.backup-*`` paths left behind by an interrupted publish."""
+_GOLDEN_BACKUP_RECEIPT_OWNER = "pyvar3.hil.bringup"
+
+
+def _find_orphaned_golden_receipts(dest_abs: Path) -> list[Path]:
+    """Return PyVAR3-owned backup receipt files left by an interrupted publish."""
     if not dest_abs.parent.is_dir():
         return []
-    prefix = f".{dest_abs.name}.backup-"
-    return sorted(p for p in dest_abs.parent.iterdir() if p.name.startswith(prefix))
+    prefix = f".{dest_abs.name}.pyvar3-backup-"
+    return sorted(
+        p
+        for p in dest_abs.parent.iterdir()
+        if p.name.startswith(prefix) and p.name.endswith(".json")
+    )
+
+
+def _unlink_receipt(receipt_path: Path, parent_dir: Path) -> None:
+    try:
+        if receipt_path.exists():
+            receipt_path.unlink()
+            _fsync_directory(parent_dir)
+    except OSError:
+        pass
 
 
 def _handle_orphaned_golden_backups(dest_abs: Path) -> None:
-    """Recover or surface surviving hidden backup dirs from a hard-exit publish."""
-    backups = _find_orphaned_golden_backups(dest_abs)
-    if not backups:
+    """Recover or surface surviving PyVAR3-owned backup dirs from a hard-exit publish."""
+    receipts = _find_orphaned_golden_receipts(dest_abs)
+    if not receipts:
         return
 
-    surviving: list[Path] = []
-    for candidate in backups:
+    surviving: list[tuple[Path, Path]] = []
+    expected_backup_prefix = f".{dest_abs.name}.backup-"
+    for receipt_path in receipts:
+        if receipt_path.is_symlink() or not receipt_path.is_file():
+            raise StorageError(
+                f"Corrupt or non-regular golden backup receipt {receipt_path.name!r} "
+                f"for {dest_abs}."
+            )
+        try:
+            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise StorageError(
+                f"Unreadable golden backup receipt {receipt_path.name!r} for {dest_abs}: {exc}"
+            ) from exc
+        if not isinstance(payload, dict) or payload.get("owner") != _GOLDEN_BACKUP_RECEIPT_OWNER:
+            raise StorageError(
+                f"Unrecognized golden backup receipt {receipt_path.name!r} for {dest_abs}."
+            )
+        target_name = payload.get("target_name")
+        backup_name = payload.get("backup_name")
+        if (
+            target_name != dest_abs.name
+            or not isinstance(backup_name, str)
+            or not backup_name.startswith(expected_backup_prefix)
+            or "/" in backup_name
+            or "\\" in backup_name
+            or backup_name in (".", "..")
+        ):
+            raise StorageError(
+                f"Invalid golden backup receipt {receipt_path.name!r} for {dest_abs}."
+            )
+
+        candidate = dest_abs.parent / backup_name
+        if not candidate.exists() and not candidate.is_symlink():
+            _unlink_receipt(receipt_path, dest_abs.parent)
+            continue
         if not candidate.is_symlink() and candidate.is_dir():
             try:
                 if not any(candidate.iterdir()):
                     os.rmdir(candidate)
+                    _unlink_receipt(receipt_path, dest_abs.parent)
                     continue
             except OSError:
                 pass
-        surviving.append(candidate)
+        surviving.append((receipt_path, candidate))
 
     if not surviving:
         return
@@ -473,17 +524,20 @@ def _handle_orphaned_golden_backups(dest_abs: Path) -> None:
     if (
         not dest_abs.exists()
         and len(surviving) == 1
-        and not surviving[0].is_symlink()
-        and surviving[0].is_dir()
+        and not surviving[0][1].is_symlink()
+        and surviving[0][1].is_dir()
     ):
-        os.replace(surviving[0], dest_abs)
+        receipt_path, backup_dir = surviving[0]
+        os.replace(backup_dir, dest_abs)
+        _unlink_receipt(receipt_path, dest_abs.parent)
+        _fsync_directory(dest_abs.parent)
         raise StorageError(
-            f"Recovered interrupted golden capture backup {surviving[0].name!r} back to "
+            f"Recovered interrupted golden capture backup {backup_dir.name!r} back to "
             f"{dest_abs}; refusing to overwrite recovered destination. Inspect {dest_abs} or "
             "choose a fresh --out-dir."
         )
 
-    names = ", ".join(b.name for b in surviving)
+    names = ", ".join(b.name for _r, b in surviving)
     raise StorageError(
         f"Interrupted golden capture backup(s) detected for {dest_abs}: {names}. "
         "Inspect or restore the surviving backup(s) before capturing into this destination."
@@ -525,12 +579,28 @@ def _publish_staged_directory(
 
     if not dest_abs.exists():
         os.replace(stage_dir, dest_abs)
+        _fsync_directory(dest_abs.parent)
         return
 
-    backup_dir = dest_abs.parent / f".{dest_abs.name}.backup-{uuid.uuid4().hex[:8]}"
+    tag = uuid.uuid4().hex[:8]
+    backup_name = f".{dest_abs.name}.backup-{tag}"
+    backup_dir = dest_abs.parent / backup_name
+    receipt_path = dest_abs.parent / f".{dest_abs.name}.pyvar3-backup-{tag}.json"
+    receipt_payload = {
+        "owner": _GOLDEN_BACKUP_RECEIPT_OWNER,
+        "schema_version": 1,
+        "target": str(dest_abs),
+        "target_name": dest_abs.name,
+        "backup_name": backup_name,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_text(receipt_path, json.dumps(receipt_payload, indent=2, ensure_ascii=False))
+
     try:
         os.replace(dest_abs, backup_dir)
+        _fsync_directory(dest_abs.parent)
     except OSError as exc:
+        _unlink_receipt(receipt_path, dest_abs.parent)
         msg = (
             f"Cannot atomically replace golden capture destination {dest_abs} ({exc}); "
             "prior contents remain intact. Close open handles or choose a fresh --out-dir."
@@ -542,20 +612,26 @@ def _publish_staged_directory(
     try:
         if any(backup_dir.iterdir()):
             os.replace(backup_dir, dest_abs)
+            _fsync_directory(dest_abs.parent)
+            _unlink_receipt(receipt_path, dest_abs.parent)
             raise ValueError(
                 f"Refusing to overwrite non-empty golden capture destination {dest_abs}; choose "
                 "a new or empty --out-dir so prior fixtures and files remain intact."
             )
         os.replace(stage_dir, dest_abs)
+        _fsync_directory(dest_abs.parent)
     except BaseException:
         if backup_dir.exists() and not dest_abs.exists():
             try:
                 os.replace(backup_dir, dest_abs)
+                _fsync_directory(dest_abs.parent)
+                _unlink_receipt(receipt_path, dest_abs.parent)
             except OSError:
                 pass
         raise
     else:
         os.rmdir(backup_dir)
+        _unlink_receipt(receipt_path, dest_abs.parent)
 
 
 def run_capture_golden(
@@ -688,10 +764,8 @@ def run_capture_golden(
 
             rec = RunStore.recover(run_dir)
             raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
-            raw_payload = (
-                raw_txt_path.read_text(encoding="utf-8") if raw_txt_path.is_file() else ""
-            )
-            (stage_dir / f"{label}.raw.txt").write_text(raw_payload, encoding="utf-8")
+            raw_bytes = raw_txt_path.read_bytes() if raw_txt_path.is_file() else b""
+            (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
             index["cases"][label] = {
                 "fmt": fmt,
                 "sweep_mode": int(mode),

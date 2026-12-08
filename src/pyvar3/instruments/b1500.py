@@ -50,8 +50,12 @@ class B1500Backend(SMUInstrumentBackend):
             raise ProtocolError("B1500 returned empty *IDN? response")
 
         idn_parts = [p.strip() for p in raw_idn.split(",")]
-        model = idn_parts[1] if len(idn_parts) >= 2 else "B1500A"
-        firmware = idn_parts[3] if len(idn_parts) >= 4 else ""
+        if len(idn_parts) != 4 or not idn_parts[0] or not idn_parts[1]:
+            raise ProtocolError(
+                f"Malformed B1500 *IDN? response (expected 4 IEEE 488.2 fields): {raw_idn!r}"
+            )
+        model = idn_parts[1]
+        firmware = idn_parts[3]
         if "B150" not in model.upper():
             raise ProtocolError(
                 f"Connected instrument *IDN? {raw_idn!r} does not identify as B150x family"

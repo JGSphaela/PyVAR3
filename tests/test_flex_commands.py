@@ -32,8 +32,25 @@ def test_fmt_validation():
 
 def test_wt_preserves_explicit_zero_intermediate_delays():
     assert fc.cmd_sweep_timing(0.0, 0.0) == "WT 0.0,0.0"
-    assert fc.cmd_sweep_timing(0.0, 0.0, sdelay=0.0, tdelay=0.2) == "WT 0.0,0.0,0.0,0.2"
+    assert fc.cmd_sweep_timing(0.0, 0.5, sdelay=0.0, tdelay=0.2) == "WT 0.0,0.5,0.0,0.2"
     assert fc.cmd_sweep_timing(0.0, 0.0, mdelay=0.05) == "WT 0.0,0.0,0.0,0.0,0.05"
+
+
+def test_wt_enforces_e5260_90010_upper_bounds_and_tdelay_invariant():
+    assert (
+        fc.cmd_sweep_timing(655.35, 65.535, sdelay=1.0, tdelay=65.535, mdelay=65.535)
+        == "WT 655.35,65.535,1.0,65.535,65.535"
+    )
+    with pytest.raises(ValueError, match="WT hold"):
+        fc.cmd_sweep_timing(655.36, 0.0)
+    with pytest.raises(ValueError, match="WT delay"):
+        fc.cmd_sweep_timing(0.0, 65.536)
+    with pytest.raises(ValueError, match="WT sdelay"):
+        fc.cmd_sweep_timing(0.0, 0.0, sdelay=1.01)
+    with pytest.raises(ValueError, match="WT tdelay"):
+        fc.cmd_sweep_timing(0.0, 0.2, tdelay=0.3)
+    with pytest.raises(ValueError, match="WT mdelay"):
+        fc.cmd_sweep_timing(0.0, 0.0, mdelay=65.536)
 
 
 def test_wv_and_dv_guard_finiteness_negative_ranges_and_positional_args():

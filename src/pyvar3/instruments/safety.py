@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -187,6 +188,26 @@ def default_state_root() -> Path:
 def default_latch_dir() -> Path:
     """Return directory for persisted per-resource safety latch fault files."""
     return default_state_root() / "safety_latches"
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Flush POSIX directory entry metadata after atomic replace/unlink operations."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS, errno.ENOENT):
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
 
 
 class SafetyLatch:
@@ -498,6 +519,7 @@ class SafetyLatch:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self._latch_file)
+            _fsync_directory(self._latch_file.parent)
             tmp = None
         except OSError as exc:
             if tmp is not None:
@@ -530,13 +552,22 @@ class SafetyLatch:
         if not markers and self._latch_file.exists():
             clearable.append(self._latch_file)
 
+        unlinked_parents: set[Path] = set()
         for path in clearable:
             try:
                 if path.exists():
                     path.unlink()
+                    unlinked_parents.add(path.parent)
             except OSError as exc:
                 raise SafetyLatchError(
                     f"Failed clearing safety latch file {path}: {exc}"
+                ) from exc
+        for parent_dir in sorted(unlinked_parents):
+            try:
+                _fsync_directory(parent_dir)
+            except OSError as exc:
+                raise SafetyLatchError(
+                    f"Failed syncing safety latch directory {parent_dir}: {exc}"
                 ) from exc
         return preserved
 
@@ -601,6 +632,7 @@ class SafetyLatch:
                         and loaded.get("pid") == os.getpid()
                     ):
                         self._latch_file.unlink()
+                        _fsync_directory(self._latch_file.parent)
                 except OSError as exc:
                     raise SafetyLatchError(
                         f"Failed clearing provisional safety marker {self._latch_file}: {exc}"

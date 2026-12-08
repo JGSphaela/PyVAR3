@@ -8,14 +8,14 @@
       "slot": 1,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11
+      "current_range_code": 0
     },
     {
       "role": "Gate",
       "slot": 4,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11
+      "current_range_code": 0
     },
     {
       "role": "Bulk",
@@ -28,7 +28,7 @@
       "slot": 2,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11
+      "current_range_code": 0
     }
   ],
   "inner_sweep": {

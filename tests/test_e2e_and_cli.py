@@ -1353,3 +1353,43 @@ def test_capture_golden_subprocess_hard_exit_and_backup_recovery(tmp_path):
     )
     idx = json.loads((fresh_dest / "golden_index.json").read_text(encoding="utf-8"))
     assert len(idx["cases"]) == 7
+
+
+def test_capture_golden_preserves_wire_crlf_and_leaves_unowned_backups_untouched(tmp_path):
+    gold_dest = tmp_path / "gold"
+    gold_dest.mkdir()
+    # Unrelated sibling directories without PyVAR3 backup receipts MUST remain untouched!
+    user_empty = tmp_path / ".gold.backup-user-empty"
+    user_empty.mkdir()
+    user_notes = tmp_path / ".gold.backup-user-notes"
+    user_notes.mkdir()
+    (user_notes / "keep.txt").write_text("user folder", encoding="utf-8")
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    run_capture_golden(
+        "MOCK::GOLD_BIN_AND_RECEIPT",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_dest,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+
+    assert user_empty.is_dir()
+    assert user_notes.is_dir()
+    assert (user_notes / "keep.txt").read_text(encoding="utf-8") == "user folder"
+    assert [p for p in tmp_path.iterdir() if ".pyvar3-backup-" in p.name] == []
+
+    raw_bytes = (gold_dest / "normal_linear_fmt21.raw.txt").read_bytes()
+    assert raw_bytes.endswith(b"\r\n")

@@ -8,7 +8,7 @@
       "slot": 4,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11,
+      "current_range_code": 0,
       "voltage_range_code": 0,
       "adc_type": 0
     },
@@ -17,7 +17,7 @@
       "slot": 1,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11,
+      "current_range_code": 0,
       "voltage_range_code": 0,
       "adc_type": 0
     },
@@ -26,7 +26,7 @@
       "slot": 2,
       "measure_current": true,
       "measure_voltage": false,
-      "current_range_code": 11,
+      "current_range_code": 0,
       "voltage_range_code": 0,
       "adc_type": 0
     },

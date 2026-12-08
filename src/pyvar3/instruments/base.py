@@ -40,8 +40,10 @@ logger = logging.getLogger(__name__)
 _MAX_EXPECTED_NUB = 500_000
 
 
-def _parse_error_query_response(raw: str) -> tuple[int, ...]:
+def _parse_error_query_response(raw: str, *, mode: int = 0) -> tuple[int, ...]:
     """Parse a FLEX ``ERR?`` / ``ERR? 1`` reply strictly (fail closed on blank/malformed)."""
+    if mode not in (0, 1):
+        raise ValueError(f"ERR? mode must be 0 or 1, got {mode}")
     text = raw.strip()
     if not text:
         raise ProtocolError(f"Empty ERR? response: {raw!r}")
@@ -52,9 +54,11 @@ def _parse_error_query_response(raw: str) -> tuple[int, ...]:
         if not tok or not re.fullmatch(r"\d+", tok):
             raise ProtocolError(f"Malformed ERR? response: {raw!r}")
         codes.append(int(tok))
-    if len(codes) not in (1, 4):
+    expected_len = 4 if mode == 0 else 1
+    if len(codes) != expected_len:
         raise ProtocolError(
-            f"Unexpected ERR? field count ({len(codes)}) in response: {raw!r}"
+            f"Unexpected ERR? (mode={mode}) field count ({len(codes)}, expected {expected_len}) "
+            f"in response: {raw!r}"
         )
     return tuple(codes)
 
@@ -190,7 +194,12 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_command_ack: bool = False
         self._last_abort_dcl_succeeded: bool = False
         self._acquisition_active: bool = False
+        self._outputs_may_be_energized: bool = False
         self._inventory: MainframeInventory | None = None
+
+    @property
+    def outputs_may_be_energized(self) -> bool:
+        return self._outputs_may_be_energized
 
     @property
     def transport(self) -> VisaTransport:
@@ -269,7 +278,7 @@ class SMUInstrumentBackend(ABC):
 
     def _query_errors(self) -> list[int]:
         raw = self.transport.query(fc.cmd_query_error(0))
-        codes = _parse_error_query_response(raw)
+        codes = _parse_error_query_response(raw, mode=0)
         return [c for c in codes if c != 0]
 
     def _raise_if_errors(self, *, ignore_codes: frozenset[int] = frozenset()) -> list[int]:
@@ -314,6 +323,7 @@ class SMUInstrumentBackend(ABC):
             # *RST restores Table 2-5 CM 1 (auto-cal ON); latch before reset so any failure
             # runs verified_safe_shutdown() to verify CM 0 rather than leaving CM 1 behind.
             self.safety_latch.mark_energized()
+            self._outputs_may_be_energized = True
             try:
                 self.transport.write(fc.cmd_reset())
                 _configure_init_state()
@@ -322,6 +332,8 @@ class SMUInstrumentBackend(ABC):
                 raise
             if disable_auto_cal:
                 self.safety_latch.clear_provisional_marker()
+                if self.safety_latch.state == SafetyState.SAFE:
+                    self._outputs_may_be_energized = False
             return
 
         _configure_init_state()
@@ -381,6 +393,7 @@ class SMUInstrumentBackend(ABC):
 
         # Enable channels and program primary staircase sweep source only after pre-setup validates.
         self.safety_latch.mark_energized()
+        self._outputs_may_be_energized = True
         self.transport.write(fc.cmd_enable_channels(setup.enabled_slots))
         self.transport.write(
             fc.cmd_voltage_sweep(
@@ -402,6 +415,7 @@ class SMUInstrumentBackend(ABC):
         self.safety_latch.assert_can_energize()
         self.session.set_deadline_s(self.timeouts.command_s)
         self.safety_latch.mark_energized()
+        self._outputs_may_be_energized = True
         for bias in biases:
             self.transport.write(
                 fc.cmd_force_voltage(
@@ -429,6 +443,19 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_latency_s = None
         self._last_abort_command_ack = False
         self._last_abort_dcl_succeeded = False
+
+        if token.is_cancelled:
+            return SweepExecutionOutcome(
+                parsed=parse_sweep_response("", schema),
+                aborted_by_user=True,
+                sweep_interrupted=False,
+                salvaged_points=0,
+                expected_points=schema.expected_points,
+                abort_readback_ok=True,
+                abort_readback_error=None,
+                abort_latency_s=0.0,
+                abort_escalated_to_device_clear=False,
+            )
 
         self.session.set_deadline_s(self.timeouts.command_s)
         if schema.timestamps_enabled:
@@ -757,7 +784,11 @@ class SMUInstrumentBackend(ABC):
         otherwise latches UNKNOWN_OUTPUT_STATE.
         """
         if not self.session.is_open:
-            was_safe = self.safety_latch.state == SafetyState.SAFE
+            was_safe = (
+                self.safety_latch.state == SafetyState.SAFE
+                and not self._outputs_may_be_energized
+            )
+            self._outputs_may_be_energized = False
             report = ShutdownReport(
                 confirmed_safe=was_safe,
                 reason=reason,
@@ -873,13 +904,14 @@ class SMUInstrumentBackend(ABC):
         try:
             err_resp = self.transport.query(fc.cmd_query_error(0)).strip()
             steps.append("ERR?")
-            err_codes = _parse_error_query_response(err_resp)
+            err_codes = _parse_error_query_response(err_resp, mode=0)
             nonzero_err = [c for c in err_codes if c not in (0, 227)]
             if nonzero_err:
                 errors.append(f"Shutdown ERR? nonzero codes: {nonzero_err}")
         except Exception as exc:
             errors.append(f"ERR? query failed during shutdown: {exc}")
 
+        self._outputs_may_be_energized = False
         confirmed = (
             len(errors) == 0
             and ("CL" in steps)
@@ -907,7 +939,10 @@ class SMUInstrumentBackend(ABC):
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         try:
-            if self.safety_latch.state == SafetyState.ENERGIZED:
+            if (
+                self.safety_latch.state == SafetyState.ENERGIZED
+                or self._outputs_may_be_energized
+            ):
                 self.verified_safe_shutdown("context manager exit")
         finally:
             self.close()

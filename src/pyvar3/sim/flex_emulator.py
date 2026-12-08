@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from pyvar3.exceptions import InstrumentTimeoutError
 from pyvar3.instruments.capabilities import (
     CURRENT_RANGE_FULLSCALE_A,
+    VOLTAGE_RANGE_FULLSCALE_V,
     ADCType,
     InstrumentFamily,
     MainframeInventory,
@@ -583,7 +584,11 @@ class FlexInstrumentEmulator:
                 self.interlock_tripped_bit = True
                 self._push_error(202)
                 return
-            if abs(icomp) > cap.max_icomp_for_voltage(abs(voltage)):
+            range_floor_v = (
+                VOLTAGE_RANGE_FULLSCALE_V.get(v_range, 0.0) if v_range > 0 else 0.0
+            )
+            eff_v = max(abs(voltage), range_floor_v)
+            if abs(icomp) > cap.max_icomp_for_voltage(eff_v):
                 self._push_error(123)
                 return
             self.forced_voltages[ch] = voltage
@@ -611,7 +616,18 @@ class FlexInstrumentEmulator:
             if v_range not in cap.valid_v_source_ranges or peak_v > cap.max_voltage_v:
                 self._push_error(124)
                 return
-            if abs(icomp) > cap.max_icomp_for_voltage(peak_v):
+            if pcomp is not None:
+                if not math.isfinite(pcomp) or pcomp < 0.001 or pcomp > cap.max_power_w:
+                    self._push_error(123)
+                    return
+                hw_max_i = cap.max_icomp_for_voltage(0.0)
+            else:
+                range_floor_v = (
+                    VOLTAGE_RANGE_FULLSCALE_V.get(v_range, 0.0) if v_range > 0 else 0.0
+                )
+                eff_v = max(peak_v, range_floor_v)
+                hw_max_i = cap.max_icomp_for_voltage(eff_v)
+            if abs(icomp) > hw_max_i:
                 self._push_error(123)
                 return
             if mode.is_log and (start_v == 0.0 or stop_v == 0.0 or start_v * stop_v < 0):

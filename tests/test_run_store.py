@@ -4,6 +4,7 @@
 import importlib.metadata
 import json
 import subprocess
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -286,7 +287,7 @@ def test_run_store_raw_rebuild_preserves_journal_incomplete_flag_on_error_227(tm
     def _inject_227_after_xe(cmd: str) -> str:
         if cmd.strip().upper().startswith("ERR?") and state["inject_next_err"]:
             state["inject_next_err"] = False
-            return "227\r\n"
+            return "227,0,0,0\r\n"
         resp = orig_query(cmd)
         if cmd.strip().upper() == "WM 2,1":
             # Arm error 227 for the post-XE ERR? check right after WM/WV configuration finishes.
@@ -346,20 +347,23 @@ def test_manifest_does_not_attribute_cwd_git_commit_to_installed_pyvar3(tmp_path
         text=True,
     ).strip()
 
-    fake_pkg_init = (
-        lab_repo / ".venv" / "lib" / "python3.12" / "site-packages" / "pyvar3" / "__init__.py"
-    )
+    site_root = lab_repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    fake_pkg_init = site_root / "pyvar3" / "__init__.py"
     fake_pkg_init.parent.mkdir(parents=True)
     fake_pkg_init.write_text("", encoding="utf-8")
 
     class _FakeDist:
-        def __init__(self, direct_url_text: str | None) -> None:
+        def __init__(self, direct_url_text: str | None, root: Path = site_root) -> None:
             self._direct_url_text = direct_url_text
+            self._root = root
 
         def read_text(self, filename: str) -> str | None:
             if filename == "direct_url.json":
                 return self._direct_url_text
             return None
+
+        def locate_file(self, filename: str) -> Path:
+            return self._root / filename
 
     monkeypatch.setattr(pyvar3, "__file__", str(fake_pkg_init))
     monkeypatch.delattr(pyvar3, "__git_commit__", raising=False)
@@ -377,10 +381,108 @@ def test_manifest_does_not_attribute_cwd_git_commit_to_installed_pyvar3(tmp_path
     assert m1["git_commit"] != lab_sha
     assert m1["working_dir_git_commit"] == lab_sha
 
-    # 2. Wheel with direct_url VCS metadata -> uses wheel's commit_id, NOT CWD repo SHA.
+    # 2. Wheel with direct_url VCS metadata owning pyvar3.__file__ -> uses wheel commit_id.
     vcs_json = json.dumps({"vcs_info": {"vcs": "git", "commit_id": "deadbeef1234"}})
     monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: _FakeDist(vcs_json))
     store2 = RunStore.create_run(tmp_path / "runs_with_vcs", compiled, inv, plan)
     m2 = json.loads(store2.manifest_path.read_text(encoding="utf-8"))
     assert m2["git_commit"] == "deadbeef1234"
     assert m2["working_dir_git_commit"] == lab_sha
+
+    # 3. Mixed install (4844068521): installed dist does NOT own PYTHONPATH checkout -> ignore dist.
+    alt_repo = tmp_path / "alt_checkout"
+    alt_init = alt_repo / "src" / "pyvar3" / "__init__.py"
+    alt_init.parent.mkdir(parents=True)
+    alt_init.write_text("", encoding="utf-8")
+    alt_git_args = [
+        "git",
+        "-C",
+        str(alt_repo),
+        "-c",
+        "user.name=Alt Dev",
+        "-c",
+        "user.email=alt@example.com",
+    ]
+    subprocess.run([*alt_git_args, "init"], check=True, capture_output=True, text=True)
+    subprocess.run([*alt_git_args, "add", "."], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [*alt_git_args, "commit", "-m", "alternate checkout"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    alt_sha = subprocess.check_output(
+        ["git", "-C", str(alt_repo), "rev-parse", "--short", "HEAD"],
+        text=True,
+    ).strip()
+
+    monkeypatch.setattr(pyvar3, "__file__", str(alt_init))
+    store3 = RunStore.create_run(tmp_path / "runs_mixed_git", compiled, inv, plan)
+    m3 = json.loads(store3.manifest_path.read_text(encoding="utf-8"))
+    assert m3["git_commit"] == alt_sha
+    assert m3["git_commit"] != "deadbeef1234"
+    assert m3["working_dir_git_commit"] == lab_sha
+
+    # 4. Mixed install where active pyvar3 is an unpacked non-git copy -> 'unknown' (not dist).
+    unpacked_init = tmp_path / "unpacked_copy" / "pyvar3" / "__init__.py"
+    unpacked_init.parent.mkdir(parents=True)
+    unpacked_init.write_text("", encoding="utf-8")
+    monkeypatch.setattr(pyvar3, "__file__", str(unpacked_init))
+    store4 = RunStore.create_run(tmp_path / "runs_mixed_nongit", compiled, inv, plan)
+    m4 = json.loads(store4.manifest_path.read_text(encoding="utf-8"))
+    assert m4["git_commit"] == "unknown"
+
+
+def test_run_store_recovers_valid_prefix_when_chunks_jsonl_has_torn_utf8(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend = E5270BBackend(
+        "MOCK::TORN_UTF8", transport_factory=lambda _r, _t: MockVisaTransport(emu)
+    )
+    res = SweepEngine(backend).run(_plan_2d(), tmp_path)
+    chunks_file = res.run_dir / "chunks.jsonl"
+    chunks_file.write_bytes(chunks_file.read_bytes() + b"\xff\xfe\x80{\"chunk_id\": 99\n")
+
+    rec = RunStore.recover(res.run_dir)
+    assert len(rec.committed_chunks) == 2
+    assert len(rec.dataframe) == 10
+    assert any("Torn/corrupt UTF-8 JSONL line" in err for err in rec.integrity_errors)
+
+
+def test_derivative_csv_rejects_self_overwrite_and_includes_channel_provenance(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend = E5270BBackend(
+        "MOCK::EXPORT_GUARD", transport_factory=lambda _r, _t: MockVisaTransport(emu)
+    )
+    res = SweepEngine(backend).run(_plan_2d(), tmp_path)
+    manifest_before = (res.run_dir / "manifest.json").read_bytes()
+    csv_before = (res.run_dir / "data.csv").read_bytes()
+
+    for bad_dest in (
+        res.run_dir,
+        res.run_dir / "data.csv",
+        res.run_dir / "manifest.json",
+        res.run_dir / "export.csv",
+        res.run_dir / "raw" / "nested.csv",
+    ):
+        with pytest.raises(StorageError, match="inside source RunStore"):
+            export_derivative_csv(res.run_dir, bad_dest)
+
+    assert (res.run_dir / "manifest.json").read_bytes() == manifest_before
+    assert (res.run_dir / "data.csv").read_bytes() == csv_before
+
+    ext_csv = export_derivative_csv(res.run_dir, tmp_path / "derived.csv")
+    header_lines = [
+        line for line in ext_csv.read_text(encoding="utf-8").splitlines() if line.startswith("# ")
+    ]
+    eff_line = next(line for line in header_lines if line.startswith("# effective_plan: "))
+    eff = json.loads(eff_line.removeprefix("# effective_plan: "))
+    force_ch = next(c for c in eff["channels"] if c["role"] == "Force")
+    assert force_ch["programmed_current_range"]["mode"] == "AUTO"
+    assert force_ch["actual_current_range"] == "unknown"
+    assert force_ch["source_compliance_a"] == pytest.approx(0.01)

@@ -16,6 +16,21 @@ _SHARED_RM: pyvisa.ResourceManager | None = None
 _SHARED_RM_FACTORY: object | None = None
 
 
+def _is_resource_manager_usable(rm: object) -> bool:
+    """Return True if a cached ResourceManager is still open and has a valid session."""
+    if getattr(rm, "closed", False):
+        return False
+    has_session_attr = hasattr(type(rm), "session") or "session" in getattr(rm, "__dict__", {})
+    if has_session_attr:
+        try:
+            sess = getattr(rm, "session")
+        except Exception:
+            return False
+        if sess is None:
+            return False
+    return True
+
+
 def get_shared_resource_manager() -> pyvisa.ResourceManager:
     """Return a process-shared default PyVISA ResourceManager (never closed per-session)."""
     import pyvisa as pv
@@ -23,7 +38,11 @@ def get_shared_resource_manager() -> pyvisa.ResourceManager:
     factory = pv.ResourceManager
     with _SHARED_RM_LOCK:
         global _SHARED_RM, _SHARED_RM_FACTORY
-        if _SHARED_RM is None or _SHARED_RM_FACTORY is not factory:
+        if (
+            _SHARED_RM is None
+            or _SHARED_RM_FACTORY is not factory
+            or not _is_resource_manager_usable(_SHARED_RM)
+        ):
             _SHARED_RM = factory()
             _SHARED_RM_FACTORY = factory
         return _SHARED_RM

@@ -218,24 +218,26 @@ def cmd_sweep_timing(
     """Set sweep timing (`WT hold,delay[,sdelay[,tdelay[,mdelay]]]`, p. 4-145)."""
     h = _require_finite(hold, "hold")
     d = _require_finite(delay, "delay")
-    if h < 0 or d < 0:
-        raise ValueError("WT hold and delay must be >= 0")
+    if not (0.0 <= h <= 655.35):
+        raise ValueError(f"WT hold must be in 0..655.35 s, got {h}")
+    if not (0.0 <= d <= 65.535):
+        raise ValueError(f"WT delay must be in 0..65.535 s, got {d}")
 
     parts = [_fmt_float(h), _fmt_float(d)]
     if sdelay is not None or tdelay is not None or mdelay is not None:
         sd = _require_finite(0.0 if sdelay is None else sdelay, "sdelay")
-        if sd < 0:
-            raise ValueError("WT sdelay must be >= 0")
+        if not (0.0 <= sd <= 1.0):
+            raise ValueError(f"WT sdelay must be in 0..1.0 s, got {sd}")
         parts.append(_fmt_float(sd))
     if tdelay is not None or mdelay is not None:
         td = _require_finite(0.0 if tdelay is None else tdelay, "tdelay")
-        if td < 0:
-            raise ValueError("WT tdelay must be >= 0")
+        if not (0.0 <= td <= d):
+            raise ValueError(f"WT tdelay must be in 0..delay ({d} s), got {td}")
         parts.append(_fmt_float(td))
     if mdelay is not None:
         md = _require_finite(mdelay, "mdelay")
-        if md < 0:
-            raise ValueError("WT mdelay must be >= 0")
+        if not (0.0 <= md <= 65.535):
+            raise ValueError(f"WT mdelay must be in 0..65.535 s, got {md}")
         parts.append(_fmt_float(md))
     return "WT " + ",".join(parts)
 

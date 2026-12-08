@@ -23,7 +23,7 @@ from pyvar3.experiment.compiler import CompiledExperimentPlan, PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.instruments.capabilities import MainframeInventory
 from pyvar3.instruments.flex_parser import ParsedSweepResult, parse_sweep_response
-from pyvar3.instruments.safety import ShutdownReport
+from pyvar3.instruments.safety import ShutdownReport, _fsync_directory
 from pyvar3.storage.dataframe import build_chunk_dataframe
 
 
@@ -74,54 +74,87 @@ def _sanitize_slug(name: str) -> str:
     return (slug[:40] or "run")
 
 
+def _distribution_owns_package(
+    dist: importlib.metadata.Distribution,
+    pkg_file: Path | None,
+) -> bool:
+    """Return True only if ``dist`` owns the actually imported ``pyvar3.__file__``."""
+    if pkg_file is None:
+        return False
+    try:
+        located = dist.locate_file("pyvar3/__init__.py")
+        if located is not None and Path(located).resolve() == pkg_file:
+            return True
+    except Exception:
+        pass
+    try:
+        files = dist.files
+        if files:
+            for rel in files:
+                rel_posix = Path(rel).as_posix()
+                if rel_posix == "pyvar3/__init__.py" or rel_posix.endswith("/pyvar3/__init__.py"):
+                    if Path(dist.locate_file(rel)).resolve() == pkg_file:
+                        return True
+    except Exception:
+        pass
+    return False
+
+
 def _detect_pyvar3_git_commit() -> str:
     """Resolve PyVAR3's own package commit (never attributing an unrelated CWD repo)."""
     build_rev = getattr(pyvar3, "__git_commit__", None)
     if isinstance(build_rev, str) and build_rev.strip():
         return build_rev.strip()
 
+    pkg_file_raw = getattr(pyvar3, "__file__", None)
+    pkg_file: Path | None = None
+    if isinstance(pkg_file_raw, str) and pkg_file_raw:
+        pkg_file = Path(pkg_file_raw).resolve()
+
     try:
         dist = importlib.metadata.distribution("pyvar3")
-        direct_url_raw = dist.read_text("direct_url.json")
-        if direct_url_raw:
-            direct_url = json.loads(direct_url_raw)
-            vcs_info = direct_url.get("vcs_info")
-            if isinstance(vcs_info, dict):
-                commit_id = vcs_info.get("commit_id")
-                if isinstance(commit_id, str) and commit_id.strip():
-                    return commit_id.strip()
+        if _distribution_owns_package(dist, pkg_file):
+            direct_url_raw = dist.read_text("direct_url.json")
+            if direct_url_raw:
+                direct_url = json.loads(direct_url_raw)
+                vcs_info = direct_url.get("vcs_info")
+                if isinstance(vcs_info, dict):
+                    commit_id = vcs_info.get("commit_id")
+                    if isinstance(commit_id, str) and commit_id.strip():
+                        return commit_id.strip()
     except Exception:
         pass
 
-    pkg_file_raw = getattr(pyvar3, "__file__", None)
-    if isinstance(pkg_file_raw, str) and pkg_file_raw:
-        pkg_file = Path(pkg_file_raw).resolve()
-        if "site-packages" not in pkg_file.parts and "dist-packages" not in pkg_file.parts:
-            try:
-                top_res = subprocess.run(
-                    ["git", "-C", str(pkg_file.parent), "rev-parse", "--show-toplevel"],
-                    capture_output=True,
-                    text=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=False,
-                )
-                if top_res.returncode == 0 and top_res.stdout.strip():
-                    top_dir = Path(top_res.stdout.strip()).resolve()
-                    expected_init = (top_dir / "src" / "pyvar3" / "__init__.py").resolve()
-                    if expected_init == pkg_file:
-                        rev_res = subprocess.run(
-                            ["git", "-C", str(top_dir), "rev-parse", "--short", "HEAD"],
-                            capture_output=True,
-                            text=True,
-                            stdin=subprocess.DEVNULL,
-                            timeout=2.0,
-                            check=False,
-                        )
-                        if rev_res.returncode == 0 and rev_res.stdout.strip():
-                            return rev_res.stdout.strip()
-            except Exception:
-                pass
+    if (
+        pkg_file is not None
+        and "site-packages" not in pkg_file.parts
+        and "dist-packages" not in pkg_file.parts
+    ):
+        try:
+            top_res = subprocess.run(
+                ["git", "-C", str(pkg_file.parent), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if top_res.returncode == 0 and top_res.stdout.strip():
+                top_dir = Path(top_res.stdout.strip()).resolve()
+                expected_init = (top_dir / "src" / "pyvar3" / "__init__.py").resolve()
+                if expected_init == pkg_file:
+                    rev_res = subprocess.run(
+                        ["git", "-C", str(top_dir), "rev-parse", "--short", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                    )
+                    if rev_res.returncode == 0 and rev_res.stdout.strip():
+                        return rev_res.stdout.strip()
+        except Exception:
+            pass
 
     return "unknown"
 
@@ -153,6 +186,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
+        _fsync_directory(path.parent)
     except OSError as exc:
         try:
             if tmp_path.exists():
@@ -364,6 +398,7 @@ class RunStore:
                 rf.write(raw_bytes)
                 rf.flush()
                 os.fsync(rf.fileno())
+            _fsync_directory(self.raw_dir)
         except OSError as exc:
             raise StorageError(f"Failed writing raw chunk {raw_abs}: {exc}") from exc
 
@@ -413,6 +448,7 @@ class RunStore:
                 jf.write(record_line)
                 jf.flush()
                 os.fsync(jf.fileno())
+            _fsync_directory(self.run_dir)
         except OSError as exc:
             raise StorageError(
                 f"Failed committing chunk {chunk.chunk_id} to chunks.jsonl: {exc}"
@@ -504,14 +540,24 @@ class RunStore:
         expected_csv_rows = 0
 
         if chunks_path.is_file():
-            lines = chunks_path.read_text(encoding="utf-8").splitlines()
-            for idx, line in enumerate(lines):
-                if not line.strip():
+            raw_lines = chunks_path.read_bytes().splitlines()
+            for idx, raw_line in enumerate(raw_lines):
+                if not raw_line.strip():
+                    continue
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    integrity_errors.append(f"Torn/corrupt UTF-8 JSONL line {idx + 1}: {exc}")
                     continue
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError as exc:
                     integrity_errors.append(f"Torn/corrupt JSONL line {idx + 1}: {exc}")
+                    continue
+                if not isinstance(rec, dict):
+                    integrity_errors.append(
+                        f"Invalid JSONL object type on line {idx + 1}: {type(rec).__name__}"
+                    )
                     continue
 
                 cid = rec.get("chunk_id")

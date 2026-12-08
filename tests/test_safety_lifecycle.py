@@ -1,11 +1,13 @@
 """Fault-injection and safety lifecycle tests (Issues #5 & #12)."""
 
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,6 +35,7 @@ from pyvar3.experiment.plan import (
 from pyvar3.hil.bringup import run_verified_safe_shutdown
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import (
+    ADCType,
     InstrumentFamily,
     SMUModuleType,
     build_slot_capability,
@@ -40,7 +43,7 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState
+from pyvar3.instruments.safety import CancellationToken, CancelMode, SafetyLatch, SafetyState
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.dut_models import ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
@@ -1373,7 +1376,7 @@ def test_competing_open_and_alias_resolution_do_not_close_shared_resource_manage
 
 @pytest.mark.parametrize(
     "bad_err_reply",
-    ["", "   ", "\r\n", ",", ",,,", "0,", "0,,0", "0,0", "0,1,2", "ERR0", "-1"],
+    ["", "   ", "\r\n", ",", ",,,", "0,", "0,,0", "0", "227", "0,0", "0,1,2", "ERR0", "-1"],
 )
 def test_malformed_err_query_fails_closed_in_preflight_and_shutdown(
     tmp_path, bad_err_reply
@@ -1430,3 +1433,254 @@ def test_malformed_err_query_fails_closed_in_preflight_and_shutdown(
     assert reloaded.state == SafetyState.UNKNOWN_OUTPUT_STATE
     with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
         reloaded.assert_can_energize()
+
+
+def test_err_query_mode_strict_field_count():
+    from pyvar3.instruments.base import _parse_error_query_response
+
+    assert _parse_error_query_response("0,0,0,0\r\n", mode=0) == (0, 0, 0, 0)
+    assert _parse_error_query_response("227\r\n", mode=1) == (227,)
+    with pytest.raises(ProtocolError, match="mode=0"):
+        _parse_error_query_response("227\r\n", mode=0)
+    with pytest.raises(ProtocolError, match="mode=1"):
+        _parse_error_query_response("0,0,0,0\r\n", mode=1)
+
+
+@pytest.mark.parametrize(
+    "bad_idn",
+    [
+        "",
+        "GARBAGE\r\n",
+        "Keysight,E5270B,0\r\n",
+        ",E5270B,0,B.01.04\r\n",
+        "Keysight,,0,B.01.04\r\n",
+    ],
+)
+def test_malformed_idn_fails_closed_on_e5270b_and_b1500(bad_idn):
+    for cls, family, label in (
+        (E5270BBackend, InstrumentFamily.E5270B, "E5270B"),
+        (B1500Backend, InstrumentFamily.B1500, "B1500"),
+    ):
+        emu = FlexInstrumentEmulator(family=family)
+        tr = MockVisaTransport(emu)
+        orig_query = tr.query
+        tr.query = (  # type: ignore[method-assign]
+            lambda cmd, oq=orig_query: bad_idn if cmd.strip().upper() == "*IDN?" else oq(cmd)
+        )
+        backend = cls(f"MOCK::BAD_IDN_{label}", transport_factory=lambda _r, _t, t=tr: t)
+        backend.connect()
+        try:
+            with pytest.raises(ProtocolError, match="\\*IDN\\?"):
+                backend.discover_inventory()
+        finally:
+            backend.close()
+
+
+def test_mid_run_unknown_latch_still_executes_hardware_shutdown(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.01,
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::MID_RUN_UNKNOWN", transport_factory=lambda _r, _t: tr)
+    state = {"done": False, "observed_unknown": False}
+
+    def _corrupt_latch_mid_run() -> None:
+        if not state["done"]:
+            state["done"] = True
+            latch_file = backend.safety_latch._latch_file
+            assert latch_file is not None
+            # Simulate external corruption/overwrite turning the latch UNKNOWN_OUTPUT_STATE mid-XE.
+            latch_file.write_text("{corrupt-mid-run", encoding="utf-8")
+            state["observed_unknown"] = (
+                backend.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+            )
+
+    res = SweepEngine(backend).run(
+        _resistor_plan(),
+        tmp_path / "mid_run_unknown",
+        on_xe_in_flight=_corrupt_latch_mid_run,
+    )
+
+    assert state["observed_unknown"] is True
+    assert res.final_state == "COMPLETED"
+    assert res.shutdown_report.confirmed_safe is True
+    assert emu.enabled_channels == set()
+    assert backend.outputs_may_be_energized is False
+    assert any(op == "WRITE" and cmd == "IN" for op, cmd in tr.history)
+    assert any(op == "WRITE" and cmd == "CL" for op, cmd in tr.history)
+    assert any(op == "WRITE" and cmd == "CM 0" for op, cmd in tr.history)
+    assert backend.safety_latch.state == SafetyState.SAFE
+
+
+@pytest.mark.parametrize("cancel_mode", [CancelMode.ACTIVE_ABORT, CancelMode.STOP_AFTER_CURVE])
+def test_precancelled_sweep_engine_and_execute_inner_sweep_emit_zero_stimulus(
+    tmp_path, cancel_mode
+):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend(
+        f"MOCK::PRECANCEL_{cancel_mode.value}", transport_factory=lambda _r, _t: tr
+    )
+    token = CancellationToken()
+    if cancel_mode == CancelMode.ACTIVE_ABORT:
+        token.request_active_abort("pre-cancelled before run")
+    else:
+        token.request_stop_after_curve("pre-cancelled stop_after_curve")
+
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "precancel", cancel_token=token)
+
+    assert exc_info.value.mode == cancel_mode.value
+    assert exc_info.value.shutdown_report is not None
+    assert exc_info.value.shutdown_report.confirmed_safe is True
+    assert exc_info.value.shutdown_report.reason == "never_energized"
+    assert [cmd for op, cmd in tr.history if op == "WRITE"] == []
+
+    # Direct execute_inner_sweep with pre-cancelled token also emits neither TSR nor XE.
+    tr2 = MockVisaTransport(emu)
+    b2 = E5270BBackend("MOCK::DIRECT_PRECANCEL", transport_factory=lambda _r, _t: tr2)
+    plan = _resistor_plan()
+    from pyvar3.experiment.compiler import PlanCompiler
+
+    schema = PlanCompiler.compile(
+        plan, default_lab_e5270b_inventory()
+    ).execution_config.expected_schema
+    b2.connect()
+    try:
+        outcome = b2.execute_inner_sweep(schema, cancel_token=token)
+        assert outcome.aborted_by_user is True
+        assert outcome.sweep_interrupted is False
+        assert outcome.salvaged_points == 0
+        assert [cmd for op, cmd in tr2.history if op == "WRITE"] == []
+    finally:
+        b2.close()
+
+
+def test_explicit_ri_auto_overrides_prior_fixed_range_without_reset(tmp_path):
+    for cls, family, slots in (
+        (E5270BBackend, InstrumentFamily.E5270B, (4, 5)),
+        (B1500Backend, InstrumentFamily.B1500, (1, 2)),
+    ):
+        emu = FlexInstrumentEmulator(
+            family=family,
+            dut=ResistorDUT(slot_a=slots[0], slot_b=slots[1], resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        tr.write(f"RI {slots[0]},-14")
+        tr.write(f"RI {slots[1]},-14")
+        assert emu.ri[slots[0]] == -14
+
+        plan = ExperimentPlan(
+            name=f"auto_override_{family.value}",
+            instrument_family=family,
+            terminals=(
+                TerminalMapping(
+                    role="Force",
+                    slot=slots[0],
+                    measure_current=True,
+                    current_range_code=0,
+                    adc_type=ADCType.HSADC,
+                ),
+                TerminalMapping(
+                    role="Return",
+                    slot=slots[1],
+                    measure_current=True,
+                    current_range_code=0,
+                    adc_type=ADCType.HSADC,
+                ),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+        backend = cls(
+            f"MOCK::AUTO_OVERRIDE_{family.value}",
+            transport_factory=lambda _r, _t, t=tr: t,
+        )
+        res = SweepEngine(backend).run(plan, tmp_path / family.value, reset_instrument=False)
+        assert res.final_state == "COMPLETED"
+        assert emu.ri[slots[0]] == 0
+        assert emu.ri[slots[1]] == 0
+        writes = [cmd for op, cmd in tr.history if op == "WRITE"]
+        assert f"RI {slots[0]},0" in writes
+        assert f"RI {slots[1]},0" in writes
+
+
+def test_closed_shared_resource_manager_is_recreated(monkeypatch):
+    import pyvisa
+
+    from pyvar3.instruments.resource_id import (
+        close_shared_resource_manager,
+        get_shared_resource_manager,
+    )
+
+    created: list[object] = []
+
+    class _ClosableRM:
+        def __init__(self) -> None:
+            self.closed = False
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(pyvisa, "ResourceManager", _ClosableRM)
+    close_shared_resource_manager()
+    try:
+        rm1 = get_shared_resource_manager()
+        assert get_shared_resource_manager() is rm1
+        rm1.close()
+        rm2 = get_shared_resource_manager()
+        assert rm2 is not rm1
+        assert rm2.closed is False
+        assert len(created) == 2
+    finally:
+        close_shared_resource_manager()
+
+
+def test_safety_latch_fsyncs_parent_directory_on_posix(monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("Directory fsync test applies on POSIX hosts")
+
+    from pyvar3.instruments import safety as safety_mod
+
+    fsynced_dirs: list[Path] = []
+    real_fsync_dir = safety_mod._fsync_directory
+
+    def _spy_fsync_dir(directory: Path) -> None:
+        fsynced_dirs.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync_dir)
+    latch_dir = tmp_path / "latches"
+    latch = SafetyLatch("MOCK::FSYNC_DIR", state_dir=latch_dir)
+    latch.mark_energized()
+    assert latch_dir in fsynced_dirs
+
+    fsynced_dirs.clear()
+    latch.clear_provisional_marker()
+    assert latch_dir in fsynced_dirs
+
+    fsynced_dirs.clear()
+    latch.mark_energized()
+    latch.record_shutdown(
+        safety_mod.ShutdownReport(
+            confirmed_safe=True,
+            reason="verified",
+            steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        )
+    )
+    assert len(fsynced_dirs) >= 2

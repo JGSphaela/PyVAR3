@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from pyvar3.exceptions import InstrumentError, ProtocolError
+from pyvar3.exceptions import ProtocolError
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.base import SMUInstrumentBackend
 from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
-    parse_unt_response,
 )
 from pyvar3.instruments.safety import SafetyLatch
 from pyvar3.instruments.session import TimeoutPolicy
@@ -56,22 +55,10 @@ class E5270BBackend(SMUInstrumentBackend):
                 f"Connected instrument *IDN? {raw_idn!r} does not identify as E5270/E5260 family"
             )
 
-        raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
-        codes = self._query_errors()
-        if codes:
-            raise InstrumentError(
-                f"E5270B reported errors during inventory query: {codes}",
-                error_codes=tuple(codes),
-            )
-
-        if manual_slots is not None:
-            slots = dict(manual_slots)
-            verified = False
-        else:
-            _, slots = parse_unt_response(raw_unt, mode=1, asu_slots=asu_slots)
-            if not slots:
-                raise ProtocolError(f"No SMU modules detected in UNT? 1 response: {raw_unt!r}")
-            verified = True
+        raw_unt, slots, verified = self._resolve_slots_via_unt(
+            asu_slots=asu_slots,
+            manual_slots=manual_slots,
+        )
 
         inv = MainframeInventory(
             family=InstrumentFamily.E5270B,

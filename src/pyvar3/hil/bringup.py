@@ -284,6 +284,9 @@ def run_resistor_hil(
     abort_shutdown_ok = False
     abort_latency: float | None = None
     abort_escalated = False
+    sweep_interrupted = False
+    salvaged_points: int | None = None
+    expected_points: int | None = None
     try:
         SweepEngine(backend_abort).run(
             abort_plan,
@@ -293,6 +296,9 @@ def run_resistor_hil(
         )
     except MeasurementAbortedError as exc:
         abort_caught = True
+        sweep_interrupted = exc.sweep_interrupted
+        salvaged_points = exc.salvaged_points
+        expected_points = exc.expected_points
         if exc.shutdown_report is not None:
             abort_shutdown_ok = exc.shutdown_report.confirmed_safe
             abort_latency = exc.shutdown_report.abort_latency_s
@@ -301,14 +307,24 @@ def run_resistor_hil(
     abort_passed = bool(
         xe_observed_in_flight
         and abort_caught
-        and (abort_latency is not None)
+        and sweep_interrupted
         and abort_shutdown_ok
+        and (
+            abort_escalated
+            or (
+                salvaged_points is not None
+                and expected_points is not None
+                and salvaged_points < expected_points
+            )
+        )
     )
     checks["active_abort_check"] = {
         "xe_observed_in_flight": xe_observed_in_flight,
         "aborted_mid_sweep": abort_caught,
-        "interrupted_by_ab_or_dcl": abort_latency is not None,
+        "interrupted_by_ab_or_dcl": sweep_interrupted,
         "escalated_to_device_clear": abort_escalated,
+        "salvaged_points": salvaged_points,
+        "expected_points": expected_points,
         "shutdown_confirmed": abort_shutdown_ok,
         "abort_latency_s": abort_latency,
         "passed": abort_passed,

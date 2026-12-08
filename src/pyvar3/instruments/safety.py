@@ -134,20 +134,29 @@ def _normalize_latch_resource(resource: str) -> str:
     return stripped.lower() if stripped.lower().startswith("sim://") else stripped.upper()
 
 
-def default_latch_dir() -> Path:
-    """Return directory for persisted per-resource safety latch fault files."""
+def default_state_root() -> Path:
+    """Return base directory for persisted PyVAR3 safety latches and resource locks."""
     override = os.environ.get("PYVAR3_STATE_DIR", "").strip()
     if override:
-        return Path(override) / "safety_latches"
+        return Path(override)
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     else:
         base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
-    return base / "pyvar3" / "safety_latches"
+    return base / "pyvar3"
+
+
+def default_latch_dir() -> Path:
+    """Return directory for persisted per-resource safety latch fault files."""
+    return default_state_root() / "safety_latches"
 
 
 class SafetyLatch:
     """Persistent per-resource safety latch blocking runs after an unconfirmed shutdown.
+
+    A durable marker is written to disk BEFORE enabling any SMU output (`CN`/`DV`) so
+    abrupt termination (`SIGKILL`, crash, power loss) forces the next process into
+    `UNKNOWN_OUTPUT_STATE` until verified shutdown or explicit operator recovery.
 
     Note: A software latch and software abort are NOT substitutes for a physical
     hardware interlock or emergency power cutoff.
@@ -163,6 +172,7 @@ class SafetyLatch:
         self.resource = resource
         self._normalized_resource = _normalize_latch_resource(resource)
         self._persist = persist
+        self._owner_id = uuid.uuid4().hex
         self._latch_file: Path | None = None
         if persist:
             root = Path(state_dir) if state_dir is not None else default_latch_dir()
@@ -182,8 +192,31 @@ class SafetyLatch:
         if self._latch_file.is_file():
             try:
                 raw = json.loads(self._latch_file.read_text(encoding="utf-8"))
+                disk_state = str(raw.get("state") or "")
+                disk_owner = raw.get("owner_id")
+                disk_pid = raw.get("pid")
+                if (
+                    disk_state == SafetyState.ENERGIZED.value
+                    and disk_owner == self._owner_id
+                    and disk_pid == os.getpid()
+                ):
+                    self._state = SafetyState.ENERGIZED
+                    self._fault_reason = None
+                    return
+
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                self._fault_reason = str(raw.get("fault_reason") or "Unverified previous shutdown")
+                if disk_state == SafetyState.ENERGIZED.value:
+                    self._fault_reason = str(
+                        raw.get("fault_reason")
+                        or (
+                            f"Previous session (pid={disk_pid}) left outputs energized "
+                            "without verified safe shutdown"
+                        )
+                    )
+                else:
+                    self._fault_reason = str(
+                        raw.get("fault_reason") or "Unverified previous shutdown"
+                    )
                 if isinstance(raw.get("last_report"), dict):
                     self._last_report = ShutdownReport.from_dict(raw["last_report"])
             except Exception as exc:
@@ -194,24 +227,38 @@ class SafetyLatch:
             self._state = SafetyState.SAFE
             self._fault_reason = None
 
-    def _persist_fault_locked(self) -> None:
+    def _persist_state_locked(self, state: SafetyState, reason: str | None) -> None:
         if not self._persist or self._latch_file is None:
             return
-        self._latch_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "resource": self.resource,
-            "normalized_resource": self._normalized_resource,
-            "state": SafetyState.UNKNOWN_OUTPUT_STATE.value,
-            "fault_reason": self._fault_reason,
-            "last_report": self._last_report.to_dict() if self._last_report else None,
-            "updated_utc": datetime.now(timezone.utc).isoformat(),
-        }
-        tmp = self._latch_file.with_name(f".{self._latch_file.name}.{uuid.uuid4().hex[:8]}.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
-            f.write(json.dumps(payload, indent=2, ensure_ascii=False))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._latch_file)
+        tmp: Path | None = None
+        try:
+            self._latch_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "resource": self.resource,
+                "normalized_resource": self._normalized_resource,
+                "state": state.value,
+                "owner_id": self._owner_id,
+                "pid": os.getpid(),
+                "fault_reason": reason,
+                "last_report": self._last_report.to_dict() if self._last_report else None,
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            tmp = self._latch_file.with_name(f".{self._latch_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(payload, indent=2, ensure_ascii=False))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._latch_file)
+            tmp = None
+        except OSError as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise SafetyLatchError(
+                f"Failed persisting safety marker ({state.value}) for {self.resource!r}: {exc}"
+            ) from exc
 
     def _clear_persisted_fault_locked(self) -> None:
         if not self._persist or self._latch_file is None:
@@ -220,7 +267,9 @@ class SafetyLatch:
             if self._latch_file.exists():
                 self._latch_file.unlink()
         except OSError as exc:
-            logger.warning("Failed removing safety latch file %s: %s", self._latch_file, exc)
+            raise SafetyLatchError(
+                f"Failed clearing safety latch file {self._latch_file}: {exc}"
+            ) from exc
 
     @property
     def state(self) -> SafetyState:
@@ -258,22 +307,30 @@ class SafetyLatch:
                 raise SafetyLatchError(
                     f"Cannot energize {self.resource!r} while latched in UNKNOWN_OUTPUT_STATE"
                 )
+            needs_write = self._state != SafetyState.ENERGIZED or (
+                self._persist and self._latch_file is not None and not self._latch_file.is_file()
+            )
+            if needs_write:
+                self._persist_state_locked(
+                    SafetyState.ENERGIZED,
+                    "Outputs energized; verified safe shutdown pending",
+                )
             self._state = SafetyState.ENERGIZED
 
     def record_shutdown(self, report: ShutdownReport) -> None:
         with self._lock:
             self._last_report = report
             if report.confirmed_safe:
+                self._clear_persisted_fault_locked()
                 self._state = SafetyState.SAFE
                 self._fault_reason = None
-                self._clear_persisted_fault_locked()
                 self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
             else:
-                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = (
                     "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
                 )
-                self._persist_fault_locked()
+                self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, self._fault_reason)
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._audit_log.append(
                     f"LATCHED UNKNOWN_OUTPUT_STATE: {self._fault_reason} @ {report.timestamp_utc}"
                 )
@@ -288,9 +345,9 @@ class SafetyLatch:
         if not note:
             raise ValueError("Operator recovery note must be non-empty")
         with self._lock:
+            self._clear_persisted_fault_locked()
             self._state = SafetyState.SAFE
             self._fault_reason = None
-            self._clear_persisted_fault_locked()
             ts = datetime.now(timezone.utc).isoformat()
             self._audit_log.append(f"OPERATOR_RECOVERY ({note}) @ {ts}")
             logger.warning(

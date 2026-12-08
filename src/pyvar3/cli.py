@@ -28,6 +28,7 @@ from pyvar3.instruments.capabilities import (
 )
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.safety import CancellationToken, SafetyLatch
+from pyvar3.instruments.session import exclusive_resource_guard
 from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
 
@@ -199,16 +200,17 @@ def _cmd_recover(args: argparse.Namespace) -> int:
 
 def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
     if args.acknowledge_offline_note:
-        latch = SafetyLatch(args.resource)
-        latch.acknowledge_recovery(args.acknowledge_offline_note)
-        summary = {
-            "resource": args.resource,
-            "recovered_offline": True,
-            "note": args.acknowledge_offline_note,
-            "latch_state": latch.state.value,
-        }
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
-        return 0
+        with exclusive_resource_guard(args.resource):
+            latch = SafetyLatch(args.resource)
+            latch.acknowledge_recovery(args.acknowledge_offline_note)
+            summary = {
+                "resource": args.resource,
+                "recovered_offline": True,
+                "note": args.acknowledge_offline_note,
+                "latch_state": latch.state.value,
+            }
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
 
     family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
     report = run_verified_safe_shutdown(args.resource, family=family)

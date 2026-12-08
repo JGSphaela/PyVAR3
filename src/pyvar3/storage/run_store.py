@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -110,29 +110,52 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _rebuild_dataframe_from_raw(
     manifest: dict[str, Any],
     verified_raw_records: list[tuple[dict[str, Any], Path]],
-) -> pd.DataFrame | None:
+) -> tuple[pd.DataFrame | None, list[str]]:
     """Reconstruct committed rows from verified raw chunk payloads + manifest."""
     req_plan = manifest.get("requested_plan")
     inv_dict = manifest.get("inventory")
     if not isinstance(req_plan, dict) or not isinstance(inv_dict, dict):
-        return None
+        return None, [
+            "Cannot rebuild from raw chunks: manifest missing requested_plan or inventory"
+        ]
     try:
         plan = ExperimentPlan.from_dict(req_plan)
         inventory = MainframeInventory.from_dict(inv_dict)
         compiled = PlanCompiler.compile(plan, inventory)
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, [f"Cannot rebuild from raw chunks: failed recompiling plan ({exc})"]
 
     frames: list[pd.DataFrame] = []
+    rebuild_errors: list[str] = []
     schema = compiled.execution_config.expected_schema
     curve_by_id = {c.curve_index: c for c in compiled.curves}
     for rec, raw_file in verified_raw_records:
         cid = int(rec["chunk_id"])
         curve = curve_by_id.get(cid)
         if curve is None:
+            rebuild_errors.append(f"Missing compiled curve for committed chunk {cid}")
             continue
         raw_text = raw_file.read_text(encoding="utf-8")
         parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
+
+        journal_complete = rec.get("is_complete")
+        if journal_complete is False and parsed.is_complete:
+            extra_anomalies = tuple(str(a) for a in (rec.get("anomalies") or ()))
+            merged_anomalies = tuple(dict.fromkeys(parsed.anomalies + extra_anomalies))
+            parsed = replace(
+                parsed,
+                is_complete=False,
+                incomplete_reason=str(
+                    rec.get("incomplete_reason") or "journal_marked_incomplete"
+                ),
+                anomalies=merged_anomalies,
+            )
+        elif journal_complete is True and not parsed.is_complete:
+            rebuild_errors.append(
+                f"Rebuilt chunk {cid} parsed incomplete ({parsed.incomplete_reason}) "
+                "contradicting journal is_complete=True"
+            )
+
         df_chunk = build_chunk_dataframe(
             cid,
             curve,
@@ -142,13 +165,31 @@ def _rebuild_dataframe_from_raw(
             timestamp_utc=str(rec.get("completed_utc") or ""),
         )
         row_cap = rec.get("row_count")
-        if isinstance(row_cap, int) and len(df_chunk) > row_cap:
-            df_chunk = df_chunk.iloc[:row_cap].copy()
+        if isinstance(row_cap, int):
+            if len(df_chunk) > row_cap:
+                df_chunk = df_chunk.iloc[:row_cap].copy()
+            elif len(df_chunk) != row_cap:
+                rebuild_errors.append(
+                    f"Rebuilt chunk {cid} yielded {len(df_chunk)} row(s), "
+                    f"expected {row_cap} per journal"
+                )
+
+        if isinstance(journal_complete, bool) and not df_chunk.empty:
+            if journal_complete is False:
+                if bool(df_chunk["is_chunk_complete"].any()):
+                    rebuild_errors.append(
+                        f"Rebuilt chunk {cid} has is_chunk_complete=True contradicting journal"
+                    )
+            elif not bool(df_chunk["is_chunk_complete"].all()):
+                rebuild_errors.append(
+                    f"Rebuilt chunk {cid} has is_chunk_complete=False contradicting journal"
+                )
+
         frames.append(df_chunk)
 
     if not frames:
-        return None
-    return pd.concat(frames, ignore_index=True)
+        return None, rebuild_errors
+    return pd.concat(frames, ignore_index=True), rebuild_errors
 
 
 class RunStore:
@@ -457,17 +498,46 @@ class RunStore:
         df = pd.DataFrame()
         csv_prefix_ok = False
         if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
-            raw_csv_lines = data_csv_path.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
-            actual_data_lines = max(0, len(raw_csv_lines) - 1)
+            raw_csv_bytes = data_csv_path.read_bytes()
+            raw_csv_line_bytes = raw_csv_bytes.splitlines(keepends=True)
+            actual_data_lines = max(0, len(raw_csv_line_bytes) - 1)
             if actual_data_lines != expected_csv_rows:
                 integrity_errors.append(
                     f"data.csv row count ({actual_data_lines}) != committed row total "
                     f"({expected_csv_rows}); recovering committed prefix"
                 )
-            if expected_csv_rows > 0 and len(raw_csv_lines) >= 2:
-                prefix_text = "\n".join(raw_csv_lines[: 1 + expected_csv_rows]) + "\n"
+
+            csv_checksums_ok = True
+            cursor = 0
+            for idx, rec in enumerate(committed_records):
+                cid = rec.get("chunk_id")
+                rec_rows = int(rec.get("row_count", 0))
+                need_lines = rec_rows + (1 if idx == 0 else 0)
+                chunk_slice = raw_csv_line_bytes[cursor : cursor + need_lines]
+                cursor += need_lines
+                if len(chunk_slice) != need_lines:
+                    integrity_errors.append(
+                        f"data.csv truncated at chunk {cid}: expected {need_lines} line(s), "
+                        f"found {len(chunk_slice)}"
+                    )
+                    csv_checksums_ok = False
+                    break
+                expected_csv_sha = rec.get("csv_sha256")
+                if isinstance(expected_csv_sha, str) and expected_csv_sha:
+                    actual_csv_sha = hashlib.sha256(b"".join(chunk_slice)).hexdigest()
+                    if actual_csv_sha != expected_csv_sha:
+                        integrity_errors.append(
+                            f"CSV SHA-256 mismatch for chunk {cid}: "
+                            f"expected {expected_csv_sha}, got {actual_csv_sha}"
+                        )
+                        csv_checksums_ok = False
+
+            if not csv_checksums_ok:
+                pass
+            elif expected_csv_rows > 0 and len(raw_csv_line_bytes) >= 2:
+                prefix_text = b"".join(raw_csv_line_bytes[: 1 + expected_csv_rows]).decode(
+                    "utf-8", errors="replace"
+                )
                 try:
                     prefix_df = pd.read_csv(io.StringIO(prefix_text))
                     if len(prefix_df) == expected_csv_rows:
@@ -478,13 +548,12 @@ class RunStore:
                             f"Committed CSV prefix yielded {len(prefix_df)}/{expected_csv_rows} "
                             "rows; attempting rebuild from raw chunks"
                         )
-                        if len(prefix_df) > 0:
-                            df = prefix_df
                 except Exception as exc:
                     integrity_errors.append(f"Failed parsing committed data.csv prefix: {exc}")
-            elif expected_csv_rows == 0 and raw_csv_lines:
+            elif expected_csv_rows == 0 and raw_csv_line_bytes:
                 try:
-                    df = pd.read_csv(io.StringIO(raw_csv_lines[0] + "\n"))
+                    header_text = raw_csv_line_bytes[0].decode("utf-8", errors="replace")
+                    df = pd.read_csv(io.StringIO(header_text))
                     csv_prefix_ok = True
                 except Exception as exc:
                     integrity_errors.append(f"Failed reading data.csv header: {exc}")
@@ -492,8 +561,11 @@ class RunStore:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
         if expected_csv_rows > 0 and not csv_prefix_ok and verified_raw_records:
-            rebuilt_df = _rebuild_dataframe_from_raw(manifest, verified_raw_records)
-            if rebuilt_df is not None and len(rebuilt_df) >= len(df):
+            rebuilt_df, rebuild_errors = _rebuild_dataframe_from_raw(
+                manifest, verified_raw_records
+            )
+            integrity_errors.extend(rebuild_errors)
+            if rebuilt_df is not None:
                 df = rebuilt_df
                 integrity_errors.append(
                     f"Recovered {len(df)} row(s) from {len(verified_raw_records)} "

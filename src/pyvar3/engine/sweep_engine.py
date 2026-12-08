@@ -116,6 +116,9 @@ class SweepEngine:
             primary_exc: BaseException | None = None
             aborted_flag = False
             abort_mode = "NONE"
+            last_sweep_interrupted = False
+            last_salvaged_points: int | None = None
+            last_expected_points: int | None = None
             run_t0 = time.monotonic()
 
             try:
@@ -195,6 +198,9 @@ class SweepEngine:
                     if outcome.aborted_by_user:
                         aborted_flag = True
                         abort_mode = CancelMode.ACTIVE_ABORT.value
+                        last_sweep_interrupted = outcome.sweep_interrupted
+                        last_salvaged_points = outcome.salvaged_points
+                        last_expected_points = outcome.expected_points
                         break
                     if outcome.auto_aborted_by_instrument or not outcome.parsed.is_complete:
                         aborted_flag = True
@@ -255,6 +261,9 @@ class SweepEngine:
                     run_dir=store.run_dir,
                     completed_chunks=completed_chunks,
                     shutdown_report=shutdown_report,
+                    sweep_interrupted=last_sweep_interrupted,
+                    salvaged_points=last_salvaged_points,
+                    expected_points=last_expected_points,
                 )
 
             if not shutdown_report.confirmed_safe:

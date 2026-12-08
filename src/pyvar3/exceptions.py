@@ -97,9 +97,15 @@ class MeasurementAbortedError(PyVARError):
         run_dir: Any = None,
         completed_chunks: int = 0,
         shutdown_report: Any = None,
+        sweep_interrupted: bool = False,
+        salvaged_points: int | None = None,
+        expected_points: int | None = None,
     ) -> None:
         super().__init__(message)
         self.mode = mode
         self.run_dir = run_dir
         self.completed_chunks = completed_chunks
         self.shutdown_report = shutdown_report
+        self.sweep_interrupted = sweep_interrupted
+        self.salvaged_points = salvaged_points
+        self.expected_points = expected_points

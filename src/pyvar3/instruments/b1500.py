@@ -9,7 +9,6 @@ from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
-    parse_unt_response,
 )
 from pyvar3.instruments.safety import SafetyLatch
 from pyvar3.instruments.session import TimeoutPolicy
@@ -56,24 +55,10 @@ class B1500Backend(SMUInstrumentBackend):
                 f"Connected instrument *IDN? {raw_idn!r} does not identify as B150x family"
             )
 
-        raw_unt = ""
-        try:
-            raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
-            _ = self._query_errors()
-        except Exception:
-            if manual_slots is None:
-                raise
-
-        if manual_slots is not None:
-            slots = dict(manual_slots)
-            verified = False
-        else:
-            _, slots = parse_unt_response(raw_unt, mode=1, asu_slots=asu_slots)
-            if not slots:
-                raise ProtocolError(
-                    f"No SMU modules detected in B1500 UNT? 1 response: {raw_unt!r}"
-                )
-            verified = True
+        raw_unt, slots, verified = self._resolve_slots_via_unt(
+            asu_slots=asu_slots,
+            manual_slots=manual_slots,
+        )
 
         inv = MainframeInventory(
             family=InstrumentFamily.B1500,

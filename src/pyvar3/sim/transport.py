@@ -52,6 +52,7 @@ class FaultInjectionConfig:
     timeout_on_cmd_prefix: str | None = None
     disconnect_on_cmd_prefix: str | None = None
     fail_abort_write: bool = False
+    ignore_abort_write: bool = False
     fail_shutdown_cmd_prefix: str | None = None
     fail_close: bool = False
     fail_read_stb: bool = False
@@ -112,6 +113,8 @@ class MockVisaTransport:
         self._ensure_open()
         self._check_faults_for_cmd(command)
         self.history.append(("WRITE", command))
+        if self.faults.ignore_abort_write and command.strip().upper() == "AB":
+            return
         if self.faults.hang_xe_forever and command.strip() == "XE":
             self.emulator.hang_indefinitely()  # type: ignore[attr-defined]
             return

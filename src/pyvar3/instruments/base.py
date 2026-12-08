@@ -22,6 +22,7 @@ from pyvar3.instruments.capabilities import (
     MainframeInventory,
     SMUSlotCapability,
     SweepMode,
+    parse_unt_response,
 )
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
@@ -105,6 +106,9 @@ class SweepExecutionOutcome:
 
     parsed: ParsedSweepResult
     aborted_by_user: bool = False
+    sweep_interrupted: bool = False
+    salvaged_points: int = 0
+    expected_points: int = 0
     auto_aborted_by_instrument: bool = False
     abort_latency_s: float | None = None
     abort_escalated_to_device_clear: bool = False
@@ -136,6 +140,8 @@ class SMUInstrumentBackend(ABC):
         )
         self._last_abort_escalated: bool = False
         self._last_abort_latency_s: float | None = None
+        self._last_abort_command_ack: bool = False
+        self._last_abort_dcl_succeeded: bool = False
         self._acquisition_active: bool = False
         self._inventory: MainframeInventory | None = None
 
@@ -157,6 +163,54 @@ class SMUInstrumentBackend(ABC):
         manual_slots: dict[int, SMUSlotCapability] | None = None,
     ) -> MainframeInventory:
         """Strictly read-only identification and module discovery (zero CN/DV/WV/XE)."""
+
+    def _resolve_slots_via_unt(
+        self,
+        *,
+        asu_slots: frozenset[int] = frozenset(),
+        manual_slots: dict[int, SMUSlotCapability] | None = None,
+    ) -> tuple[str, dict[int, SMUSlotCapability], bool]:
+        """Query live `UNT? 1` first; reject manual_slots conflict and fallback only on failure."""
+        raw_unt = ""
+        live_slots: dict[int, SMUSlotCapability] = {}
+        live_exc: Exception | None = None
+        try:
+            raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
+            codes = self._query_errors()
+            if codes:
+                raise InstrumentError(
+                    f"{self.family.value} reported errors during inventory query: {codes}",
+                    error_codes=tuple(codes),
+                )
+            _, parsed_slots = parse_unt_response(raw_unt, mode=1, asu_slots=asu_slots)
+            if not parsed_slots:
+                raise ProtocolError(
+                    f"No SMU modules detected in {self.family.value} UNT? 1 response: {raw_unt!r}"
+                )
+            live_slots = parsed_slots
+        except Exception as exc:
+            live_exc = exc
+
+        if live_exc is None:
+            if manual_slots is not None:
+                live_map = {s: c.module_type.value for s, c in sorted(live_slots.items())}
+                manual_map = {s: c.module_type.value for s, c in sorted(manual_slots.items())}
+                if live_map != manual_map:
+                    raise ProtocolError(
+                        f"Live UNT? 1 slot discovery {live_map} conflicts with "
+                        f"manual_slots fallback {manual_map}"
+                    )
+            return raw_unt, live_slots, True
+
+        if manual_slots is not None:
+            logger.warning(
+                "Live UNT? 1 discovery failed for %s (%s); using manual_slots fallback",
+                self.family.value,
+                live_exc,
+            )
+            return raw_unt, dict(manual_slots), False
+
+        raise live_exc
 
     def _query_errors(self) -> list[int]:
         raw = self.transport.query(fc.cmd_query_error(0)).strip()
@@ -311,6 +365,8 @@ class SMUInstrumentBackend(ABC):
         token = cancel_token or CancellationToken()
         self._last_abort_escalated = False
         self._last_abort_latency_s = None
+        self._last_abort_command_ack = False
+        self._last_abort_dcl_succeeded = False
 
         self.session.set_deadline_s(self.timeouts.command_s)
         if schema.timestamps_enabled:
@@ -382,19 +438,23 @@ class SMUInstrumentBackend(ABC):
             raw_partial, expected_nub = self._salvage_partial_buffer()
             if raw_partial.strip():
                 parsed = parse_sweep_response(raw_partial, schema, expected_nub=expected_nub)
-                if parsed.is_complete:
-                    # Force incomplete marker since user explicitly aborted mid-sweep.
-                    parsed = replace(
-                        parsed,
-                        is_complete=False,
-                        incomplete_reason="user_active_abort",
-                        anomalies=parsed.anomalies + ("Aborted by operator mid-sweep",),
-                    )
             else:
                 parsed = parse_sweep_response("", schema)
+            salvaged_pts = len(parsed.points)
+            expected_pts = schema.expected_points
+            if self._last_abort_escalated:
+                sweep_interrupted = bool(self._last_abort_dcl_succeeded)
+            else:
+                sweep_interrupted = bool(
+                    self._last_abort_command_ack
+                    and (salvaged_pts < expected_pts or not parsed.is_complete)
+                )
             return SweepExecutionOutcome(
                 parsed=parsed,
                 aborted_by_user=True,
+                sweep_interrupted=sweep_interrupted,
+                salvaged_points=salvaged_pts,
+                expected_points=expected_pts,
                 abort_latency_s=self._last_abort_latency_s,
                 abort_escalated_to_device_clear=self._last_abort_escalated,
             )
@@ -422,6 +482,8 @@ class SMUInstrumentBackend(ABC):
             )
         return SweepExecutionOutcome(
             parsed=parsed,
+            salvaged_points=len(parsed.points),
+            expected_points=schema.expected_points,
             auto_aborted_by_instrument=auto_aborted,
             instrument_errors=tuple(all_codes),
         )
@@ -430,6 +492,10 @@ class SMUInstrumentBackend(ABC):
         t0 = time.monotonic()
         escalated = False
         ab_sent = False
+        ready_confirmed = False
+        dcl_succeeded = False
+        self._last_abort_command_ack = False
+        self._last_abort_dcl_succeeded = False
 
         try:
             self.session.set_deadline_s(self.timeouts.abort_s)
@@ -441,11 +507,11 @@ class SMUInstrumentBackend(ABC):
                 escalated = True
                 try:
                     self.transport.clear()
+                    dcl_succeeded = True
                 except Exception as clr_exc:
                     logger.warning("Device Clear also failed: %s", clr_exc)
 
             if ab_sent and not escalated:
-                ready_confirmed = False
                 deadline = t0 + self.timeouts.abort_s
                 while time.monotonic() < deadline:
                     try:
@@ -469,10 +535,13 @@ class SMUInstrumentBackend(ABC):
                     escalated = True
                     try:
                         self.transport.clear()
+                        dcl_succeeded = True
                     except Exception as clr_exc:
                         logger.warning("Device Clear failed after AB: %s", clr_exc)
 
             self._last_abort_escalated = escalated
+            self._last_abort_dcl_succeeded = dcl_succeeded
+            self._last_abort_command_ack = bool(ready_confirmed or dcl_succeeded)
             self._last_abort_latency_s = time.monotonic() - t0
         finally:
             self._acquisition_active = False
@@ -522,7 +591,14 @@ class SMUInstrumentBackend(ABC):
 
         if self._acquisition_active:
             self._interrupt_active_operation()
-            steps.append("DCL" if self._last_abort_escalated else "AB")
+            if self._last_abort_escalated:
+                steps.append("DCL" if self._last_abort_dcl_succeeded else "DCL_FAILED")
+                if not self._last_abort_dcl_succeeded:
+                    errors.append("Active sweep interrupt DCL failed")
+            elif self._last_abort_command_ack:
+                steps.append("AB")
+            else:
+                errors.append("Active sweep interrupt failed without confirmation")
 
         try:
             self.session.set_deadline_s(self.timeouts.shutdown_s)
@@ -548,6 +624,14 @@ class SMUInstrumentBackend(ABC):
             steps.append("CL")
         except Exception as exc:
             errors.append(f"CL failed: {exc}")
+
+        try:
+            # E5260-90010 pp. 2-42 & 4-44: Device Clear / *RST restores auto-calibration ON;
+            # disable it before returning so a connected DUT is never exposed to 30-min cal.
+            self.transport.write(fc.cmd_auto_calibration(False))
+            steps.append("CM 0")
+        except Exception as exc:
+            errors.append(f"CM 0 failed: {exc}")
 
         inv = self._inventory
         check_lop = True if inv is None else inv.supports_lop_query
@@ -610,6 +694,7 @@ class SMUInstrumentBackend(ABC):
         confirmed = (
             len(errors) == 0
             and ("CL" in steps)
+            and ("CM 0" in steps)
             and (not check_lop or lop_resp is not None)
             and (not check_wz or wz_resp is not None)
         )

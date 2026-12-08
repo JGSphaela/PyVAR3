@@ -101,44 +101,48 @@ class FlexInstrumentEmulator:
 
         self.reset_state()
 
+    def _apply_initial_settings_locked(self) -> None:
+        """Apply E5260-90010 Ed. 4 Table 2-5 initial settings (power-on, *RST, Device Clear)."""
+        self.auto_cal_enabled: bool = True  # E5260-90010 p. 2-42 / p. 4-44 initial setting is ON!
+        self.enabled_channels: set[int] = set()
+        self.forced_voltages: dict[int, float] = {}
+        self.forced_icomp: dict[int, float] = {}
+        self.dz_saved: dict[int, tuple[float, float]] = {}
+        self.fmt: int = 1
+        self.fmt_mode: int = 0
+        self.mm_mode: int | None = None
+        self.mm_channels: list[int] = []
+        self.cmm: dict[int, int] = {s: 0 for s in self.inventory.slots}
+        self.ri: dict[int, int] = {s: 0 for s in self.inventory.slots}
+        self.rv: dict[int, int] = {s: 0 for s in self.inventory.slots}
+        self.aad: dict[int, ADCType] = {s: ADCType.HSADC for s in self.inventory.slots}
+        self.ait: dict[ADCType, tuple[int, int]] = {
+            ADCType.HSADC: (0, 1),
+            ADCType.HRADC: (0, 6),
+        }
+        self.az_enabled: bool = False
+        self.fl_enabled: dict[int, bool] = {s: False for s in self.inventory.slots}
+        self.wt: tuple[float, ...] = (0.0, 0.0)
+        self.wat: dict[int, tuple[float, float]] = {1: (1.0, 0.0), 2: (1.0, 0.0)}
+        self.wm_abort: int = 1
+        self.wm_post: int = 1
+        self.tsc_enabled: bool = False
+        self.sweep: _SweepConfig | None = None
+
+        self.error_queue: list[int] = []
+        self.data_buffer: list[str] = []
+        self.query_buffer: str | None = None
+
+        self.set_ready: bool = True
+        self.executing_xe: bool = False
+        self.queued_after_xe: list[str] = []
+        self.interlock_tripped_bit: bool = False
+        self.shutdown_bit: bool = False
+        self._hang_forever = False
+
     def reset_state(self) -> None:
         with self._lock:
-            self.auto_cal_enabled: bool = True  # E5260-90010 p. 4-44 initial setting is ON!
-            self.enabled_channels: set[int] = set()
-            self.forced_voltages: dict[int, float] = {}
-            self.forced_icomp: dict[int, float] = {}
-            self.dz_saved: dict[int, tuple[float, float]] = {}
-            self.fmt: int = 1
-            self.fmt_mode: int = 0
-            self.mm_mode: int | None = None
-            self.mm_channels: list[int] = []
-            self.cmm: dict[int, int] = {s: 0 for s in self.inventory.slots}
-            self.ri: dict[int, int] = {s: 0 for s in self.inventory.slots}
-            self.rv: dict[int, int] = {s: 0 for s in self.inventory.slots}
-            self.aad: dict[int, ADCType] = {s: ADCType.HSADC for s in self.inventory.slots}
-            self.ait: dict[ADCType, tuple[int, int]] = {
-                ADCType.HSADC: (0, 1),
-                ADCType.HRADC: (0, 6),
-            }
-            self.az_enabled: bool = False
-            self.fl_enabled: dict[int, bool] = {s: False for s in self.inventory.slots}
-            self.wt: tuple[float, ...] = (0.0, 0.0)
-            self.wat: dict[int, tuple[float, float]] = {1: (1.0, 0.0), 2: (1.0, 0.0)}
-            self.wm_abort: int = 1
-            self.wm_post: int = 1
-            self.tsc_enabled: bool = False
-            self.sweep: _SweepConfig | None = None
-
-            self.error_queue: list[int] = []
-            self.data_buffer: list[str] = []
-            self.query_buffer: str | None = None
-
-            self.set_ready: bool = True
-            self.executing_xe: bool = False
-            self.queued_after_xe: list[str] = []
-            self.interlock_tripped_bit: bool = False
-            self.shutdown_bit: bool = False
-            self._hang_forever = False
+            self._apply_initial_settings_locked()
 
     def hang_indefinitely(self) -> None:
         with self._lock:
@@ -186,15 +190,9 @@ class FlexInstrumentEmulator:
             thread.join(timeout=1.0)
 
         with self._lock:
-            self.queued_after_xe.clear()
-            self.data_buffer.clear()
-            self.query_buffer = None
-            self.error_queue.clear()
-            self.dz_saved.clear()
-            if self.sweep is not None and self.sweep.channel in self.enabled_channels:
-                self.forced_voltages[self.sweep.channel] = self.sweep.start_v
-            self.executing_xe = False
-            self.set_ready = True
+            # E5260-90010 p. 2-42: Device Clear initializes the E5260/E5270 to Initial Settings,
+            # which re-enables Auto Calibration (`CM 1`) and opens switches (`CL`).
+            self._apply_initial_settings_locked()
             self._sweep_thread = None
 
     def handle_write(self, raw_command: str) -> None:

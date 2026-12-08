@@ -111,7 +111,7 @@ def test_exclusive_session_ownership_blocks_concurrent_open_and_closes_owned_rm(
         assert owner.is_open
     assert not s2.is_open
 
-    # Owned ResourceManager is closed alongside resource; external ResourceManager is NOT closed.
+    # External/shared ResourceManager is NOT closed by per-session close().
     mock_rm = MagicMock()
     mock_res = MagicMock()
     import pyvisa
@@ -1252,3 +1252,181 @@ def test_initialize_session_after_rst_failure_triggers_verified_cm0_shutdown(tmp
     )
     with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
         SweepEngine(b2_retry).run(_resistor_plan(), tmp_path / "rst_blocked_next")
+
+
+def test_competing_open_and_alias_resolution_do_not_close_shared_resource_manager(
+    tmp_path, monkeypatch
+):
+    import pyvisa
+
+    from pyvar3.instruments.resource_id import (
+        close_shared_resource_manager,
+        resolve_visa_identity,
+    )
+
+    class _FakeSharedHandle(pyvisa.resources.MessageBasedResource):
+        _session = None
+        resource_name = ""
+        timeout = 5000.0
+        read_termination = "\n"
+        write_termination = "\n"
+
+        def __init__(self, rname: str, rm: "_FakeSharedRM") -> None:
+            self.resource_name = rname
+            self._rm = rm
+            self.closed = False
+            self.timeout = 5000.0
+            self.queries: list[str] = []
+
+        def __del__(self) -> None:
+            pass
+
+        def query(self, command: str) -> str:
+            if self.closed or self._rm.closed:
+                raise RuntimeError("Handle invalidated because ResourceManager was closed")
+            self.queries.append(command)
+            return "Keysight,E5270B,0,B.01.04\r\n"
+
+        def write(self, command: str) -> None:
+            if self.closed or self._rm.closed:
+                raise RuntimeError("Handle invalidated because ResourceManager was closed")
+
+        def read_stb(self) -> int:
+            if self.closed or self._rm.closed:
+                raise RuntimeError("Handle invalidated because ResourceManager was closed")
+            return 16
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeSharedRM:
+        def __init__(self) -> None:
+            self.closed = False
+            self.close_calls = 0
+            self.handles: list[_FakeSharedHandle] = []
+
+        def resource_info(self, resource: str) -> pyvisa.highlevel.ResourceInfo:
+            if self.closed:
+                raise RuntimeError("ResourceManager is closed")
+            up = resource.strip().upper()
+            if up in ("LAB_SMU", "GPIB0::17::INSTR", "GPIB::17"):
+                return pyvisa.highlevel.ResourceInfo(
+                    pyvisa.constants.InterfaceType.gpib,
+                    0,
+                    "INSTR",
+                    "GPIB0::17::INSTR",
+                    "LAB_SMU",
+                )
+            return pyvisa.highlevel.ResourceInfo(
+                pyvisa.constants.InterfaceType.gpib,
+                0,
+                "INSTR",
+                up,
+                None,
+            )
+
+        def open_resource(self, resource: str, **_kwargs) -> _FakeSharedHandle:
+            if self.closed:
+                raise RuntimeError("ResourceManager is closed")
+            canonical = self.resource_info(resource).resource_name or resource
+            h = _FakeSharedHandle(canonical, self)
+            self.handles.append(h)
+            return h
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self.closed = True
+            for h in self.handles:
+                h.closed = True
+
+    shared_rm = _FakeSharedRM()
+    monkeypatch.setattr(pyvisa, "ResourceManager", lambda: shared_rm)
+    close_shared_resource_manager()
+
+    owner1 = VisaSessionOwner("GPIB0::17::INSTR", lock_dir=tmp_path / "locks")
+    owner2 = VisaSessionOwner("GPIB0::17::INSTR", lock_dir=tmp_path / "locks")
+    try:
+        tr1 = owner1.open()
+        assert tr1.query("*IDN?").startswith("Keysight,E5270B")
+
+        # Competing open fails on lock, but MUST NOT close the shared ResourceManager!
+        with pytest.raises(ResourceBusyError, match="already owned"):
+            owner2.open()
+        assert shared_rm.closed is False
+        assert shared_rm.close_calls == 0
+        assert shared_rm.handles[0].closed is False
+        assert tr1.query("WZ?").strip() != ""
+
+        # Alias resolution with allow_open_rm=True also must NOT close the shared ResourceManager!
+        canon, aliases = resolve_visa_identity("LAB_SMU", allow_open_rm=True)
+        assert canon == "GPIB0::17::INSTR"
+        assert "LAB_SMU" in aliases
+        assert shared_rm.closed is False
+        assert shared_rm.close_calls == 0
+        assert tr1.query("*IDN?").startswith("Keysight,E5270B")
+    finally:
+        owner2.close()
+        owner1.close()
+        assert shared_rm.close_calls == 0
+        close_shared_resource_manager()
+
+
+@pytest.mark.parametrize(
+    "bad_err_reply",
+    ["", "   ", "\r\n", ",", ",,,", "0,", "0,,0", "0,0", "0,1,2", "ERR0", "-1"],
+)
+def test_malformed_err_query_fails_closed_in_preflight_and_shutdown(
+    tmp_path, bad_err_reply
+):
+    # 1. Preflight _query_errors / initialize_session rejects blank or delimiter-only ERR?.
+    emu_pre = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_pre = MockVisaTransport(emu_pre)
+    orig_query_pre = tr_pre.query
+
+    def _bad_err_pre(cmd: str) -> str:
+        if cmd.strip().upper().startswith("ERR?"):
+            return bad_err_reply
+        return orig_query_pre(cmd)
+
+    tr_pre.query = _bad_err_pre  # type: ignore[method-assign]
+    b_pre = E5270BBackend("MOCK::BAD_ERR_PRE", transport_factory=lambda _r, _t: tr_pre)
+    with pytest.raises(ProtocolError, match="ERR\\?"):
+        SweepEngine(b_pre).run(_resistor_plan(), tmp_path / "pre_fail")
+    assert b_pre.safety_latch.state == SafetyState.SAFE
+
+    # 2. Shutdown ERR? with blank/malformed reply leaves confirmed_safe=False & latch UNSAFE.
+    emu_sd = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_sd = MockVisaTransport(emu_sd)
+    orig_query_sd = tr_sd.query
+    state = {"corrupt_err": False}
+
+    def _bad_err_on_sd(cmd: str) -> str:
+        if cmd.strip().upper().startswith("ERR?") and state["corrupt_err"]:
+            return bad_err_reply
+        return orig_query_sd(cmd)
+
+    tr_sd.query = _bad_err_on_sd  # type: ignore[method-assign]
+    b_sd = E5270BBackend("MOCK::BAD_ERR_SD", transport_factory=lambda _r, _t: tr_sd)
+    b_sd.connect()
+    try:
+        b_sd.initialize_session()
+        b_sd.safety_latch.mark_energized()
+        state["corrupt_err"] = True
+        report = b_sd.verified_safe_shutdown("test malformed ERR?")
+        assert report.confirmed_safe is False
+        assert any("ERR?" in err for err in report.errors)
+        assert b_sd.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    finally:
+        b_sd.close()
+
+    # Persisted UNKNOWN_OUTPUT_STATE survives backend reload and blocks next run.
+    reloaded = SafetyLatch("MOCK::BAD_ERR_SD")
+    assert reloaded.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        reloaded.assert_can_energize()

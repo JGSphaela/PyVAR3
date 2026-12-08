@@ -1,9 +1,14 @@
 """Tests for durable RunStore, crash/torn recovery, and derivative export (Issue #7)."""
 
 
+import importlib.metadata
+import json
+import subprocess
+
 import pandas as pd
 import pytest
 
+import pyvar3
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import MeasurementAbortedError, StorageError
 from pyvar3.experiment.compiler import PlanCompiler
@@ -315,3 +320,67 @@ def test_run_store_raw_rebuild_preserves_journal_incomplete_flag_on_error_227(tm
     assert len(rec_rebuilt.dataframe) == 11
     assert not bool(rec_rebuilt.dataframe["is_chunk_complete"].any())
     assert not any("contradicting journal" in e for e in rec_rebuilt.integrity_errors)
+
+
+def test_manifest_does_not_attribute_cwd_git_commit_to_installed_pyvar3(tmp_path, monkeypatch):
+    lab_repo = tmp_path / "lab_analysis_repo"
+    lab_repo.mkdir()
+    git_env_args = [
+        "git",
+        "-C",
+        str(lab_repo),
+        "-c",
+        "user.name=Lab User",
+        "-c",
+        "user.email=lab@example.com",
+    ]
+    subprocess.run([*git_env_args, "init"], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [*git_env_args, "commit", "--allow-empty", "-m", "unrelated lab repo"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lab_sha = subprocess.check_output(
+        ["git", "-C", str(lab_repo), "rev-parse", "--short", "HEAD"],
+        text=True,
+    ).strip()
+
+    fake_pkg_init = (
+        lab_repo / ".venv" / "lib" / "python3.12" / "site-packages" / "pyvar3" / "__init__.py"
+    )
+    fake_pkg_init.parent.mkdir(parents=True)
+    fake_pkg_init.write_text("", encoding="utf-8")
+
+    class _FakeDist:
+        def __init__(self, direct_url_text: str | None) -> None:
+            self._direct_url_text = direct_url_text
+
+        def read_text(self, filename: str) -> str | None:
+            if filename == "direct_url.json":
+                return self._direct_url_text
+            return None
+
+    monkeypatch.setattr(pyvar3, "__file__", str(fake_pkg_init))
+    monkeypatch.delattr(pyvar3, "__git_commit__", raising=False)
+    monkeypatch.chdir(lab_repo)
+
+    inv = default_lab_e5270b_inventory()
+    plan = _plan_2d()
+    compiled = PlanCompiler.compile(plan, inv)
+
+    # 1. Wheel with no direct_url VCS metadata -> git_commit='unknown', CWD recorded separately.
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: _FakeDist(None))
+    store1 = RunStore.create_run(tmp_path / "runs_no_vcs", compiled, inv, plan)
+    m1 = json.loads(store1.manifest_path.read_text(encoding="utf-8"))
+    assert m1["git_commit"] == "unknown"
+    assert m1["git_commit"] != lab_sha
+    assert m1["working_dir_git_commit"] == lab_sha
+
+    # 2. Wheel with direct_url VCS metadata -> uses wheel's commit_id, NOT CWD repo SHA.
+    vcs_json = json.dumps({"vcs_info": {"vcs": "git", "commit_id": "deadbeef1234"}})
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: _FakeDist(vcs_json))
+    store2 = RunStore.create_run(tmp_path / "runs_with_vcs", compiled, inv, plan)
+    m2 = json.loads(store2.manifest_path.read_text(encoding="utf-8"))
+    assert m2["git_commit"] == "deadbeef1234"
+    assert m2["working_dir_git_commit"] == lab_sha

@@ -40,6 +40,25 @@ logger = logging.getLogger(__name__)
 _MAX_EXPECTED_NUB = 500_000
 
 
+def _parse_error_query_response(raw: str) -> tuple[int, ...]:
+    """Parse a FLEX ``ERR?`` / ``ERR? 1`` reply strictly (fail closed on blank/malformed)."""
+    text = raw.strip()
+    if not text:
+        raise ProtocolError(f"Empty ERR? response: {raw!r}")
+    parts = text.split(",")
+    codes: list[int] = []
+    for part in parts:
+        tok = part.strip()
+        if not tok or not re.fullmatch(r"\d+", tok):
+            raise ProtocolError(f"Malformed ERR? response: {raw!r}")
+        codes.append(int(tok))
+    if len(codes) not in (1, 4):
+        raise ProtocolError(
+            f"Unexpected ERR? field count ({len(codes)}) in response: {raw!r}"
+        )
+    return tuple(codes)
+
+
 @dataclass(frozen=True)
 class BiasCommandSpec:
     """Compiled constant DC voltage bias setting for one slot."""
@@ -249,17 +268,9 @@ class SMUInstrumentBackend(ABC):
         raise live_exc
 
     def _query_errors(self) -> list[int]:
-        raw = self.transport.query(fc.cmd_query_error(0)).strip()
-        if not raw:
-            return []
-        codes: list[int] = []
-        for part in raw.split(","):
-            part_s = part.strip()
-            if part_s:
-                code = int(part_s)
-                if code != 0:
-                    codes.append(code)
-        return codes
+        raw = self.transport.query(fc.cmd_query_error(0))
+        codes = _parse_error_query_response(raw)
+        return [c for c in codes if c != 0]
 
     def _raise_if_errors(self, *, ignore_codes: frozenset[int] = frozenset()) -> list[int]:
         codes = self._query_errors()
@@ -444,7 +455,10 @@ class SMUInstrumentBackend(ABC):
                         self._interrupt_active_operation()
                     else:
                         self._acquisition_active = False
-                    codes = self._query_errors()
+                    try:
+                        codes = self._query_errors()
+                    except Exception:
+                        codes = []
                     raise InstrumentError(
                         f"{self.family.value} reported hardware Shutdown bit (STB={stb})",
                         error_codes=tuple(codes),
@@ -454,7 +468,10 @@ class SMUInstrumentBackend(ABC):
                         self._interrupt_active_operation()
                     else:
                         self._acquisition_active = False
-                    codes = self._query_errors()
+                    try:
+                        codes = self._query_errors()
+                    except Exception:
+                        codes = []
                     raise InstrumentError(
                         f"{self.family.value} interlock open during sweep (STB={stb})",
                         error_codes=tuple(codes),
@@ -856,7 +873,7 @@ class SMUInstrumentBackend(ABC):
         try:
             err_resp = self.transport.query(fc.cmd_query_error(0)).strip()
             steps.append("ERR?")
-            err_codes = [int(x.strip()) for x in err_resp.split(",") if x.strip()]
+            err_codes = _parse_error_query_response(err_resp)
             nonzero_err = [c for c in err_codes if c not in (0, 227)]
             if nonzero_err:
                 errors.append(f"Shutdown ERR? nonzero codes: {nonzero_err}")

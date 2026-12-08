@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -73,12 +74,66 @@ def _sanitize_slug(name: str) -> str:
     return (slug[:40] or "run")
 
 
-def _detect_git_commit() -> str:
+def _detect_pyvar3_git_commit() -> str:
+    """Resolve PyVAR3's own package commit (never attributing an unrelated CWD repo)."""
+    build_rev = getattr(pyvar3, "__git_commit__", None)
+    if isinstance(build_rev, str) and build_rev.strip():
+        return build_rev.strip()
+
+    try:
+        dist = importlib.metadata.distribution("pyvar3")
+        direct_url_raw = dist.read_text("direct_url.json")
+        if direct_url_raw:
+            direct_url = json.loads(direct_url_raw)
+            vcs_info = direct_url.get("vcs_info")
+            if isinstance(vcs_info, dict):
+                commit_id = vcs_info.get("commit_id")
+                if isinstance(commit_id, str) and commit_id.strip():
+                    return commit_id.strip()
+    except Exception:
+        pass
+
+    pkg_file_raw = getattr(pyvar3, "__file__", None)
+    if isinstance(pkg_file_raw, str) and pkg_file_raw:
+        pkg_file = Path(pkg_file_raw).resolve()
+        if "site-packages" not in pkg_file.parts and "dist-packages" not in pkg_file.parts:
+            try:
+                top_res = subprocess.run(
+                    ["git", "-C", str(pkg_file.parent), "rev-parse", "--show-toplevel"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if top_res.returncode == 0 and top_res.stdout.strip():
+                    top_dir = Path(top_res.stdout.strip()).resolve()
+                    expected_init = (top_dir / "src" / "pyvar3" / "__init__.py").resolve()
+                    if expected_init == pkg_file:
+                        rev_res = subprocess.run(
+                            ["git", "-C", str(top_dir), "rev-parse", "--short", "HEAD"],
+                            capture_output=True,
+                            text=True,
+                            stdin=subprocess.DEVNULL,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        if rev_res.returncode == 0 and rev_res.stdout.strip():
+                            return rev_res.stdout.strip()
+            except Exception:
+                pass
+
+    return "unknown"
+
+
+def _detect_working_dir_git_commit() -> str | None:
+    """Return short HEAD SHA of the current working directory if inside a git repo."""
     try:
         res = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
             timeout=2.0,
             check=False,
         )
@@ -86,7 +141,7 @@ def _detect_git_commit() -> str:
             return res.stdout.strip()
     except Exception:
         pass
-    return "unknown"
+    return None
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -247,7 +302,8 @@ class RunStore:
             "run_id": run_dir.name,
             "created_utc": now.isoformat(),
             "pyvar3_version": pyvar3.__version__,
-            "git_commit": _detect_git_commit(),
+            "git_commit": _detect_pyvar3_git_commit(),
+            "working_dir_git_commit": _detect_working_dir_git_commit(),
             "units": {
                 "voltage": "V",
                 "current": "A",

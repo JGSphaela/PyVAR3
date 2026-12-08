@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import errno
 import logging
 import math
@@ -23,6 +24,8 @@ from pyvar3.exceptions import (
 )
 from pyvar3.instruments.resource_id import (
     canonicalize_resource_name,
+    close_shared_resource_manager,
+    get_shared_resource_manager,
     raw_legacy_resource_key,
     resolve_visa_identity,
     resource_digest,
@@ -289,7 +292,11 @@ class PyVisaTransport:
 
 
 class VisaSessionOwner:
-    """Exclusive owner of one VISA resource handle and optional ResourceManager."""
+    """Exclusive owner of one VISA resource handle and its process/in-process locks.
+
+    Shared and external PyVISA ``ResourceManager`` instances live longer than an individual
+    instrument handle and are never closed by ``close()``.
+    """
 
     _registry_lock = threading.Lock()
     _active_resources: set[str] = set()
@@ -313,7 +320,6 @@ class VisaSessionOwner:
         self._transport_factory = transport_factory
         self._external_rm = resource_manager
         self._lock_dir = lock_dir
-        self._owned_rm: pyvisa.ResourceManager | None = None
         self._transport: VisaTransport | None = None
         self._held_registry_keys: list[str] = []
         self._process_locks: list[CrossProcessResourceLock] = []
@@ -363,17 +369,16 @@ class VisaSessionOwner:
             raise ResourceBusyError(f"Session for {self.resource!r} is already open")
 
         try:
-            rm_for_resolve: pyvisa.ResourceManager | None = self._external_rm
+            rm = self._external_rm
             if (
-                rm_for_resolve is None
+                rm is None
                 and self._transport_factory is None
                 and not self.normalized_resource.startswith("sim://")
             ):
-                rm_for_resolve = pyvisa.ResourceManager()
-                self._owned_rm = rm_for_resolve
+                rm = get_shared_resource_manager()
 
-            if rm_for_resolve is not None:
-                self._refresh_identity(rm_for_resolve)
+            if rm is not None:
+                self._refresh_identity(rm)
 
             for key in _lock_keys_for_identity(self.normalized_resource, self.aliases):
                 self._acquire_key_locks(key)
@@ -390,10 +395,8 @@ class VisaSessionOwner:
                 self._transport = transport
                 return transport
 
-            rm = self._external_rm if self._external_rm is not None else self._owned_rm
             if rm is None:
-                rm = pyvisa.ResourceManager()
-                self._owned_rm = rm
+                rm = get_shared_resource_manager()
 
             open_timeout_ms = int(self.timeouts.connect_s * 1000)
             try:
@@ -465,7 +468,7 @@ class VisaSessionOwner:
         self.transport.timeout_ms = seconds * 1000.0
 
     def close(self) -> list[str]:
-        """Close transport and owned ResourceManager, always releasing resource ownership locks."""
+        """Close per-resource transport handle and always release ownership locks."""
         errors: list[str] = []
         transport = self._transport
         self._transport = None
@@ -476,15 +479,6 @@ class VisaSessionOwner:
             except Exception as exc:
                 errors.append(f"transport close error: {exc}")
                 logger.exception("Error closing transport for %s", self.resource)
-
-        owned_rm = self._owned_rm
-        self._owned_rm = None
-        if owned_rm is not None:
-            try:
-                owned_rm.close()
-            except Exception as exc:
-                errors.append(f"ResourceManager close error: {exc}")
-                logger.exception("Error closing ResourceManager for %s", self.resource)
 
         process_locks = list(self._process_locks)
         self._process_locks.clear()
@@ -512,3 +506,13 @@ class VisaSessionOwner:
         errors = self.close()
         if errors and exc_type is None:
             raise TransportError("; ".join(errors))
+
+
+def _atexit_close_shared_rm() -> None:
+    with VisaSessionOwner._registry_lock:
+        if VisaSessionOwner._active_resources:
+            return
+    close_shared_resource_manager(only_real_pyvisa=True)
+
+
+atexit.register(_atexit_close_shared_rm)

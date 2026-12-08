@@ -172,7 +172,11 @@ class PlanCompiler:
             errors.append(f"inner_sweep.role {inner.role!r} is not declared in terminals")
         assigned_roles.add(inner.role)
 
-        if not (math.isfinite(inner.start_v) and math.isfinite(inner.stop_v)):
+        if (
+            isinstance(inner.start_v, bool)
+            or isinstance(inner.stop_v, bool)
+            or not (math.isfinite(inner.start_v) and math.isfinite(inner.stop_v))
+        ):
             errors.append("inner_sweep start_v and stop_v must be finite")
         max_steps = max_sweep_steps_for_family(inventory.family)
         if isinstance(inner.steps, bool) or inner.steps < 1 or inner.steps > max_steps:
@@ -221,7 +225,7 @@ class PlanCompiler:
             elif cb.role in assigned_roles:
                 errors.append(f"Role {cb.role!r} assigned multiple times across sweep/bias")
             assigned_roles.add(cb.role)
-            if not math.isfinite(cb.voltage_v):
+            if isinstance(cb.voltage_v, bool) or not math.isfinite(cb.voltage_v):
                 errors.append(f"constant bias {cb.role!r} voltage_v must be finite")
             if cb.source_range_code < 0:
                 errors.append(f"constant bias {cb.role!r} source_range_code must be >= 0")
@@ -279,6 +283,51 @@ class PlanCompiler:
             role_voltages_bounds[role] = (min(0.0, v), max(0.0, v))
 
         pol = plan.protection
+        valid_max_v: dict[str, float] = {}
+        valid_max_i: dict[str, float] = {}
+        valid_max_diff: dict[str, float] = {}
+
+        def _check_policy_limit(value: Any, *, field_label: str, allow_zero: bool) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                safety_errors.append(f"{field_label} must be a finite number, got {value!r}")
+                return None
+            fval = float(value)
+            if not math.isfinite(fval):
+                safety_errors.append(f"{field_label} must be finite, got {value!r}")
+                return None
+            if (fval < 0.0) if allow_zero else (fval <= 0.0):
+                op_label = ">= 0" if allow_zero else "> 0"
+                safety_errors.append(f"{field_label} must be {op_label}, got {fval}")
+                return None
+            return fval
+
+        for v_role, v_limit in pol.max_abs_voltage_by_role.items():
+            checked_v = _check_policy_limit(
+                v_limit,
+                field_label=f"protection.max_abs_voltage_by_role[{v_role!r}]",
+                allow_zero=True,
+            )
+            if checked_v is not None:
+                valid_max_v[v_role] = checked_v
+
+        for i_role, i_limit in pol.max_abs_current_by_role.items():
+            checked_i = _check_policy_limit(
+                i_limit,
+                field_label=f"protection.max_abs_current_by_role[{i_role!r}]",
+                allow_zero=False,
+            )
+            if checked_i is not None:
+                valid_max_i[i_role] = checked_i
+
+        for pair_key, d_limit in pol.max_differential_voltage.items():
+            checked_d = _check_policy_limit(
+                d_limit,
+                field_label=f"protection.max_differential_voltage[{pair_key!r}]",
+                allow_zero=False,
+            )
+            if checked_d is not None:
+                valid_max_diff[pair_key] = checked_d
+
         # Per-terminal voltage, compliance, power, and interlock validation.
         role_specs: list[tuple[str, float | None, float | None, float]] = []
         role_specs.append(
@@ -323,10 +372,10 @@ class PlanCompiler:
                 safety_errors.append(
                     f"Protection policy missing max_abs_voltage_by_role for {role!r}"
                 )
-            elif peak_v > pol.max_abs_voltage_by_role[role]:
+            elif role in valid_max_v and peak_v > valid_max_v[role]:
                 safety_errors.append(
                     f"{role}: peak voltage {peak_v} V exceeds protection limit "
-                    f"{pol.max_abs_voltage_by_role[role]} V"
+                    f"{valid_max_v[role]} V"
                 )
 
             if pol.require_explicit_compliance and raw_icomp is None:
@@ -345,7 +394,11 @@ class PlanCompiler:
             )
 
             if raw_icomp is not None or not pol.require_explicit_compliance:
-                if not math.isfinite(effective_icomp) or effective_icomp <= 0.0:
+                if (
+                    isinstance(effective_icomp, bool)
+                    or not math.isfinite(effective_icomp)
+                    or effective_icomp <= 0.0
+                ):
                     safety_errors.append(
                         f"{role}: current_compliance_a must be > 0, got {effective_icomp}"
                     )
@@ -354,10 +407,10 @@ class PlanCompiler:
                         safety_errors.append(
                             f"Protection policy missing max_abs_current_by_role for {role!r}"
                         )
-                    elif effective_icomp > pol.max_abs_current_by_role[role]:
+                    elif role in valid_max_i and effective_icomp > valid_max_i[role]:
                         safety_errors.append(
                             f"{role}: compliance {effective_icomp} A{src_note} exceeds protection "
-                            f"limit {pol.max_abs_current_by_role[role]} A"
+                            f"limit {valid_max_i[role]} A"
                         )
                     try:
                         hw_max_i = cap.max_icomp_for_voltage(peak_v)
@@ -374,7 +427,12 @@ class PlanCompiler:
                     safety_errors.append(
                         f"{role}: power_compliance_w requires current_compliance_a"
                     )
-                elif not math.isfinite(pcomp) or pcomp < 0.001 or pcomp > cap.max_power_w:
+                elif (
+                    isinstance(pcomp, bool)
+                    or not math.isfinite(pcomp)
+                    or pcomp < 0.001
+                    or pcomp > cap.max_power_w
+                ):
                     safety_errors.append(
                         f"{role}: power_compliance_w {pcomp} W outside 0.001..{cap.max_power_w} W"
                     )
@@ -385,9 +443,9 @@ class PlanCompiler:
             dict.fromkeys([0.0, float(inner.start_v), float(inner.stop_v)] + list(inner_grid))
         )
 
-        for pair_key, max_diff in pol.max_differential_voltage.items():
-            if max_diff <= 0:
-                safety_errors.append(f"Differential limit {pair_key!r} must be > 0, got {max_diff}")
+        for pair_key in pol.max_differential_voltage:
+            max_diff = valid_max_diff.get(pair_key)
+            if max_diff is None:
                 continue
             try:
                 role_a, role_b = _parse_differential_key(pair_key)

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, ShutdownError
+from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, ShutdownError, StorageError
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
     ConstantBias,
@@ -442,82 +442,73 @@ def run_verified_safe_shutdown(
         backend.close()
 
 
-_GOLDEN_SCENARIO_LABELS: frozenset[str] = frozenset(
-    {
-        "normal_linear_fmt21",
-        "normal_linear_fmt11",
-        "single_point",
-        "reverse_linear",
-        "double_sweep",
-        "compliance_no_abort",
-        "compliance_auto_abort",
-    }
-)
-_GOLDEN_OWNED_FILES: frozenset[str] = frozenset(
-    {"golden_index.json", *(f"{label}.raw.txt" for label in _GOLDEN_SCENARIO_LABELS)}
-)
-_GOLDEN_OWNED_DIRS: frozenset[str] = frozenset({"_raw_runs"})
+def _find_orphaned_golden_backups(dest_abs: Path) -> list[Path]:
+    """Return sibling ``.<name>.backup-*`` paths left behind by an interrupted publish."""
+    if not dest_abs.parent.is_dir():
+        return []
+    prefix = f".{dest_abs.name}.backup-"
+    return sorted(p for p in dest_abs.parent.iterdir() if p.name.startswith(prefix))
+
+
+def _handle_orphaned_golden_backups(dest_abs: Path) -> None:
+    """Recover or surface surviving hidden backup dirs from a hard-exit publish."""
+    backups = _find_orphaned_golden_backups(dest_abs)
+    if not backups:
+        return
+
+    surviving: list[Path] = []
+    for candidate in backups:
+        if not candidate.is_symlink() and candidate.is_dir():
+            try:
+                if not any(candidate.iterdir()):
+                    os.rmdir(candidate)
+                    continue
+            except OSError:
+                pass
+        surviving.append(candidate)
+
+    if not surviving:
+        return
+
+    if (
+        not dest_abs.exists()
+        and len(surviving) == 1
+        and not surviving[0].is_symlink()
+        and surviving[0].is_dir()
+    ):
+        os.replace(surviving[0], dest_abs)
+        raise StorageError(
+            f"Recovered interrupted golden capture backup {surviving[0].name!r} back to "
+            f"{dest_abs}; refusing to overwrite recovered destination. Inspect {dest_abs} or "
+            "choose a fresh --out-dir."
+        )
+
+    names = ", ".join(b.name for b in surviving)
+    raise StorageError(
+        f"Interrupted golden capture backup(s) detected for {dest_abs}: {names}. "
+        "Inspect or restore the surviving backup(s) before capturing into this destination."
+    )
 
 
 def _validate_golden_destination(dest_abs: Path, raw_out_dir: str | Path) -> None:
-    """Ensure ``dest_abs`` is empty, missing, or an uncontaminated golden fixture directory."""
+    """Ensure ``dest_abs`` is missing or an empty directory, with no orphaned backups."""
     if dest_abs == dest_abs.parent:
         raise ValueError(f"Refusing root path as golden capture destination: {raw_out_dir!r}")
     if dest_abs.is_symlink():
         raise ValueError(
             f"Refusing symlink as golden capture destination: {raw_out_dir!r}"
         )
+    _handle_orphaned_golden_backups(dest_abs)
     if not dest_abs.exists():
         return
     if not dest_abs.is_dir():
         raise ValueError(
             f"Golden capture destination exists and is not a regular directory: {raw_out_dir!r}"
         )
-
-    entries = sorted(dest_abs.iterdir(), key=lambda p: p.name)
-    if not entries:
-        return
-
-    unexpected: list[str] = []
-    has_index = False
-    for entry in entries:
-        if entry.is_symlink():
-            unexpected.append(entry.name)
-        elif entry.name in _GOLDEN_OWNED_FILES and entry.is_file():
-            if entry.name == "golden_index.json":
-                has_index = True
-        elif entry.name in _GOLDEN_OWNED_DIRS and entry.is_dir():
-            continue
-        else:
-            unexpected.append(entry.name)
-
-    if unexpected:
-        sample = ", ".join(repr(name) for name in unexpected[:5])
-        if len(unexpected) > 5:
-            sample = f"{sample}, ... (+{len(unexpected) - 5} more)"
+    if any(dest_abs.iterdir()):
         raise ValueError(
-            f"Refusing to overwrite non-empty golden capture destination {dest_abs} containing "
-            f"unrelated entries: {sample}. Choose an empty or dedicated golden fixture directory."
-        )
-    if not has_index:
-        raise ValueError(
-            f"Refusing to overwrite non-empty golden capture destination {dest_abs} without a "
-            "valid golden_index.json manifest. Choose an empty or dedicated golden fixture "
-            "directory."
-        )
-
-    index_path = dest_abs / "golden_index.json"
-    try:
-        manifest = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(
-            f"Refusing to overwrite non-empty golden capture destination {dest_abs} with "
-            f"unreadable golden_index.json: {exc}"
-        ) from exc
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("cases"), dict):
-        raise ValueError(
-            f"Refusing to overwrite non-empty golden capture destination {dest_abs} without a "
-            "valid golden_index.json 'cases' manifest."
+            f"Refusing to overwrite non-empty golden capture destination {dest_abs}; choose a "
+            "new or empty --out-dir so prior fixtures and files remain intact."
         )
 
 
@@ -526,7 +517,7 @@ def _publish_staged_directory(
     dest_abs: Path,
     raw_out_dir: str | Path | None = None,
 ) -> None:
-    """Atomically publish staged golden fixtures to ``dest_abs``, preserving prior files on fail."""
+    """Atomically publish staged golden fixtures to a missing or empty ``dest_abs``."""
     target_label = dest_abs if raw_out_dir is None else raw_out_dir
     if raw_out_dir is not None and Path(raw_out_dir).is_symlink():
         raise ValueError(f"Refusing symlink as golden capture destination: {raw_out_dir!r}")
@@ -549,6 +540,12 @@ def _publish_staged_directory(
         raise OSError(msg) from exc
 
     try:
+        if any(backup_dir.iterdir()):
+            os.replace(backup_dir, dest_abs)
+            raise ValueError(
+                f"Refusing to overwrite non-empty golden capture destination {dest_abs}; choose "
+                "a new or empty --out-dir so prior fixtures and files remain intact."
+            )
         os.replace(stage_dir, dest_abs)
     except BaseException:
         if backup_dir.exists() and not dest_abs.exists():
@@ -558,7 +555,7 @@ def _publish_staged_directory(
                 pass
         raise
     else:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        os.rmdir(backup_dir)
 
 
 def run_capture_golden(

@@ -10,6 +10,7 @@ from pyvar3.exceptions import PlanValidationError, SafetyViolationError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
+    ConstantBias,
     ExperimentPlan,
     InnerSweepAxis,
     OuterVoltageAxis,
@@ -304,3 +305,72 @@ def test_compiler_validates_resolved_default_compliance_and_e5270b_step_cap():
     d_b1500["instrument_family"] = "B1500"
     d_b1500["inner_sweep"]["steps"] = 1002
     assert PlanCompiler.compile(ExperimentPlan.from_dict(d_b1500), inv_b1500).total_curves == 2
+
+
+def test_compiler_rejects_nonfinite_and_invalid_protection_limits_direct_python(tmp_path):
+    inv = default_lab_e5270b_inventory()
+
+    def _direct_plan(
+        *,
+        max_v: float = 0.5,
+        max_i: float = 0.01,
+        max_diff: float = 0.5,
+    ) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="direct_resistor_python",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=2, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=0.5,
+                steps=11,
+                current_compliance_a=0.01,
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": max_v, "Return": 0.5},
+                max_abs_current_by_role={"Force": max_i, "Return": 0.01},
+                max_differential_voltage={"Force-Return": max_diff},
+                require_explicit_compliance=True,
+            ),
+            acquisition=AcquisitionSettings(),
+        )
+
+    # Sanity check: tight valid ceiling rejects the 0.5 V sweep.
+    with pytest.raises(SafetyViolationError, match="exceeds protection limit"):
+        PlanCompiler.compile(_direct_plan(max_v=0.01), inv)
+
+    # Non-finite (NaN / +inf / -inf) limits via direct Python construction OR post-init dict
+    # mutation MUST all fail closed BEFORE any instrument I/O!
+    bad_plans = [
+        _direct_plan(max_v=float("nan")),
+        _direct_plan(max_v=float("inf")),
+        _direct_plan(max_v=-0.1),
+        _direct_plan(max_i=float("nan")),
+        _direct_plan(max_i=float("inf")),
+        _direct_plan(max_i=0.0),
+        _direct_plan(max_diff=float("nan")),
+        _direct_plan(max_diff=float("-inf")),
+        _direct_plan(max_diff=0.0),
+    ]
+    mutated = _direct_plan()
+    mutated.protection.max_abs_voltage_by_role["Force"] = math.nan
+    bad_plans.append(mutated)
+
+    for bad in bad_plans:
+        with pytest.raises(SafetyViolationError, match="must be (finite|>|>=)"):
+            PlanCompiler.compile(bad, inv)
+
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=inv)
+    transport = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::NAN_POLICY", transport_factory=lambda _r, _t: transport)
+    with pytest.raises(SafetyViolationError, match="must be finite"):
+        SweepEngine(backend).run(mutated, tmp_path / "nan_policy_blocked")
+    sent_writes = [cmd for op, cmd in transport.history if op == "WRITE"]
+    assert sent_writes == []

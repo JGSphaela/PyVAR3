@@ -3,12 +3,48 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from typing import TYPE_CHECKING
 
 from pyvisa import rname
 
 if TYPE_CHECKING:
     import pyvisa
+
+_SHARED_RM_LOCK = threading.Lock()
+_SHARED_RM: pyvisa.ResourceManager | None = None
+_SHARED_RM_FACTORY: object | None = None
+
+
+def get_shared_resource_manager() -> pyvisa.ResourceManager:
+    """Return a process-shared default PyVISA ResourceManager (never closed per-session)."""
+    import pyvisa as pv
+
+    factory = pv.ResourceManager
+    with _SHARED_RM_LOCK:
+        global _SHARED_RM, _SHARED_RM_FACTORY
+        if _SHARED_RM is None or _SHARED_RM_FACTORY is not factory:
+            _SHARED_RM = factory()
+            _SHARED_RM_FACTORY = factory
+        return _SHARED_RM
+
+
+def close_shared_resource_manager(*, only_real_pyvisa: bool = False) -> None:
+    """Close the cached shared ResourceManager (explicit process teardown/tests only)."""
+    import pyvisa as pv
+
+    with _SHARED_RM_LOCK:
+        global _SHARED_RM, _SHARED_RM_FACTORY
+        if only_real_pyvisa and _SHARED_RM_FACTORY is not pv.ResourceManager:
+            return
+        rm = _SHARED_RM
+        _SHARED_RM = None
+        _SHARED_RM_FACTORY = None
+    if rm is not None:
+        try:
+            rm.close()
+        except Exception:
+            pass
 
 _VISA_RESOURCE_CLASSES = frozenset(
     {"INSTR", "SOCKET", "INTFC", "RAW", "BACKPLANE", "MEMACC", "SERVANT"}
@@ -90,40 +126,29 @@ def resolve_visa_identity(
 
     if not canonical.startswith("sim://"):
         rm = resource_manager
-        owned_rm: pyvisa.ResourceManager | None = None
         if rm is None and allow_open_rm:
             try:
-                import pyvisa as pv
-
-                owned_rm = pv.ResourceManager()
-                rm = owned_rm
+                rm = get_shared_resource_manager()
             except Exception:
                 rm = None
 
-        try:
-            if rm is not None:
-                try:
-                    info = rm.resource_info(resource.strip())
-                    rname_val = getattr(info, "resource_name", None)
-                    if isinstance(rname_val, str) and rname_val.strip():
-                        resolved = canonicalize_resource_name(rname_val)
-                        if resolved != canonical:
-                            aliases.add(canonical)
-                        raw_resolved = raw_legacy_resource_key(rname_val)
-                        if raw_resolved != resolved:
-                            aliases.add(raw_resolved)
-                        canonical = resolved
-                    alias_val = getattr(info, "alias", None)
-                    if isinstance(alias_val, str) and alias_val.strip():
-                        aliases.add(alias_val.strip().upper())
-                except Exception:
-                    pass
-        finally:
-            if owned_rm is not None:
-                try:
-                    owned_rm.close()
-                except Exception:
-                    pass
+        if rm is not None:
+            try:
+                info = rm.resource_info(resource.strip())
+                rname_val = getattr(info, "resource_name", None)
+                if isinstance(rname_val, str) and rname_val.strip():
+                    resolved = canonicalize_resource_name(rname_val)
+                    if resolved != canonical:
+                        aliases.add(canonical)
+                    raw_resolved = raw_legacy_resource_key(rname_val)
+                    if raw_resolved != resolved:
+                        aliases.add(raw_resolved)
+                    canonical = resolved
+                alias_val = getattr(info, "alias", None)
+                if isinstance(alias_val, str) and alias_val.strip():
+                    aliases.add(alias_val.strip().upper())
+            except Exception:
+                pass
 
     aliases.discard(canonical)
     return canonical, frozenset(aliases)

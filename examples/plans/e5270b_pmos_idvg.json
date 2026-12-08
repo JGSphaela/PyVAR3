@@ -1,0 +1,103 @@
+{
+  "schema_version": 2,
+  "name": "e5270b_pmos_idvg",
+  "instrument_family": "E5270B",
+  "terminals": [
+    {
+      "role": "Gate",
+      "slot": 4,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11,
+      "voltage_range_code": 0,
+      "adc_type": 0
+    },
+    {
+      "role": "Drain",
+      "slot": 1,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11,
+      "voltage_range_code": 0,
+      "adc_type": 0
+    },
+    {
+      "role": "Source",
+      "slot": 2,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11,
+      "voltage_range_code": 0,
+      "adc_type": 0
+    },
+    {
+      "role": "Bulk",
+      "slot": 3,
+      "measure_current": false,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "adc_type": 0
+    }
+  ],
+  "inner_sweep": {
+    "role": "Gate",
+    "start_v": 0.0,
+    "stop_v": -1.8,
+    "steps": 37,
+    "mode": 1,
+    "source_range_code": 11,
+    "current_compliance_a": 0.01
+  },
+  "outer_axes": [
+    {
+      "role": "Drain",
+      "values_v": [-0.05, -1.0],
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "constant_biases": [
+    {
+      "role": "Source",
+      "voltage_v": 0.0,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    },
+    {
+      "role": "Bulk",
+      "voltage_v": 0.0,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "protection": {
+    "max_abs_voltage_by_role": {
+      "Gate": 2.0,
+      "Drain": 2.0,
+      "Source": 0.5,
+      "Bulk": 1.0
+    },
+    "max_abs_current_by_role": {
+      "Gate": 0.01,
+      "Drain": 0.01,
+      "Source": 0.01,
+      "Bulk": 0.01
+    },
+    "max_differential_voltage": {
+      "Gate-Source": 2.0,
+      "Drain-Source": 2.0,
+      "Gate-Drain": 2.0
+    },
+    "require_explicit_compliance": true,
+    "allow_high_voltage_above_42v": false
+  },
+  "acquisition": {
+    "output_format": 21,
+    "auto_abort_on_compliance": true
+  },
+  "metadata": {
+    "dut": "1.8V PMOS reference preset",
+    "polarity": "pmos"
+  }
+}

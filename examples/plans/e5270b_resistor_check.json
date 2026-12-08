@@ -1,0 +1,77 @@
+{
+  "schema_version": 2,
+  "name": "e5270b_resistor_check",
+  "instrument_family": "E5270B",
+  "terminals": [
+    {
+      "role": "Force",
+      "slot": 4,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "adc_type": 0,
+      "filter_enabled": false
+    },
+    {
+      "role": "Return",
+      "slot": 5,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "adc_type": 0,
+      "filter_enabled": false
+    }
+  ],
+  "inner_sweep": {
+    "role": "Force",
+    "start_v": 0.0,
+    "stop_v": 0.5,
+    "steps": 11,
+    "mode": 1,
+    "source_range_code": 0,
+    "current_compliance_a": 0.01,
+    "power_compliance_w": null
+  },
+  "outer_axes": [],
+  "constant_biases": [
+    {
+      "role": "Return",
+      "voltage_v": 0.0,
+      "source_range_code": 0,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "protection": {
+    "max_abs_voltage_by_role": {
+      "Force": 1.0,
+      "Return": 0.5
+    },
+    "max_abs_current_by_role": {
+      "Force": 0.02,
+      "Return": 0.02
+    },
+    "max_differential_voltage": {
+      "Force-Return": 1.0
+    },
+    "require_explicit_compliance": true,
+    "allow_high_voltage_above_42v": false
+  },
+  "acquisition": {
+    "adc_mode": 0,
+    "adc_n": 1,
+    "auto_zero": false,
+    "hold_s": 0.0,
+    "delay_s": 0.0,
+    "step_delay_s": 0.0,
+    "auto_abort_on_compliance": true,
+    "post_sweep_state": 1,
+    "timestamps_enabled": false,
+    "output_format": 21
+  },
+  "metadata": {
+    "dut": "Reference 1kOhm resistor",
+    "notes": "Sacrificial load check before DUT characterization"
+  }
+}

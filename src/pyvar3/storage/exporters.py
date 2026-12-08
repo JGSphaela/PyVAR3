@@ -1,0 +1,51 @@
+"""Derivative CSV exporters decoupled from RunStore acquisition durability (Issue #7)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pyvar3.storage.run_store import RunStore, _atomic_write_text
+
+
+def export_derivative_csv(
+    run_dir: str | Path,
+    destination: str | Path,
+    *,
+    include_invalid: bool = True,
+) -> Path:
+    """Export a recovered RunStore dataset into a self-contained CSV with JSON metadata headers."""
+    report = RunStore.recover(run_dir)
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    df = report.dataframe.copy()
+    if not include_invalid and not df.empty:
+        valid_cols = [c for c in df.columns if c.startswith("valid_")]
+        if valid_cols:
+            mask = df[valid_cols].all(axis=1)
+            df = df.loc[mask].copy()
+
+    manifest = report.manifest
+    status = report.status
+    header_meta = {
+        "run_id": manifest.get("run_id"),
+        "schema_version": manifest.get("schema_version"),
+        "created_utc": manifest.get("created_utc"),
+        "state": status.get("state"),
+        "instrument_family": manifest.get("effective_plan", {}).get("instrument_family"),
+        "model": manifest.get("inventory", {}).get("model"),
+        "firmware": manifest.get("inventory", {}).get("firmware"),
+        "units": manifest.get("units"),
+        "integrity_clean": report.is_clean,
+        "integrity_errors": list(report.integrity_errors),
+    }
+
+    lines = [
+        "# PyVAR3 v2 Derivative Export",
+        f"# manifest: {json.dumps(header_meta, ensure_ascii=False)}",
+        f"# effective_plan: {json.dumps(manifest.get('effective_plan', {}), ensure_ascii=False)}",
+    ]
+    csv_body = df.to_csv(index=False, lineterminator="\n")
+    _atomic_write_text(dest, "\n".join(lines) + "\n" + csv_body)
+    return dest

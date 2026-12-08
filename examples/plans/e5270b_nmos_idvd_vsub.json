@@ -1,0 +1,95 @@
+{
+  "schema_version": 2,
+  "name": "e5270b_nmos_idvd_vsub",
+  "instrument_family": "E5270B",
+  "terminals": [
+    {
+      "role": "Drain",
+      "slot": 1,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11
+    },
+    {
+      "role": "Gate",
+      "slot": 4,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11
+    },
+    {
+      "role": "Bulk",
+      "slot": 3,
+      "measure_current": false,
+      "measure_voltage": false
+    },
+    {
+      "role": "Source",
+      "slot": 2,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 11
+    }
+  ],
+  "inner_sweep": {
+    "role": "Drain",
+    "start_v": 0.0,
+    "stop_v": 1.8,
+    "steps": 19,
+    "mode": 1,
+    "source_range_code": 11,
+    "current_compliance_a": 0.01
+  },
+  "outer_axes": [
+    {
+      "role": "Bulk",
+      "values_v": [0.0, -0.5, -1.0],
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    },
+    {
+      "role": "Gate",
+      "start_v": 0.4,
+      "stop_v": 1.6,
+      "steps": 4,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "constant_biases": [
+    {
+      "role": "Source",
+      "voltage_v": 0.0,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "protection": {
+    "max_abs_voltage_by_role": {
+      "Drain": 2.0,
+      "Gate": 2.0,
+      "Bulk": 1.5,
+      "Source": 0.5
+    },
+    "max_abs_current_by_role": {
+      "Drain": 0.01,
+      "Gate": 0.01,
+      "Bulk": 0.01,
+      "Source": 0.01
+    },
+    "max_differential_voltage": {
+      "Gate-Source": 2.0,
+      "Drain-Source": 2.0,
+      "Gate-Bulk": 3.0,
+      "Drain-Bulk": 3.0
+    },
+    "require_explicit_compliance": true
+  },
+  "acquisition": {
+    "output_format": 21,
+    "auto_abort_on_compliance": true
+  },
+  "metadata": {
+    "dut": "NMOS 3-axis Id-Vd with Vsub body bias"
+  }
+}

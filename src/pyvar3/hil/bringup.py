@@ -442,8 +442,96 @@ def run_verified_safe_shutdown(
         backend.close()
 
 
-def _publish_staged_directory(stage_dir: Path, dest_abs: Path) -> None:
+_GOLDEN_SCENARIO_LABELS: frozenset[str] = frozenset(
+    {
+        "normal_linear_fmt21",
+        "normal_linear_fmt11",
+        "single_point",
+        "reverse_linear",
+        "double_sweep",
+        "compliance_no_abort",
+        "compliance_auto_abort",
+    }
+)
+_GOLDEN_OWNED_FILES: frozenset[str] = frozenset(
+    {"golden_index.json", *(f"{label}.raw.txt" for label in _GOLDEN_SCENARIO_LABELS)}
+)
+_GOLDEN_OWNED_DIRS: frozenset[str] = frozenset({"_raw_runs"})
+
+
+def _validate_golden_destination(dest_abs: Path, raw_out_dir: str | Path) -> None:
+    """Ensure ``dest_abs`` is empty, missing, or an uncontaminated golden fixture directory."""
+    if dest_abs == dest_abs.parent:
+        raise ValueError(f"Refusing root path as golden capture destination: {raw_out_dir!r}")
+    if dest_abs.is_symlink():
+        raise ValueError(
+            f"Refusing symlink as golden capture destination: {raw_out_dir!r}"
+        )
+    if not dest_abs.exists():
+        return
+    if not dest_abs.is_dir():
+        raise ValueError(
+            f"Golden capture destination exists and is not a regular directory: {raw_out_dir!r}"
+        )
+
+    entries = sorted(dest_abs.iterdir(), key=lambda p: p.name)
+    if not entries:
+        return
+
+    unexpected: list[str] = []
+    has_index = False
+    for entry in entries:
+        if entry.is_symlink():
+            unexpected.append(entry.name)
+        elif entry.name in _GOLDEN_OWNED_FILES and entry.is_file():
+            if entry.name == "golden_index.json":
+                has_index = True
+        elif entry.name in _GOLDEN_OWNED_DIRS and entry.is_dir():
+            continue
+        else:
+            unexpected.append(entry.name)
+
+    if unexpected:
+        sample = ", ".join(repr(name) for name in unexpected[:5])
+        if len(unexpected) > 5:
+            sample = f"{sample}, ... (+{len(unexpected) - 5} more)"
+        raise ValueError(
+            f"Refusing to overwrite non-empty golden capture destination {dest_abs} containing "
+            f"unrelated entries: {sample}. Choose an empty or dedicated golden fixture directory."
+        )
+    if not has_index:
+        raise ValueError(
+            f"Refusing to overwrite non-empty golden capture destination {dest_abs} without a "
+            "valid golden_index.json manifest. Choose an empty or dedicated golden fixture "
+            "directory."
+        )
+
+    index_path = dest_abs / "golden_index.json"
+    try:
+        manifest = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Refusing to overwrite non-empty golden capture destination {dest_abs} with "
+            f"unreadable golden_index.json: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("cases"), dict):
+        raise ValueError(
+            f"Refusing to overwrite non-empty golden capture destination {dest_abs} without a "
+            "valid golden_index.json 'cases' manifest."
+        )
+
+
+def _publish_staged_directory(
+    stage_dir: Path,
+    dest_abs: Path,
+    raw_out_dir: str | Path | None = None,
+) -> None:
     """Atomically publish staged golden fixtures to ``dest_abs``, preserving prior files on fail."""
+    target_label = dest_abs if raw_out_dir is None else raw_out_dir
+    if raw_out_dir is not None and Path(raw_out_dir).is_symlink():
+        raise ValueError(f"Refusing symlink as golden capture destination: {raw_out_dir!r}")
+    _validate_golden_destination(dest_abs, target_label)
+
     if not dest_abs.exists():
         os.replace(stage_dir, dest_abs)
         return
@@ -451,23 +539,23 @@ def _publish_staged_directory(stage_dir: Path, dest_abs: Path) -> None:
     backup_dir = dest_abs.parent / f".{dest_abs.name}.backup-{uuid.uuid4().hex[:8]}"
     try:
         os.replace(dest_abs, backup_dir)
-    except OSError:
-        # Windows / CWD handle locks can block renaming an open destination dir; swap contents.
-        dest_runs = dest_abs / "_raw_runs"
-        if dest_runs.exists():
-            shutil.rmtree(dest_runs)
-        shutil.copytree(stage_dir / "_raw_runs", dest_runs)
-        for src_file in sorted(stage_dir.glob("*.raw.txt")):
-            shutil.copy2(src_file, dest_abs / src_file.name)
-        shutil.copy2(stage_dir / "golden_index.json", dest_abs / "golden_index.json")
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        return
+    except OSError as exc:
+        msg = (
+            f"Cannot atomically replace golden capture destination {dest_abs} ({exc}); "
+            "prior contents remain intact. Close open handles or choose a fresh --out-dir."
+        )
+        if isinstance(exc, PermissionError):
+            raise PermissionError(msg) from exc
+        raise OSError(msg) from exc
 
     try:
         os.replace(stage_dir, dest_abs)
     except BaseException:
         if backup_dir.exists() and not dest_abs.exists():
-            os.replace(backup_dir, dest_abs)
+            try:
+                os.replace(backup_dir, dest_abs)
+            except OSError:
+                pass
         raise
     else:
         shutil.rmtree(backup_dir, ignore_errors=True)
@@ -492,13 +580,10 @@ def run_capture_golden(
     tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
     dest = Path(out_dir)
+    if dest.is_symlink():
+        raise ValueError(f"Refusing symlink as golden capture destination: {out_dir!r}")
     dest_abs = dest.resolve()
-    if dest_abs == dest_abs.parent:
-        raise ValueError(f"Refusing root path as golden capture destination: {out_dir!r}")
-    if dest_abs.exists() and not dest_abs.is_dir():
-        raise ValueError(
-            f"Golden capture destination exists and is not a directory: {out_dir!r}"
-        )
+    _validate_golden_destination(dest_abs, out_dir)
 
     dest_abs.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{dest_abs.name}.staging-", dir=dest_abs.parent))
@@ -625,7 +710,7 @@ def run_capture_golden(
         (stage_dir / "golden_index.json").write_text(
             json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
         )
-        _publish_staged_directory(stage_dir, dest_abs)
+        _publish_staged_directory(stage_dir, dest_abs, raw_out_dir=out_dir)
     except BaseException:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)

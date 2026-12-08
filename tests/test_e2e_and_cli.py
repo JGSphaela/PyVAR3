@@ -998,3 +998,250 @@ def test_capture_golden_preserves_prior_baseline_when_recapture_fails(tmp_path):
     assert [
         p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
     ] == []
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_capture_golden_rejects_unrelated_files_pre_stimulus_and_mid_capture(tmp_path):
+    factory_called = False
+
+    def _never_called_factory(_res, _to):
+        nonlocal factory_called
+        factory_called = True
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    # (a) Non-empty dir containing unrelated bench-notes.txt fails pre-stimulus cleanly.
+    notes_dir = tmp_path / "notes_dir"
+    notes_dir.mkdir()
+    (notes_dir / "bench-notes.txt").write_text("keep my lab notes\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unrelated entries"):
+        run_capture_golden(
+            "MOCK::GOLD_NOTES_ONLY",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=notes_dir,
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_never_called_factory,
+        )
+    assert factory_called is False
+    assert (notes_dir / "bench-notes.txt").read_text(encoding="utf-8") == "keep my lab notes\n"
+
+    # (b) Non-empty dir with _raw_runs/ only (missing golden_index.json) fails pre-stimulus.
+    missing_idx_dir = tmp_path / "missing_idx"
+    (missing_idx_dir / "_raw_runs").mkdir(parents=True)
+    with pytest.raises(ValueError, match="golden_index.json"):
+        run_capture_golden(
+            "MOCK::GOLD_NO_IDX",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=missing_idx_dir,
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_never_called_factory,
+        )
+    assert factory_called is False
+    assert (missing_idx_dir / "_raw_runs").is_dir()
+
+    # (c) Existing valid golden dir contaminated with bench-notes.txt fails pre-stimulus.
+    gold_with_notes = tmp_path / "gold_with_notes"
+    run_capture_golden(
+        "MOCK::GOLD_CLEAN_SEED",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_with_notes,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+    (gold_with_notes / "bench-notes.txt").write_text("lab notes v1\n", encoding="utf-8")
+    before_notes_tree = _snapshot_tree(gold_with_notes)
+    with pytest.raises(ValueError, match="unrelated entries"):
+        run_capture_golden(
+            "MOCK::GOLD_CONTAMINATED",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_with_notes,
+            expected_ohms=1000.0,
+            max_v=0.08,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_never_called_factory,
+        )
+    assert factory_called is False
+    assert _snapshot_tree(gold_with_notes) == before_notes_tree
+
+    # (d) Mid-capture contamination before publish fails TOCTOU check and preserves everything.
+    gold_toctou = tmp_path / "gold_toctou"
+    run_capture_golden(
+        "MOCK::GOLD_TOCTOU_SEED",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_toctou,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+    baseline_toctou = _snapshot_tree(gold_toctou)
+    call_idx = {"n": 0}
+
+    def _contaminate_on_7th_factory(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        if idx == 6:
+            (gold_toctou / "late-note.txt").write_bytes(b"created during capture")
+        return _clean_factory(_res, _to)
+
+    with pytest.raises(ValueError, match="unrelated entries"):
+        run_capture_golden(
+            "MOCK::GOLD_TOCTOU",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_toctou,
+            expected_ohms=1000.0,
+            max_v=0.08,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_contaminate_on_7th_factory,
+        )
+    expected_after_toctou = {**baseline_toctou, "late-note.txt": b"created during capture"}
+    assert _snapshot_tree(gold_toctou) == expected_after_toctou
+
+    # (e) Pre-created empty regular directory is accepted and populated cleanly.
+    empty_dir = tmp_path / "empty_gold_dir"
+    empty_dir.mkdir()
+    run_capture_golden(
+        "MOCK::GOLD_EMPTY_DIR",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=empty_dir,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+    idx = json.loads((empty_dir / "golden_index.json").read_text(encoding="utf-8"))
+    assert len(idx["cases"]) == 7
+    assert [
+        p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
+    ] == []
+
+
+def test_capture_golden_preserves_prior_baseline_on_publish_rename_failure(
+    tmp_path, monkeypatch
+):
+    from pyvar3.hil import bringup as bringup_mod
+
+    gold_dest = tmp_path / "gold_publish_fail"
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    run_capture_golden(
+        "MOCK::GOLD_PUBLISH_SEED",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_dest,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+    baseline_tree = _snapshot_tree(gold_dest)
+    assert any(k.startswith("_raw_runs/") for k in baseline_tree)
+    assert "+5.000000E-02" in baseline_tree["single_point.raw.txt"].decode("utf-8")
+
+    real_replace = bringup_mod.os.replace
+    dest_resolved = gold_dest.resolve()
+
+    # (a) PermissionError moving destination aside leaves entire baseline 100% intact.
+    def _deny_backup_replace(src, dst):
+        if Path(src).resolve() == dest_resolved and ".backup-" in Path(dst).name:
+            raise PermissionError("[WinError 5] Access is denied")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(bringup_mod.os, "replace", _deny_backup_replace)
+    with pytest.raises(PermissionError, match="prior contents remain intact"):
+        run_capture_golden(
+            "MOCK::GOLD_DENY_BACKUP",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_dest,
+            expected_ohms=1000.0,
+            max_v=0.08,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_clean_factory,
+        )
+    assert _snapshot_tree(gold_dest) == baseline_tree
+    assert [
+        p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
+    ] == []
+
+    # (b) Failure moving stage -> dest rolls back backup -> dest so baseline stays intact.
+    def _fail_stage_promote_replace(src, dst):
+        if ".staging-" in Path(src).name and Path(dst).resolve() == dest_resolved:
+            raise OSError("simulated publish rename failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(bringup_mod.os, "replace", _fail_stage_promote_replace)
+    with pytest.raises(OSError, match="simulated publish rename failure"):
+        run_capture_golden(
+            "MOCK::GOLD_FAIL_PROMOTE",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_dest,
+            expected_ohms=1000.0,
+            max_v=0.08,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_clean_factory,
+        )
+    assert _snapshot_tree(gold_dest) == baseline_tree
+    assert [
+        p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
+    ] == []

@@ -937,3 +937,172 @@ with VisaSessionOwner(res, transport_factory=lambda _r, _t: MockVisaTransport(em
             ).open()
     finally:
         s_alias.close()
+
+
+def test_reassigned_alias_recovery_preserves_other_canonical_and_ambiguous_markers(
+    tmp_path, monkeypatch
+):
+    import pyvisa
+
+    from pyvar3.instruments.resource_id import resource_digest
+    from pyvar3.instruments.safety import default_latch_dir
+
+    def _rm_for(target_canonical: str, alias: str = "LAB_SMU") -> MagicMock:
+        rm = MagicMock()
+
+        def _info(res: str) -> pyvisa.highlevel.ResourceInfo:
+            up = res.strip().upper()
+            if up in (alias, target_canonical):
+                return pyvisa.highlevel.ResourceInfo(
+                    pyvisa.constants.InterfaceType.gpib,
+                    0,
+                    "INSTR",
+                    target_canonical,
+                    alias,
+                )
+            return pyvisa.highlevel.ResourceInfo(
+                pyvisa.constants.InterfaceType.gpib,
+                0,
+                "INSTR",
+                up,
+                None,
+            )
+
+        rm.resource_info.side_effect = _info
+        return rm
+
+    rm_17 = _rm_for("GPIB0::17::INSTR")
+    rm_18 = _rm_for("GPIB0::18::INSTR")
+    latch_dir = default_latch_dir()
+    marker_17 = latch_dir / f"{resource_digest('GPIB0::17::INSTR')}.json"
+    marker_alias = latch_dir / f"{resource_digest('LAB_SMU')}.json"
+
+    # 1. Mark energized while LAB_SMU resolves to GPIB0::17::INSTR.
+    canon_17, aliases_17 = (
+        rm_17.resource_info("LAB_SMU").resource_name,
+        frozenset({"LAB_SMU"}),
+    )
+    latch_17 = SafetyLatch("LAB_SMU")
+    latch_17.bind_canonical_resource(canon_17, aliases=aliases_17)
+    latch_17.mark_energized()
+    assert marker_17.is_file()
+
+    # Reassign LAB_SMU -> GPIB0::18::INSTR and verify address 18 safe shutdown.
+    emu_18 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    sd_18 = run_verified_safe_shutdown(
+        "LAB_SMU",
+        family=InstrumentFamily.E5270B,
+        resource_manager=rm_18,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_18),
+    )
+    assert sd_18["confirmed_safe"] is True
+    assert sd_18["canonical_resource"] == "GPIB0::18::INSTR"
+    assert sd_18["latch_state"] == "SAFE"
+
+    # Address 17 MUST remain latched and blocked!
+    assert marker_17.is_file()
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert SafetyLatch("GPIB::17").state == SafetyState.UNKNOWN_OUTPUT_STATE
+    t_blocked_17 = MockVisaTransport(emu_18)
+    b_blocked_17 = E5270BBackend(
+        "GPIB0::17::INSTR",
+        transport_factory=lambda _r, _t: t_blocked_17,
+    )
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_blocked_17).run(_resistor_plan(), tmp_path / "blocked_17")
+    assert t_blocked_17.history == []
+
+    # Reassigned alias LAB_SMU -> address 18 CAN run without being blocked or deleting 17.
+    b_18 = E5270BBackend(
+        "LAB_SMU",
+        resource_manager=rm_18,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_18),
+    )
+    res_18 = SweepEngine(b_18).run(_resistor_plan(), tmp_path / "run_18")
+    assert res_18.final_state == "COMPLETED"
+    assert marker_17.is_file()
+
+    # Unresolved offline alias latch MUST block and refuse to clear concrete address 17.
+    latch_offline = SafetyLatch("LAB_SMU")
+    assert latch_offline.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="GPIB0::17::INSTR"):
+        latch_offline.acknowledge_recovery("Cannot prove 17 is safe without RM")
+    assert marker_17.is_file()
+
+    # Explicitly shutting down GPIB0::17::INSTR clears 17 cleanly.
+    emu_17 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    sd_17 = run_verified_safe_shutdown(
+        "GPIB0::17::INSTR",
+        family=InstrumentFamily.E5270B,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_17),
+    )
+    assert sd_17["confirmed_safe"] is True
+    assert sd_17["latch_state"] == "SAFE"
+    assert not marker_17.exists()
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.SAFE
+
+    # 2. Unresolved legacy alias marker blocks runs and is preserved by live shutdown.
+    latch_17_again = SafetyLatch("LAB_SMU")
+    latch_17_again.bind_canonical_resource("GPIB0::17::INSTR", aliases=frozenset({"LAB_SMU"}))
+    latch_17_again.mark_energized()
+    assert marker_17.is_file()
+
+    latch_dir.mkdir(parents=True, exist_ok=True)
+    marker_alias.write_text(
+        json.dumps(
+            {
+                "resource": "LAB_SMU",
+                "normalized_resource": "LAB_SMU",
+                "state": "UNKNOWN_OUTPUT_STATE",
+                "fault_reason": "Legacy alias-only marker without concrete address",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    t_alias_blocked = MockVisaTransport(emu_18)
+    b_alias_blocked = E5270BBackend(
+        "LAB_SMU",
+        resource_manager=rm_18,
+        transport_factory=lambda _r, _t: t_alias_blocked,
+    )
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_alias_blocked).run(_resistor_plan(), tmp_path / "ambig_blocked")
+    assert t_alias_blocked.history == []
+
+    sd_ambig = run_verified_safe_shutdown(
+        "LAB_SMU",
+        family=InstrumentFamily.E5270B,
+        resource_manager=rm_18,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_18),
+    )
+    assert sd_ambig["confirmed_safe"] is True
+    assert sd_ambig["canonical_resource"] == "GPIB0::18::INSTR"
+    assert sd_ambig["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+    assert marker_alias.is_file()
+    assert marker_17.is_file()
+
+    monkeypatch.setattr("pyvar3.cli.run_verified_safe_shutdown", lambda *_a, **_kw: sd_ambig)
+    assert cli_main(["safe-shutdown", "--resource", "LAB_SMU"]) == 2
+
+    # Offline ack on concrete GPIB0::18::INSTR preserves unresolved LAB_SMU marker.
+    latch_18_only = SafetyLatch("GPIB0::18::INSTR")
+    latch_18_only.bind_canonical_resource("GPIB0::18::INSTR", aliases=frozenset({"LAB_SMU"}))
+    with pytest.raises(SafetyLatchError, match="LAB_SMU"):
+        latch_18_only.acknowledge_recovery("Target concrete 18 should not wipe LAB_SMU")
+    assert marker_alias.is_file()
+
+    # Explicit offline ack naming LAB_SMU (resolved to 18) clears LAB_SMU.json, leaving 17 intact.
+    latch_explicit = SafetyLatch("LAB_SMU")
+    latch_explicit.bind_canonical_resource("GPIB0::18::INSTR", aliases=frozenset({"LAB_SMU"}))
+    latch_explicit.acknowledge_recovery("Verified all instruments using LAB_SMU are OFF")
+    assert latch_explicit.state == SafetyState.SAFE
+    assert not marker_alias.exists()
+    assert marker_17.is_file()
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.UNKNOWN_OUTPUT_STATE

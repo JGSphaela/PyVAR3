@@ -58,11 +58,12 @@ jobs:
           fi
           "${VENV_PY}" -m pip install --upgrade pip
           "${VENV_PY}" -m pip install dist_ci/pyvar3-*.whl
-          REPO_ROOT="$(pwd)"
+          REPO_ROOT="${GITHUB_WORKSPACE}"
           pushd "${RUNNER_TEMP}" >/dev/null
           "${VENV_PY}" -c "import importlib.util; assert importlib.util.find_spec('PySide6') is None; import pyvar3; from pyvar3.engine import SweepEngine; from pyvar3.instruments import E5270BBackend, B1500Backend; print('Headless import OK:', pyvar3.__version__)"
           "${VENV_CLI}" validate "${REPO_ROOT}/examples/plans/e5270b_nmos_idvg.json" --backend sim-e5270b
           "${VENV_CLI}" run "${REPO_ROOT}/examples/plans/e5270b_nmos_idvg.json" --resource sim://e5270b --out-dir "${RUNNER_TEMP}/smoke_runs"
+          "${VENV_PY}" -c "import json, pathlib; runs = [p for p in pathlib.Path(r'${RUNNER_TEMP}/smoke_runs').iterdir() if p.is_dir()]; assert len(runs) == 1; st = json.loads((runs[0] / 'status.json').read_text(encoding='utf-8')); assert st['state'] == 'COMPLETED', st; print('RunStore smoke OK:', st['state'])"
           "${VENV_CLI}" probe --resource sim://e5270b --backend e5270b
           "${VENV_CLI}" hil-resistor --resource sim://e5270b-resistor --force-slot 4 --sense-slot 5 --expected-ohms 1000 --confirm-sacrificial-load --out-dir "${RUNNER_TEMP}/hil_smoke"
           popd >/dev/null

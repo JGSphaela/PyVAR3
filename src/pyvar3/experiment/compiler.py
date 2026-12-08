@@ -453,11 +453,10 @@ class PlanCompiler:
             for t in plan.terminals
         )
 
-        # Resolve HSADC vs HRADC AIT parameters cleanly.
-        hsadc_mode = acq.adc_mode
-        hsadc_n = acq.adc_n
-        hradc_mode = acq.adc_mode
-        hradc_n = acq.adc_n
+        # Resolve HSADC vs HRADC AIT parameters only for ADCs used by measured terminals.
+        used_adcs = {t.adc_type for t in measured_terms}
+        hsadc_mode, hsadc_n = (acq.adc_mode, acq.adc_n) if ADCType.HSADC in used_adcs else (0, 1)
+        hradc_mode, hradc_n = (acq.adc_mode, acq.adc_n) if ADCType.HRADC in used_adcs else (0, 6)
 
         # Validate AIT parameters via command builder upfront.
         try:

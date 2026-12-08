@@ -238,3 +238,24 @@ def test_compiler_enforces_42v_interlock_gate_and_icomp_derating():
     d["protection"]["max_abs_current_by_role"]["Gate"] = 0.1
     with pytest.raises(SafetyViolationError, match="max 0.02 A"):
         PlanCompiler.compile(ExperimentPlan.from_dict(d), inv)
+
+
+def test_compiler_scopes_ait_bounds_to_active_adcs():
+    inv = default_lab_e5270b_inventory()
+    # HSADC supports mode=1, N=256 (up to 1023), whereas HRADC caps mode=1 at 100.
+    d_hsadc = _base_plan_dict()
+    d_hsadc["acquisition"]["adc_mode"] = 1
+    d_hsadc["acquisition"]["adc_n"] = 256
+    compiled = PlanCompiler.compile(ExperimentPlan.from_dict(d_hsadc), inv)
+    assert compiled.execution_config.hsadc_mode == 1
+    assert compiled.execution_config.hsadc_n == 256
+    assert compiled.execution_config.hradc_mode == 0
+    assert compiled.execution_config.hradc_n == 6
+
+    # When a measured terminal uses HRADC, N=256 MUST still be rejected.
+    d_hradc = _base_plan_dict()
+    d_hradc["terminals"][0]["adc_type"] = 1
+    d_hradc["acquisition"]["adc_mode"] = 1
+    d_hradc["acquisition"]["adc_n"] = 256
+    with pytest.raises(PlanValidationError, match="HRADC AIT N must be 1..100"):
+        PlanCompiler.compile(ExperimentPlan.from_dict(d_hradc), inv)

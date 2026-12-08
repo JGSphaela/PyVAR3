@@ -134,16 +134,23 @@ def test_active_abort_interrupts_hung_xe_via_ab_or_dcl_and_confirms_shutdown(tmp
     )
     engine = SweepEngine(backend)
     token = CancellationToken()
+    xe_in_flight = threading.Event()
 
     def _trigger_abort():
-        time.sleep(0.05)
+        assert xe_in_flight.wait(timeout=3.0)
+        time.sleep(0.02)
         token.request_active_abort("Operator emergency stop")
 
     t = threading.Thread(target=_trigger_abort, daemon=True)
     t.start()
 
     with pytest.raises(MeasurementAbortedError) as exc_info:
-        engine.run(_resistor_plan(), tmp_path, cancel_token=token)
+        engine.run(
+            _resistor_plan(),
+            tmp_path,
+            cancel_token=token,
+            on_xe_in_flight=xe_in_flight.set,
+        )
     t.join(timeout=2.0)
 
     rep = exc_info.value.shutdown_report

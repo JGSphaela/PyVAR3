@@ -86,7 +86,17 @@ def test_emulator_async_ab_leaves_start_voltage_and_returns_partial_data():
     emu.handle_write("DV 5,0,0.0,0.01")
     emu.handle_write("WV 4,1,0,0.2,0.5,25,0.01")
     emu.handle_write("XE")
-    time.sleep(0.08)
+    step_deadline = time.monotonic() + 2.0
+    reached_partial = False
+    while time.monotonic() < step_deadline:
+        with emu._lock:
+            # Step 0 forces 0.200 V; step 1 forces 0.2125 V (ensures >= 1 point captured
+            # and verifies AB returns slot 4 back down to start_v=0.200 V).
+            if emu.forced_voltages.get(4, 0.0) >= 0.212:
+                reached_partial = True
+                break
+        time.sleep(0.005)
+    assert reached_partial
     emu.handle_write("AB")
 
     deadline = time.monotonic() + 1.0

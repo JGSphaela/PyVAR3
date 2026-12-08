@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import StorageError
+from pyvar3.exceptions import MeasurementAbortedError, StorageError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -201,11 +201,9 @@ def test_run_store_recovers_committed_rows_after_torn_csv_and_missing_csv(tmp_pa
     csv_path = res.run_dir / "data.csv"
     orig_csv = csv_path.read_text(encoding="utf-8")
 
-    # 1. Append a malformed trailing CSV row (simulating crash mid-append after 10 valid rows).
-    csv_path.write_text(
-        orig_csv + '999,corrupt_row,"unterminated_quote,broken,fields\n',
-        encoding="utf-8",
-    )
+    # 1. Append a malformed trailing CSV row (preserving \n line endings across OSes).
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        f.write(orig_csv + '999,corrupt_row,"unterminated_quote,broken,fields\n')
     rec_torn = RunStore.recover(res.run_dir)
     assert rec_torn.is_clean is False
     assert len(rec_torn.dataframe) == 10
@@ -217,3 +215,103 @@ def test_run_store_recovers_committed_rows_after_torn_csv_and_missing_csv(tmp_pa
     assert rec_rebuilt.is_clean is False
     assert len(rec_rebuilt.dataframe) == 10
     assert any("verified raw chunk" in e for e in rec_rebuilt.integrity_errors)
+
+
+def test_run_store_detects_value_tamper_via_csv_sha256_and_rebuilds_from_raw(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::CSV_TAMPER", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path)
+
+    clean_rec = RunStore.recover(res.run_dir)
+    assert clean_rec.is_clean is True
+
+    # Mutate one measurement value without changing row count (exact \n line endings preserved).
+    csv_path = res.run_dir / "data.csv"
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    header = lines[0].split(",")
+    col_idx = header.index("meas_Force_I_A")
+    tampered_row = lines[2].split(",")
+    tampered_row[col_idx] = "0.123"
+    lines[2] = ",".join(tampered_row)
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        f.write("\n".join(lines) + "\n")
+
+    rec = RunStore.recover(res.run_dir)
+    assert rec.is_clean is False
+    assert any("CSV SHA-256 mismatch" in e for e in rec.integrity_errors)
+    assert any("verified raw chunk" in e for e in rec.integrity_errors)
+    assert 0.123 not in rec.dataframe["meas_Force_I_A"].values
+    assert rec.dataframe["meas_Force_I_A"].tolist() == clean_rec.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+
+
+def test_run_store_raw_rebuild_preserves_journal_incomplete_flag_on_error_227(tmp_path):
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="err227_complete_payload",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=True),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    transport = MockVisaTransport(emu)
+    orig_query = transport.query
+    state = {"inject_next_err": False}
+
+    def _inject_227_after_xe(cmd: str) -> str:
+        if cmd.strip().upper().startswith("ERR?") and state["inject_next_err"]:
+            state["inject_next_err"] = False
+            return "227\r\n"
+        resp = orig_query(cmd)
+        if cmd.strip().upper() == "WM 2,1":
+            # Arm error 227 for the post-XE ERR? check right after WM/WV configuration finishes.
+            pass
+        return resp
+
+    orig_write = transport.write
+
+    def _arm_on_xe(cmd: str) -> None:
+        orig_write(cmd)
+        if cmd.strip().upper() == "XE":
+            state["inject_next_err"] = True
+
+    transport.write = _arm_on_xe  # type: ignore[method-assign]
+    transport.query = _inject_227_after_xe  # type: ignore[method-assign]
+
+    backend = E5270BBackend("MOCK::ERR227_FULL", transport_factory=lambda _r, _t: transport)
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        SweepEngine(backend).run(plan, tmp_path)
+
+    run_dir = exc_info.value.run_dir
+    assert run_dir is not None
+
+    rec_csv = RunStore.recover(run_dir)
+    assert len(rec_csv.dataframe) == 11
+    assert not bool(rec_csv.dataframe["is_chunk_complete"].any())
+
+    # Remove derived CSV so recovery must rebuild exclusively from raw payload + chunks.jsonl!
+    (run_dir / "data.csv").unlink()
+    rec_rebuilt = RunStore.recover(run_dir)
+    assert len(rec_rebuilt.dataframe) == 11
+    assert not bool(rec_rebuilt.dataframe["is_chunk_complete"].any())
+    assert not any("contradicting journal" in e for e in rec_rebuilt.integrity_errors)

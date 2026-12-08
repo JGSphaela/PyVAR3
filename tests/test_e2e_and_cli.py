@@ -21,9 +21,9 @@ from pyvar3.hil.bringup import run_read_only_probe, run_resistor_hil
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.safety import SafetyLatch, SafetyState, ShutdownReport
-from pyvar3.sim.dut_models import OpenCircuitDUT
+from pyvar3.sim.dut_models import OpenCircuitDUT, ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
-from pyvar3.sim.transport import MockVisaTransport
+from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
 from pyvar3.storage.run_store import RunStore
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "plans"
@@ -307,3 +307,70 @@ def test_hil_resistor_fails_on_open_return_lead_and_cli_latch_recovery(tmp_path)
         == 0
     )
     assert SafetyLatch("MOCK::OFFLINE_LATCH").state == SafetyState.SAFE
+
+
+def test_hil_resistor_rejects_ignored_abort_and_fast_uninterrupted_sweep(tmp_path):
+    # 1. Transport deliberately ignores AB: all 101 points finish within abort_s -> HIL MUST FAIL!
+    emu_ignored = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    ignored_report = run_resistor_hil(
+        "MOCK::IGNORE_AB",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_ignore_ab",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            emu_ignored, faults=FaultInjectionConfig(ignore_abort_write=True)
+        ),
+    )
+    assert ignored_report["overall_pass"] is False
+    abort_chk = ignored_report["checks"]["active_abort_check"]
+    assert abort_chk["xe_observed_in_flight"] is True
+    assert abort_chk["aborted_mid_sweep"] is True
+    assert abort_chk["interrupted_by_ab_or_dcl"] is False
+    assert abort_chk["escalated_to_device_clear"] is False
+    assert abort_chk["salvaged_points"] == 101
+    assert abort_chk["expected_points"] == 101
+    assert abort_chk["passed"] is False
+
+    # Recovered chunk from that ignored-AB 101-point run must reflect the complete payload!
+    abort_runs = [
+        p
+        for p in (tmp_path / "hil_ignore_ab").iterdir()
+        if p.is_dir()
+        and json.loads((p / "status.json").read_text(encoding="utf-8")).get("state") == "ABORTED"
+    ]
+    assert len(abort_runs) == 1
+    rec_ignored = RunStore.recover(abort_runs[0])
+    assert len(rec_ignored.dataframe) == 101
+    assert bool(rec_ignored.dataframe["is_chunk_complete"].all())
+
+    # 2. Sweep that finishes synchronously before XE is observed in flight MUST also fail!
+    class _InstantTransport(MockVisaTransport):
+        def write(self, command: str) -> None:
+            if command.strip().upper().startswith("WT "):
+                super().write("WT 0.0,0.0,0.0")
+                return
+            super().write(command)
+
+    emu_fast = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    fast_report = run_resistor_hil(
+        "MOCK::FAST_SWEEP",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_fast",
+        transport_factory=lambda _r, _t: _InstantTransport(emu_fast),
+    )
+    assert fast_report["overall_pass"] is False
+    assert fast_report["checks"]["active_abort_check"]["xe_observed_in_flight"] is False
+    assert fast_report["checks"]["active_abort_check"]["passed"] is False

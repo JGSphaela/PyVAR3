@@ -65,10 +65,13 @@ def test_emulator_ab_blocked_by_queued_command_until_device_clear():
     assert emu.executing_xe is True
     assert not emu._abort_event.is_set()
 
-    # Device Clear unblocks immediately.
+    # Device Clear unblocks immediately and restores Table 2-5 initial settings (auto-cal ON!).
     emu.handle_clear()
     assert emu.executing_xe is False
     assert emu.read_stb() & 16
+    assert emu.auto_cal_enabled is True
+    assert emu.enabled_channels == set()
+    assert emu.fmt == 1
 
 
 def test_emulator_async_ab_leaves_start_voltage_and_returns_partial_data():

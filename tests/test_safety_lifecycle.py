@@ -1,12 +1,16 @@
 """Fault-injection and safety lifecycle tests (Issues #5 & #12)."""
 
 import json
+import subprocess
+import sys
 import threading
 import time
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
 
+from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
     InstrumentTimeoutError,
@@ -27,14 +31,16 @@ from pyvar3.experiment.plan import (
     TerminalMapping,
 )
 from pyvar3.hil.bringup import run_verified_safe_shutdown
+from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     SMUModuleType,
     build_slot_capability,
+    default_b1500_inventory,
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken, SafetyState
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.dut_models import ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
@@ -114,9 +120,33 @@ def test_exclusive_session_ownership_blocks_concurrent_open_and_closes_owned_rm(
     mock_rm.open_resource.return_value = mock_res
     s_ext = VisaSessionOwner("GPIB0::17::INSTR", resource_manager=mock_rm)
     s_ext.open()
+    mock_rm.open_resource.assert_called_with(
+        "GPIB0::17::INSTR",
+        access_mode=pyvisa.constants.AccessModes.exclusive_lock,
+        open_timeout=5000,
+    )
     s_ext.close()
     mock_res.close.assert_called_once()
     mock_rm.close.assert_not_called()
+
+    # VI_ERROR_RSRC_LOCKED maps to ResourceBusyError and cleans up local/OS locks.
+    mock_rm_locked = MagicMock()
+    mock_rm_locked.open_resource.side_effect = pyvisa.VisaIOError(
+        pyvisa.constants.VI_ERROR_RSRC_LOCKED
+    )
+    s_locked = VisaSessionOwner("GPIB0::18::INSTR", resource_manager=mock_rm_locked)
+    with pytest.raises(ResourceBusyError, match="exclusively locked"):
+        s_locked.open()
+    # Fallback succeeds if backend rejects AccessModes.exclusive_lock with VI_ERROR_NSUP_OPER.
+    mock_rm_nsup = MagicMock()
+    mock_rm_nsup.open_resource.side_effect = [
+        pyvisa.VisaIOError(pyvisa.constants.VI_ERROR_NSUP_OPER),
+        mock_res,
+    ]
+    s_nsup = VisaSessionOwner("GPIB0::18::INSTR", resource_manager=mock_rm_nsup)
+    s_nsup.open()
+    assert mock_rm_nsup.open_resource.call_count == 2
+    s_nsup.close()
 
 
 def test_active_abort_interrupts_hung_xe_via_ab_or_dcl_and_confirms_shutdown(tmp_path):
@@ -158,10 +188,13 @@ def test_active_abort_interrupts_hung_xe_via_ab_or_dcl_and_confirms_shutdown(tmp
     assert rep.confirmed_safe is True
     assert rep.abort_escalated_to_device_clear is True
     assert rep.abort_latency_s is not None
+    assert "CM 0" in rep.steps_executed
+    assert emu.auto_cal_enabled is False
     assert backend.safety_latch.state == SafetyState.SAFE
     assert any(op == "CLEAR" for op, _ in transport.history)
     assert any(op == "WRITE" and cmd == "IN" for op, cmd in transport.history)
     assert any(op == "WRITE" and cmd == "CL" for op, cmd in transport.history)
+    assert any(op == "WRITE" and cmd == "CM 0" for op, cmd in transport.history)
 
 
 def test_stop_after_curve_completes_first_curve_before_exiting(tmp_path):
@@ -426,3 +459,305 @@ def test_inventory_override_still_verifies_live_instrument_and_slots(tmp_path):
     assert not any(
         op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_card.history
     )
+
+
+def test_pre_energize_marker_survives_subprocess_hard_exit_and_fails_closed(tmp_path):
+    resource = "MOCK::SUBPROC_HARD_EXIT"
+    child_code = """
+import os, sys
+from pathlib import Path
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings, ConstantBias, ExperimentPlan, InnerSweepAxis,
+    ProtectionPolicy, TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+res = sys.argv[1]
+out_dir = Path(sys.argv[2])
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.05,
+)
+backend = E5270BBackend(res, transport_factory=lambda _r, _t: MockVisaTransport(emu))
+plan = ExperimentPlan(
+    name="crash_mid_xe",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.5, steps=11, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+def _hard_exit():
+    assert emu.executing_xe and emu.enabled_channels
+    os._exit(99)
+
+SweepEngine(backend).run(plan, out_dir, on_xe_in_flight=_hard_exit)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, resource, str(tmp_path / "sub_run")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 99, proc.stderr
+
+    # Fresh SafetyLatch / backend in next process sees UNKNOWN_OUTPUT_STATE and blocks!
+    assert SafetyLatch(resource).state == SafetyState.UNKNOWN_OUTPUT_STATE
+    emu_next = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    t_next = MockVisaTransport(emu_next)
+    b_next = E5270BBackend(resource, transport_factory=lambda _r, _t: t_next)
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_next).run(_resistor_plan(), tmp_path / "blocked")
+    assert t_next.history == []
+
+    # Verified safe shutdown clears the persisted ENERGIZED crash marker.
+    sd = run_verified_safe_shutdown(
+        resource,
+        family=InstrumentFamily.E5270B,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_next),
+    )
+    assert sd["confirmed_safe"] is True
+    assert SafetyLatch(resource).state == SafetyState.SAFE
+
+    # Fail closed if pre-energize safety marker cannot be written to disk!
+    res_io = "MOCK::MARKER_WRITE_FAIL"
+    bad_latch_dir = tmp_path / "not_a_directory"
+    bad_latch_dir.write_text("file-blocking-mkdir", encoding="utf-8")
+    bad_latch = SafetyLatch(res_io, state_dir=bad_latch_dir)
+    emu_io = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    t_io = MockVisaTransport(emu_io)
+    b_io = E5270BBackend(
+        res_io,
+        safety_latch=bad_latch,
+        transport_factory=lambda _r, _t: t_io,
+    )
+    with pytest.raises(SafetyLatchError, match="Failed persisting safety marker"):
+        SweepEngine(b_io).run(_resistor_plan(), tmp_path / "marker_fail")
+    assert b_io.safety_latch.state != SafetyState.ENERGIZED
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_io.history
+    )
+
+
+def test_cross_process_exclusive_ownership_blocks_concurrent_cli_and_recovery(tmp_path):
+    resource = "MOCK::CROSS_PROC_LOCK"
+    ready_file = tmp_path / "child_ready.txt"
+    stop_file = tmp_path / "child_stop.txt"
+    holder_code = """
+import sys, time
+from pathlib import Path
+from pyvar3.instruments.session import VisaSessionOwner
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+res = sys.argv[1]
+ready = Path(sys.argv[2])
+stop = Path(sys.argv[3])
+emu = FlexInstrumentEmulator()
+with VisaSessionOwner(res, transport_factory=lambda _r, _t: MockVisaTransport(emu)):
+    ready.write_text("LOCKED", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not stop.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, resource, str(ready_file), str(stop_file)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        err_out = proc.stderr.read() if proc.poll() is not None and proc.stderr else ""
+        assert ready_file.is_file(), f"child exited early: rc={proc.poll()} stderr={err_out}"
+
+        # Another process cannot open session, run safe-shutdown, or clear latch offline!
+        with pytest.raises(ResourceBusyError):
+            VisaSessionOwner(
+                resource,
+                transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+            ).open()
+
+        with pytest.raises(ResourceBusyError):
+            run_verified_safe_shutdown(
+                resource,
+                family=InstrumentFamily.E5270B,
+                transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+            )
+
+        assert (
+            cli_main(
+                [
+                    "safe-shutdown",
+                    "--resource",
+                    resource,
+                    "--acknowledge-offline-note",
+                    "Should be rejected while held",
+                ]
+            )
+            == 2
+        )
+    finally:
+        stop_file.write_text("STOP", encoding="utf-8")
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        assert proc.returncode == 0
+
+    # Lock released cleanly after child exits!
+    with VisaSessionOwner(
+        resource,
+        transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+    ) as owner:
+        assert owner.is_open
+
+    # Even an abrupt child crash releases OS file lock automatically!
+    crash_res = "MOCK::CRASH_LOCK_RELEASE"
+    crash_code = """
+import os, sys
+from pyvar3.instruments.session import VisaSessionOwner
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+VisaSessionOwner(
+    sys.argv[1],
+    transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+).open()
+os._exit(42)
+"""
+    crash_proc = subprocess.run(
+        [sys.executable, "-c", crash_code, crash_res],
+        stdin=subprocess.DEVNULL,
+        timeout=10.0,
+        check=False,
+    )
+    assert crash_proc.returncode == 42
+    with VisaSessionOwner(
+        crash_res,
+        transport_factory=lambda _r, _t: MockVisaTransport(FlexInstrumentEmulator()),
+    ) as recovered_owner:
+        assert recovered_owner.is_open
+
+
+def test_shutdown_cm0_failure_latches_unknown_output_state(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults = FaultInjectionConfig(fail_shutdown_cmd_prefix="CM")
+    # Allow initialize_session CM 0 to pass first, then arm CM failure right before shutdown!
+    transport = MockVisaTransport(emu)
+    orig_write = transport.write
+
+    def _fail_shutdown_cm(cmd: str) -> None:
+        if cmd.strip().upper() == "CL":
+            transport.faults.fail_shutdown_cmd_prefix = "CM"
+        orig_write(cmd)
+
+    transport.write = _fail_shutdown_cm  # type: ignore[method-assign]
+    backend = E5270BBackend(
+        "MOCK::FAIL_CM_SHUTDOWN",
+        transport_factory=lambda _r, _t: transport,
+    )
+    with pytest.raises(ShutdownError, match="CM 0 failed"):
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "cm_fail")
+    assert backend.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert faults.fail_shutdown_cmd_prefix == "CM"
+
+
+def test_live_unt_discovery_beats_manual_slots_and_rejects_conflicts(tmp_path):
+    # Live E5270B reports E5287A in slot 4; passing BOTH wrong inventory and wrong manual_slots
+    # declaring E5281B in slot 4 MUST reject conflict before emitting CN/DV/WV/XE!
+    wrong_slots = dict(default_lab_e5270b_inventory(verified_via_discovery=False).slots)
+    wrong_slots[4] = build_slot_capability(4, SMUModuleType.E5281B, revision="0")
+    wrong_inv = replace(
+        default_lab_e5270b_inventory(verified_via_discovery=False), slots=wrong_slots
+    )
+    emu_live = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    t_live = MockVisaTransport(emu_live)
+    b_live = E5270BBackend("MOCK::CONFLICT_E5270B", transport_factory=lambda _r, _t: t_live)
+    with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+        SweepEngine(b_live).run(
+            _resistor_plan(),
+            tmp_path / "conflict_e5270b",
+            inventory=wrong_inv,
+            manual_slots=wrong_slots,
+        )
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_live.history
+    )
+
+    # Matching manual_slots alongside succeeding UNT? 1 keeps verified_via_discovery=True!
+    b_match = E5270BBackend(
+        "MOCK::MATCH_E5270B",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_live),
+    )
+    b_match.connect()
+    try:
+        inv_match = b_match.discover_inventory(
+            manual_slots=default_lab_e5270b_inventory(verified_via_discovery=False).slots
+        )
+    finally:
+        b_match.close()
+    assert inv_match.verified_via_discovery is True
+
+    # Same live UNT? priority check on B1500Backend!
+    wrong_b1500_slots = dict(default_b1500_inventory(verified_via_discovery=False).slots)
+    wrong_b1500_slots[1] = build_slot_capability(1, SMUModuleType.B1511B, revision="0")
+    emu_b = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+    b_b1500 = B1500Backend(
+        "MOCK::CONFLICT_B1500", transport_factory=lambda _r, _t: MockVisaTransport(emu_b)
+    )
+    b_b1500.connect()
+    try:
+        with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+            b_b1500.discover_inventory(manual_slots=wrong_b1500_slots)
+    finally:
+        b_b1500.close()
+
+    # Genuine UNT? failure on E5270B falls back to manual_slots with verified_via_discovery=False.
+    t_fallback = MockVisaTransport(emu_live)
+    orig_query = t_fallback.query
+
+    def _no_unt(cmd: str) -> str:
+        if cmd.startswith("UNT?"):
+            raise TransportError("UNT? unsupported")
+        return orig_query(cmd)
+
+    t_fallback.query = _no_unt  # type: ignore[method-assign]
+    b_fb = E5270BBackend("MOCK::FB_E5270B", transport_factory=lambda _r, _t: t_fallback)
+    b_fb.connect()
+    try:
+        inv_fb = b_fb.discover_inventory(manual_slots=wrong_slots)
+        assert inv_fb.verified_via_discovery is False
+        assert inv_fb.slots[4].module_type == SMUModuleType.E5281B
+    finally:
+        b_fb.close()

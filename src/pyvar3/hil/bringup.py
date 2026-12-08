@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, ShutdownError
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
     ConstantBias,
@@ -100,6 +101,38 @@ def run_read_only_probe(
         backend.close()
 
 
+def _validate_resistor_test_bounds(
+    expected_ohms: float,
+    max_v: float,
+    icomp_a: float,
+) -> float:
+    """Validate sacrificial-resistor test limits and return strict tight compliance current."""
+    if not math.isfinite(expected_ohms) or expected_ohms <= 0.0:
+        raise ValueError(f"expected_ohms must be finite > 0, got {expected_ohms!r}")
+    if not math.isfinite(max_v) or max_v <= 0.0:
+        raise ValueError(f"max_v must be finite > 0, got {max_v!r}")
+    if not math.isfinite(icomp_a) or icomp_a <= 0.0:
+        raise ValueError(f"icomp_a must be finite > 0, got {icomp_a!r}")
+
+    expected_peak_i = max_v / expected_ohms
+    if icomp_a <= expected_peak_i:
+        raise ValueError(
+            f"Requested compliance icomp_a={icomp_a:.3e} A does not exceed expected peak "
+            f"resistor current max_v/expected_ohms={expected_peak_i:.3e} A "
+            f"({max_v} V / {expected_ohms} ohm); raise --icomp or lower --max-v so linear "
+            "sweeps do not trip compliance"
+        )
+
+    tight_icomp = expected_peak_i * 0.25
+    if tight_icomp < 1e-9:
+        raise ValueError(
+            f"Derived compliance-check current tight_icomp={tight_icomp:.3e} A "
+            f"(25% of {max_v}/{expected_ohms}) is below the 1 nA minimum threshold; "
+            "raise --max-v or use a lower resistance load"
+        )
+    return tight_icomp
+
+
 def _resistor_plan(
     *,
     family: InstrumentFamily,
@@ -113,7 +146,11 @@ def _resistor_plan(
     sweep_mode: SweepMode = SweepMode.LINEAR_SINGLE,
     auto_abort: bool = True,
     step_delay_s: float = 0.0,
+    max_abs_v: float | None = None,
+    max_abs_i: float | None = None,
 ) -> ExperimentPlan:
+    v_limit = max(abs(start_v), abs(stop_v)) if max_abs_v is None else max_abs_v
+    i_limit = icomp_a if max_abs_i is None else max_abs_i
     return ExperimentPlan(
         name=f"hil_resistor_fmt{output_format}",
         instrument_family=family,
@@ -133,9 +170,9 @@ def _resistor_plan(
             ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=icomp_a),
         ),
         protection=ProtectionPolicy(
-            max_abs_voltage_by_role={"Force": max(abs(start_v), abs(stop_v), 0.5), "Return": 0.5},
-            max_abs_current_by_role={"Force": max(icomp_a, 0.01), "Return": max(icomp_a, 0.01)},
-            max_differential_voltage={"Force-Return": max(abs(start_v), abs(stop_v), 0.5)},
+            max_abs_voltage_by_role={"Force": v_limit, "Return": v_limit},
+            max_abs_current_by_role={"Force": i_limit, "Return": i_limit},
+            max_differential_voltage={"Force-Return": v_limit},
             require_explicit_compliance=True,
         ),
         acquisition=AcquisitionSettings(
@@ -166,8 +203,7 @@ def run_resistor_hil(
             "Refusing live HIL stimulus without confirm_sacrificial_load=True. "
             "Connect a known sacrificial resistor before energizing outputs."
         )
-    if expected_ohms <= 0:
-        raise ValueError("expected_ohms must be > 0")
+    tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -187,6 +223,8 @@ def run_resistor_hil(
             steps=11,
             icomp_a=icomp_a,
             output_format=fmt,
+            max_abs_v=max_v,
+            max_abs_i=icomp_a,
         )
         res = engine.run(plan, out_root)
         rec = RunStore.recover(res.run_dir)
@@ -247,8 +285,6 @@ def run_resistor_hil(
         }
 
     # 2. Compliance flag verification (set tight low compliance without auto-abort).
-    tight_icomp = min(icomp_a, (max_v / expected_ohms) * 0.25)
-    tight_icomp = max(tight_icomp, 1e-6)
     backend_comp = _make_backend(resource, family, transport_factory=transport_factory)
     comp_plan = _resistor_plan(
         family=family,
@@ -260,6 +296,8 @@ def run_resistor_hil(
         icomp_a=tight_icomp,
         output_format=formats[0],
         auto_abort=False,
+        max_abs_v=max_v,
+        max_abs_i=tight_icomp,
     )
     comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
     comp_df = RunStore.recover(comp_res.run_dir).dataframe
@@ -282,6 +320,8 @@ def run_resistor_hil(
         icomp_a=icomp_a,
         output_format=formats[0],
         step_delay_s=0.02,
+        max_abs_v=max_v,
+        max_abs_i=icomp_a,
     )
     token = CancellationToken()
     xe_observed_in_flight = False
@@ -414,25 +454,37 @@ def run_capture_golden(
     """Capture real/emulated responses across modes into golden fixture files."""
     if not confirm_sacrificial_load:
         raise ValueError("Refusing live stimulus without confirm_sacrificial_load=True.")
+    tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     runs_dir = dest / "_raw_runs"
 
     scenarios = [
-        ("normal_linear_fmt21", 21, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True),
-        ("normal_linear_fmt11", 11, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True),
-        ("single_point", 21, 0.25, 0.25, 1, icomp_a, SweepMode.LINEAR_SINGLE, True),
-        ("reverse_linear", 21, max_v, 0.0, 11, icomp_a, SweepMode.LINEAR_SINGLE, True),
-        ("double_sweep", 21, 0.0, max_v, 6, icomp_a, SweepMode.LINEAR_DOUBLE, True),
+        ("normal_linear_fmt21", 21, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
+        ("normal_linear_fmt11", 11, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
+        (
+            "single_point",
+            21,
+            max_v * 0.5,
+            max_v * 0.5,
+            1,
+            icomp_a,
+            SweepMode.LINEAR_SINGLE,
+            True,
+            False,
+        ),
+        ("reverse_linear", 21, max_v, 0.0, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
+        ("double_sweep", 21, 0.0, max_v, 6, icomp_a, SweepMode.LINEAR_DOUBLE, True, False),
         (
             "compliance_no_abort",
             21,
             0.0,
             max_v,
             6,
-            max(1e-6, (max_v / expected_ohms) * 0.25),
+            tight_icomp,
             SweepMode.LINEAR_SINGLE,
+            False,
             False,
         ),
         (
@@ -441,14 +493,15 @@ def run_capture_golden(
             0.0,
             max_v,
             6,
-            max(1e-6, (max_v / expected_ohms) * 0.25),
+            tight_icomp,
             SweepMode.LINEAR_SINGLE,
+            True,
             True,
         ),
     ]
 
     index: dict[str, Any] = {"captured_utc": datetime.now(timezone.utc).isoformat(), "cases": {}}
-    for label, fmt, v0, v1, steps, icomp, mode, auto_abort in scenarios:
+    for label, fmt, v0, v1, steps, icomp, mode, auto_abort, expect_auto_abort in scenarios:
         backend = _make_backend(resource, family, transport_factory=transport_factory)
         plan = _resistor_plan(
             family=family,
@@ -461,15 +514,42 @@ def run_capture_golden(
             output_format=fmt,
             sweep_mode=mode,
             auto_abort=auto_abort,
+            max_abs_v=max_v,
+            max_abs_i=icomp,
         )
         aborted = False
         run_dir: Path
         try:
             res = SweepEngine(backend).run(plan, runs_dir)
+            if not res.shutdown_report.confirmed_safe:
+                raise ShutdownError(
+                    f"Golden capture scenario {label!r} completed without confirmed safe shutdown",
+                    shutdown_report=res.shutdown_report,
+                )
+            if expect_auto_abort:
+                raise ProtocolError(
+                    f"Golden capture scenario {label!r} expected compliance auto-abort, "
+                    "but completed normally without hitting compliance/abort"
+                )
             run_dir = res.run_dir
         except MeasurementAbortedError as exc:
+            if exc.shutdown_report is None or not exc.shutdown_report.confirmed_safe:
+                raise ShutdownError(
+                    f"Golden capture scenario {label!r} aborted without confirmed safe shutdown",
+                    shutdown_report=exc.shutdown_report,
+                ) from exc
+            is_compliance_auto_abort = bool(
+                exc.auto_aborted_by_instrument
+                or 227 in exc.instrument_errors
+                or exc.mode in ("auto_aborted_sentinel", "instrument_error_227")
+            )
+            if not expect_auto_abort or not is_compliance_auto_abort:
+                raise
+            if exc.run_dir is None:
+                raise ProtocolError(
+                    f"Golden capture scenario {label!r} aborted without run_dir"
+                ) from exc
             aborted = True
-            assert exc.run_dir is not None
             run_dir = Path(exc.run_dir)
 
         rec = RunStore.recover(run_dir)
@@ -482,6 +562,7 @@ def run_capture_golden(
             "steps": steps,
             "auto_abort": auto_abort,
             "aborted": aborted,
+            "shutdown_confirmed": True,
             "rows": len(rec.dataframe),
             "raw_file": f"{label}.raw.txt",
         }

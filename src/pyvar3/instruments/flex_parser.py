@@ -53,6 +53,34 @@ CHANNEL_CHAR_TO_SLOT: dict[str, int] = {
 
 SLOT_TO_CHANNEL_CHAR: dict[int, str] = {v: k for k, v in CHANNEL_CHAR_TO_SLOT.items() if v > 0}
 
+# Exact ASCII item widths per E5260-90010 Ed. 4 Table 1-1 / Table 4-11 (pp. 1-25, 3-23, 4-60).
+FMT_ASCII_ITEM_BYTES: dict[int, int] = {
+    1: 15,   # 3-char header + 12-char data
+    5: 15,   # 3-char header + 12-char data + ','
+    11: 16,  # 3-char header + 13-char data
+    15: 16,  # 3-char header + 13-char data + ','
+    21: 18,  # 5-char header + 13-char data
+    25: 18,  # 5-char header + 13-char data + ','
+}
+FMT_COMMA_TERMINATED: frozenset[int] = frozenset({5, 15, 25})
+
+
+def expected_ascii_byte_count(
+    fmt: int,
+    nub: int,
+    *,
+    include_trailing_comma: bool,
+) -> int:
+    """Return expected FLEX ASCII byte count for ``nub`` items under ``fmt``."""
+    if fmt not in FMT_ASCII_ITEM_BYTES:
+        raise ValueError(f"Unsupported ASCII format for counted byte read: FMT {fmt}")
+    if nub <= 0:
+        raise ValueError(f"nub must be > 0, got {nub}")
+    item_bytes = FMT_ASCII_ITEM_BYTES[fmt]
+    if include_trailing_comma:
+        return nub * (item_bytes + 1)
+    return nub * (item_bytes + 1) - 1
+
 _ONE_CHAR_STATUS_TO_FLAGS: dict[str, StatusFlag] = {
     "N": StatusFlag.NONE,
     "T": StatusFlag.OTHER_COMPLIANCE,

@@ -25,8 +25,10 @@ from pyvar3.instruments.capabilities import (
     parse_unt_response,
 )
 from pyvar3.instruments.flex_parser import (
+    FMT_COMMA_TERMINATED,
     ExpectedSweepSchema,
     ParsedSweepResult,
+    expected_ascii_byte_count,
     parse_sweep_response,
 )
 from pyvar3.instruments.resource_id import is_concrete_visa_resource, resolve_visa_identity
@@ -35,6 +37,7 @@ from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.transport import VisaTransport
 
 logger = logging.getLogger(__name__)
+_MAX_EXPECTED_NUB = 500_000
 
 
 @dataclass(frozen=True)
@@ -287,15 +290,30 @@ class SMUInstrumentBackend(ABC):
         self.safety_latch.assert_can_energize()
         self.session.set_deadline_s(self.timeouts.command_s)
 
+        def _configure_init_state() -> None:
+            self.transport.write(fc.cmd_clear_buffer())
+            if disable_auto_cal:
+                self.transport.write(fc.cmd_auto_calibration(False))
+            use_fmt = self.default_fmt if fmt is None else fmt
+            # FMT clears output buffer and must be sent standalone.
+            self.transport.write(fc.cmd_output_format(use_fmt, fmt_mode))
+            self._raise_if_errors()
+
         if reset_instrument:
-            self.transport.write(fc.cmd_reset())
-        self.transport.write(fc.cmd_clear_buffer())
-        if disable_auto_cal:
-            self.transport.write(fc.cmd_auto_calibration(False))
-        use_fmt = self.default_fmt if fmt is None else fmt
-        # FMT clears output buffer and must be sent standalone.
-        self.transport.write(fc.cmd_output_format(use_fmt, fmt_mode))
-        self._raise_if_errors()
+            # *RST restores Table 2-5 CM 1 (auto-cal ON); latch before reset so any failure
+            # runs verified_safe_shutdown() to verify CM 0 rather than leaving CM 1 behind.
+            self.safety_latch.mark_energized()
+            try:
+                self.transport.write(fc.cmd_reset())
+                _configure_init_state()
+            except BaseException:
+                self.verified_safe_shutdown("initialize_session_after_reset_failed")
+                raise
+            if disable_auto_cal:
+                self.safety_latch.clear_provisional_marker()
+            return
+
+        _configure_init_state()
 
     def configure_sweep(self, setup: SweepExecutionConfig) -> None:
         """Configure ADC, filters, ranges, timing, channels, and primary WV sweep."""
@@ -468,7 +486,7 @@ class SMUInstrumentBackend(ABC):
 
         if aborted_by_user:
             self._interrupt_active_operation()
-            readback = self._salvage_partial_buffer()
+            readback = self._salvage_partial_buffer(schema)
             abort_readback_ok = readback.readback_ok
             abort_readback_error = readback.readback_error
 
@@ -544,8 +562,25 @@ class SMUInstrumentBackend(ABC):
         except ValueError as exc:
             raise ProtocolError(f"Invalid NUB? response: {nub_raw!r}") from exc
 
+        if expected_nub is not None and (expected_nub < 0 or expected_nub > _MAX_EXPECTED_NUB):
+            raise ProtocolError(f"Out-of-range NUB? response: {expected_nub}")
+
         self.session.set_deadline_s(self.timeouts.command_s)
-        raw_data = self.transport.read()
+        if expected_nub == 0:
+            raw_data = ""
+        elif schema.fmt in FMT_COMMA_TERMINATED:
+            if expected_nub is None:
+                raise ProtocolError(
+                    f"FMT {schema.fmt} requires integer NUB? for counted VISA read, got {nub_raw!r}"
+                )
+            byte_count = expected_ascii_byte_count(
+                schema.fmt, expected_nub, include_trailing_comma=True
+            )
+            raw_data = self.transport.read_bytes(byte_count, break_on_termchar=False).decode(
+                "ascii", errors="replace"
+            )
+        else:
+            raw_data = self.transport.read()
         parsed = parse_sweep_response(raw_data, schema, expected_nub=expected_nub)
         if auto_aborted and parsed.is_complete:
             # Guard: if instrument flagged error 227, chunk cannot be treated complete.
@@ -621,7 +656,7 @@ class SMUInstrumentBackend(ABC):
         finally:
             self._acquisition_active = False
 
-    def _salvage_partial_buffer(self) -> _AbortReadbackResult:
+    def _salvage_partial_buffer(self, schema: ExpectedSweepSchema) -> _AbortReadbackResult:
         try:
             stb = self.transport.read_stb()
             if not (stb & 1):
@@ -642,6 +677,14 @@ class SMUInstrumentBackend(ABC):
                     buffer_empty_confirmed=False,
                     readback_error=f"Invalid NUB? response during abort readback: {nub_str!r}",
                 )
+            if nub < 0 or nub > _MAX_EXPECTED_NUB:
+                return _AbortReadbackResult(
+                    raw_text="",
+                    expected_nub=nub,
+                    readback_ok=False,
+                    buffer_empty_confirmed=False,
+                    readback_error=f"Out-of-range NUB? response during abort readback: {nub}",
+                )
             if nub == 0:
                 return _AbortReadbackResult(
                     raw_text="",
@@ -649,7 +692,23 @@ class SMUInstrumentBackend(ABC):
                     readback_ok=True,
                     buffer_empty_confirmed=True,
                 )
-            raw = self.transport.read()
+            if schema.fmt in FMT_COMMA_TERMINATED:
+                byte_count = expected_ascii_byte_count(
+                    schema.fmt, nub, include_trailing_comma=True
+                )
+                raw = self.transport.read_bytes(byte_count, break_on_termchar=False).decode(
+                    "ascii", errors="replace"
+                )
+                if self.transport.read_stb() & 1:
+                    self.transport.write(fc.cmd_clear_buffer())
+            else:
+                min_bytes = expected_ascii_byte_count(
+                    schema.fmt, nub, include_trailing_comma=False
+                )
+                raw = self.transport.read_bytes(min_bytes, break_on_termchar=True).decode(
+                    "ascii", errors="replace"
+                )
+                self.transport.write(fc.cmd_clear_buffer())
             if not raw.strip():
                 return _AbortReadbackResult(
                     raw_text="",

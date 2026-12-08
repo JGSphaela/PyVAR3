@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from pyvar3.exceptions import InstrumentTimeoutError
 from pyvar3.instruments.capabilities import (
     CURRENT_RANGE_FULLSCALE_A,
     ADCType,
@@ -235,6 +236,63 @@ class FlexInstrumentEmulator:
                 out = self.data_buffer.pop(0)
                 return out
             return ""
+
+    def handle_read_terminated(self, term: str = "\n") -> str:
+        """Read one terminated frame, raising timeout without consuming if ``term`` is absent."""
+        with self._lock:
+            if self.query_buffer is not None:
+                if term not in self.query_buffer:
+                    raise InstrumentTimeoutError("VISA timeout waiting for read termination")
+                out = self.query_buffer
+                self.query_buffer = None
+                return out
+            if self.data_buffer:
+                if term not in self.data_buffer[0]:
+                    raise InstrumentTimeoutError("VISA timeout waiting for read termination")
+                return self.data_buffer.pop(0)
+            raise InstrumentTimeoutError("VISA timeout on empty instrument output buffer")
+
+    def handle_read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
+        """Read ``count`` bytes (or through ``\\n`` when ``break_on_termchar=True``)."""
+        if count <= 0:
+            raise ValueError(f"count must be > 0, got {count}")
+        with self._lock:
+            reading_query = False
+            if self.query_buffer is not None:
+                reading_query = True
+                src = self.query_buffer
+            elif self.data_buffer:
+                src = self.data_buffer[0]
+            else:
+                raise InstrumentTimeoutError("VISA timeout on empty instrument output buffer")
+
+            buf_bytes = src.encode("ascii")
+            if break_on_termchar:
+                lf_idx = buf_bytes.find(b"\n")
+                if lf_idx != -1 and lf_idx < count:
+                    take = lf_idx + 1
+                elif len(buf_bytes) >= count:
+                    take = count
+                else:
+                    raise InstrumentTimeoutError(
+                        f"VISA timeout in read_bytes({count}): only {len(buf_bytes)} B available"
+                    )
+            else:
+                if len(buf_bytes) < count:
+                    raise InstrumentTimeoutError(
+                        f"VISA timeout in read_bytes({count}): only {len(buf_bytes)} B available"
+                    )
+                take = count
+
+            chunk = buf_bytes[:take]
+            rem = buf_bytes[take:]
+            if reading_query:
+                self.query_buffer = rem.decode("ascii") if rem else None
+            elif rem:
+                self.data_buffer[0] = rem.decode("ascii")
+            else:
+                self.data_buffer.pop(0)
+            return chunk
 
     def _dispatch_command(self, cmd: str) -> None:
         with self._lock:
@@ -662,10 +720,14 @@ class FlexInstrumentEmulator:
         num = self._format_num(value, digits=digits)
         return f"{marker}{ch_char}V{num}"
 
-    def _format_buffer_payload(self, tokens: list[str]) -> str:
-        # FMT 5/15/25 terminate the data response with a trailing comma (Table 4-11 p. 4-60).
-        term = "," if self.fmt in (5, 15, 25) else "\r\n"
-        return ",".join(tokens) + term
+    def _format_buffer_payload(self, tokens: list[str], *, aborted: bool = False) -> str:
+        # FMT 5/15/25 terminate with comma (Table 4-11 p. 4-60); mid-sweep AB on FMT 1/11/21
+        # omits CR/LF/EOI so line-terminated read() times out like a physical E5270B.
+        if self.fmt in (5, 15, 25):
+            return ",".join(tokens) + ","
+        if aborted:
+            return ",".join(tokens)
+        return ",".join(tokens) + "\r\n"
 
     def _effective_step_delay_s(self) -> float:
         wt_sdelay = self.wt[2] if len(self.wt) >= 3 else 0.0
@@ -703,7 +765,9 @@ class FlexInstrumentEmulator:
                         return
                     self.forced_voltages[cfg.channel] = cfg.start_v
                     if tokens:
-                        self.data_buffer.append(self._format_buffer_payload(tokens))
+                        self.data_buffer.append(
+                            self._format_buffer_payload(tokens, aborted=True)
+                        )
                     self.executing_xe = False
                     self.set_ready = True
                 return
@@ -716,7 +780,9 @@ class FlexInstrumentEmulator:
                             return
                         self.forced_voltages[cfg.channel] = cfg.start_v
                         if tokens:
-                            self.data_buffer.append(self._format_buffer_payload(tokens))
+                            self.data_buffer.append(
+                                self._format_buffer_payload(tokens, aborted=True)
+                            )
                         self.executing_xe = False
                         self.set_ready = True
                     return

@@ -7,7 +7,13 @@ import pytest
 
 from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import SafetyLatchError
+from pyvar3.exceptions import (
+    InstrumentTimeoutError,
+    MeasurementAbortedError,
+    ProtocolError,
+    SafetyLatchError,
+    ShutdownError,
+)
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
     ConstantBias,
@@ -17,10 +23,22 @@ from pyvar3.experiment.plan import (
     ProtectionPolicy,
     TerminalMapping,
 )
-from pyvar3.hil.bringup import run_read_only_probe, run_resistor_hil
+from pyvar3.hil.bringup import (
+    run_capture_golden,
+    run_read_only_probe,
+    run_resistor_hil,
+)
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
-from pyvar3.instruments.safety import SafetyLatch, SafetyState, ShutdownReport
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.flex_parser import ExpectedSweepSchema, parse_sweep_response
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    SafetyLatch,
+    SafetyState,
+    ShutdownReport,
+)
+from pyvar3.instruments.session import TimeoutPolicy
 from pyvar3.sim.dut_models import OpenCircuitDUT, ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
@@ -405,7 +423,7 @@ def test_hil_resistor_rejects_ignored_abort_when_readback_times_out_or_corrupts(
             )
             tr = MockVisaTransport(emu, faults=FaultInjectionConfig(ignore_abort_write=True))
             orig_write = tr.write
-            orig_read = tr.read
+            orig_read_bytes = tr.read_bytes
             orig_query = tr.query
             armed = {"active": False}
 
@@ -416,17 +434,17 @@ def test_hil_resistor_rejects_ignored_abort_when_readback_times_out_or_corrupts(
                     if readback_mode == "timeout":
                         tr.faults.timeout_on_read = True
 
-            def _fault_once_read() -> str:
+            def _fault_once_read_bytes(count: int, *, break_on_termchar: bool = False) -> bytes:
                 if armed["active"] and readback_mode == "timeout":
                     armed["active"] = False
                     try:
-                        return orig_read()
+                        return orig_read_bytes(count, break_on_termchar=break_on_termchar)
                     finally:
                         tr.faults.timeout_on_read = False
-                data = orig_read()
+                data = orig_read_bytes(count, break_on_termchar=break_on_termchar)
                 if armed["active"] and readback_mode in ("truncate", "garbage"):
                     armed["active"] = False
-                    return data[:40] if readback_mode == "truncate" else (data + ",BADTOKEN")
+                    return data[:40] if readback_mode == "truncate" else (data + b",BADTOKEN")
                 return data
 
             def _fault_once_query(cmd: str) -> str:
@@ -437,7 +455,7 @@ def test_hil_resistor_rejects_ignored_abort_when_readback_times_out_or_corrupts(
                 return resp
 
             tr.write = _arm_on_ab  # type: ignore[method-assign]
-            tr.read = _fault_once_read  # type: ignore[method-assign]
+            tr.read_bytes = _fault_once_read_bytes  # type: ignore[method-assign]
             tr.query = _fault_once_query  # type: ignore[method-assign]
             return tr
         emu = FlexInstrumentEmulator(
@@ -466,3 +484,360 @@ def test_hil_resistor_rejects_ignored_abort_when_readback_times_out_or_corrupts(
     assert expect_err_substr in str(chk["readback_error"])
     assert chk["shutdown_confirmed"] is True
     assert chk["passed"] is False
+
+
+def test_fmt5_15_25_line_read_times_out_and_counted_visa_read_succeeds(tmp_path):
+    # Comma-terminated formats lack CR/LF so line-terminated read() times out without consuming.
+    emu_raw = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_raw = MockVisaTransport(emu_raw)
+    tr_raw.write("CM 0")
+    tr_raw.write("FMT 25,1")
+    tr_raw.write("MM 16,4,5")
+    tr_raw.write("CN 4,5")
+    tr_raw.write("DV 5,0,0.0,0.01")
+    tr_raw.write("WV 4,1,0,0.0,0.2,3,0.01")
+    tr_raw.write("XE")
+    nub = int(tr_raw.query("NUB?").strip())
+    assert nub == 9
+    with pytest.raises(InstrumentTimeoutError):
+        tr_raw.read()
+    # Timeout left buffer intact for counted read_bytes().
+    payload = tr_raw.read_bytes(nub * (18 + 1), break_on_termchar=False).decode("ascii")
+    assert payload.endswith(",")
+    assert len(payload.rstrip(",").split(",")) == nub
+
+    # Full end-to-end SweepEngine runs across all comma-terminated formats: FMT 5, 15, 25.
+    for fmt in (5, 15, 25):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        plan = ExperimentPlan(
+            name=f"e2e_fmt{fmt}",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=5, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=0.5,
+                steps=6,
+                current_compliance_a=0.01,
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 0.5, "Return": 0.5},
+                max_abs_current_by_role={"Force": 0.01, "Return": 0.01},
+                max_differential_voltage={"Force-Return": 0.5},
+            ),
+            acquisition=AcquisitionSettings(output_format=fmt),
+        )
+        backend = E5270BBackend(
+            f"MOCK::FMT_{fmt}",
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        res = SweepEngine(backend).run(plan, tmp_path / f"fmt_{fmt}")
+        assert res.final_state == "COMPLETED"
+        assert res.shutdown_report.confirmed_safe is True
+        rec = RunStore.recover(res.run_dir)
+        assert rec.is_clean is True
+        assert len(rec.dataframe) == 6
+        nz = rec.dataframe[rec.dataframe["set_Force_V"].abs() > 0.05]
+        measured_r = float((nz["set_Force_V"] / nz["meas_Force_I_A"]).median())
+        assert measured_r == pytest.approx(1000.0, rel=1e-2)
+
+
+@pytest.mark.parametrize("fmt", [1, 11, 21, 25])
+def test_delayed_ab_salvages_partial_points_and_clears_buffer(tmp_path, fmt):
+    import threading
+    import time
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.02,
+    )
+    backend = E5270BBackend(
+        f"MOCK::DELAYED_AB_FMT{fmt}",
+        timeouts=TimeoutPolicy(command_s=1.0, poll_interval_s=0.01, abort_s=1.0, sweep_s=5.0),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    plan = ExperimentPlan(
+        name=f"delayed_ab_fmt{fmt}",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.5,
+            steps=21,
+            current_compliance_a=0.01,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 0.5, "Return": 0.5},
+            max_abs_current_by_role={"Force": 0.01, "Return": 0.01},
+            max_differential_voltage={"Force-Return": 0.5},
+        ),
+        acquisition=AcquisitionSettings(output_format=fmt),
+    )
+
+    token = CancellationToken()
+    xe_started = threading.Event()
+
+    def _delayed_abort() -> None:
+        assert xe_started.wait(timeout=3.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with emu._lock:
+                # Step 0=0.0 V, step 1=0.025 V, step 2=0.05 V => >= 2 complete points committed.
+                if emu.forced_voltages.get(4, 0.0) >= 0.05:
+                    break
+            time.sleep(0.005)
+        time.sleep(0.01)
+        token.request_active_abort("Delayed AB after partial points")
+
+    abort_thread = threading.Thread(target=_delayed_abort, daemon=True)
+    abort_thread.start()
+    try:
+        with pytest.raises(MeasurementAbortedError) as exc_info:
+            SweepEngine(backend).run(
+                plan,
+                tmp_path / f"ab_fmt{fmt}",
+                cancel_token=token,
+                on_xe_in_flight=xe_started.set,
+            )
+    finally:
+        abort_thread.join(timeout=3.0)
+
+    exc = exc_info.value
+    assert exc.sweep_interrupted is True
+    assert exc.abort_readback_ok is True
+    assert exc.salvaged_points is not None
+    assert 2 <= exc.salvaged_points < 21
+    assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe is True
+    assert emu.data_buffer == []
+    assert (emu.read_stb() & 1) == 0
+    assert emu.handle_query("NUB?").strip() == "0"
+    rec = RunStore.recover(exc.run_dir)
+    assert len(rec.dataframe) == exc.salvaged_points
+
+
+@pytest.mark.parametrize(
+    ("wire_suffix", "expected_wire_len"),
+    [
+        ("", 189),      # 10 * 19 - 1: no trailing comma, no CR/LF
+        (",", 190),     # trailing comma, no CR/LF
+        ("\r\n", 191),  # CR/LF terminated
+    ],
+)
+def test_salvage_partial_buffer_handles_all_fmt21_wire_endings(wire_suffix, expected_wire_len):
+    tokens = [
+        tok
+        for i in range(5)
+        for tok in (f"000DI+0.0000{i}0E+00", f"  WDv+0.0000{i}0E+00")
+    ]
+    assert len(tokens) == 10
+    wire_payload = ",".join(tokens) + wire_suffix
+    assert len(wire_payload) == expected_wire_len
+
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::WIRE_ENDINGS", transport_factory=lambda _r, _t: tr)
+    backend.connect()
+    try:
+        emu.data_buffer.append(wire_payload)
+        schema = ExpectedSweepSchema(
+            fmt=21,
+            fmt_mode=1,
+            measured_channels=(4,),
+            measured_types={4: "I"},
+            source_channel=4,
+            source_type="V",
+            sweep_mode=SweepMode.LINEAR_SINGLE,
+            steps=31,
+        )
+        rb = backend._salvage_partial_buffer(schema)
+        assert rb.readback_ok is True
+        assert rb.expected_nub == 10
+        assert (emu.read_stb() & 1) == 0
+        assert emu.handle_query("NUB?").strip() == "0"
+        parsed = parse_sweep_response(rb.raw_text, schema, expected_nub=rb.expected_nub)
+        assert len(parsed.raw_tokens) == 10
+        assert len(parsed.points) == 5
+        assert all(p.is_complete for p in parsed.points)
+        assert parsed.incomplete_reason == "point_count_mismatch"
+    finally:
+        backend.close()
+
+
+def test_hil_and_capture_golden_enforce_requested_ceilings_and_reject_invalid_bounds(tmp_path):
+    factory_called = False
+
+    def _never_called_factory(_res, _to):
+        nonlocal factory_called
+        factory_called = True
+        return MockVisaTransport(FlexInstrumentEmulator(family=InstrumentFamily.E5270B))
+
+    # Impossible bounds (max_v / expected_ohms = 1e-4 A >= icomp = 1e-6 A) fail BEFORE VISA connect!
+    with pytest.raises(ValueError, match="does not exceed expected peak"):
+        run_resistor_hil(
+            "MOCK::BAD_BOUNDS",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-6,
+            confirm_sacrificial_load=True,
+            out_dir=tmp_path / "bad_hil",
+            transport_factory=_never_called_factory,
+        )
+    with pytest.raises(ValueError, match="does not exceed expected peak"):
+        run_capture_golden(
+            "MOCK::BAD_BOUNDS",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=tmp_path / "bad_gold",
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-6,
+            confirm_sacrificial_load=True,
+            transport_factory=_never_called_factory,
+        )
+    with pytest.raises(ValueError, match="below the 1 nA minimum"):
+        run_resistor_hil(
+            "MOCK::SUB_NA",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            expected_ohms=1000.0,
+            max_v=1e-7,
+            icomp_a=1e-5,
+            confirm_sacrificial_load=True,
+            out_dir=tmp_path / "bad_sub_na",
+            transport_factory=_never_called_factory,
+        )
+    assert factory_called is False
+
+    # Valid low-voltage / low-current ceilings (max_v=0.1, icomp=1e-3) must be strictly obeyed!
+    transports: list[MockVisaTransport] = []
+
+    def _recording_factory(_res, _to):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        transports.append(tr)
+        return tr
+
+    gold_dir = run_capture_golden(
+        "MOCK::LOW_CEILING_GOLD",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=tmp_path / "low_gold",
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_recording_factory,
+    )
+    assert len(transports) == 7
+    dv_wv_cmds = [
+        cmd
+        for tr in transports
+        for op, cmd in tr.history
+        if op == "WRITE" and cmd.startswith(("DV ", "WV "))
+    ]
+    assert dv_wv_cmds
+    single_point_wvs: list[tuple[float, float]] = []
+    for cmd in dv_wv_cmds:
+        if cmd.startswith("DV "):
+            parts = [float(x) for x in cmd[3:].split(",")]
+            assert abs(parts[2]) <= 0.1 + 1e-12
+            assert abs(parts[3]) <= 1e-3 + 1e-12
+        elif cmd.startswith("WV "):
+            parts = [float(x) for x in cmd[3:].split(",")]
+            assert abs(parts[3]) <= 0.1 + 1e-12
+            assert abs(parts[4]) <= 0.1 + 1e-12
+            assert abs(parts[6]) <= 1e-3 + 1e-12
+            if int(parts[5]) == 1:
+                single_point_wvs.append((parts[3], parts[4]))
+
+    assert single_point_wvs == [(pytest.approx(0.05), pytest.approx(0.05))]
+    idx = json.loads((gold_dir / "golden_index.json").read_text(encoding="utf-8"))
+    assert len(idx["cases"]) == 7
+    assert all(case["shutdown_confirmed"] is True for case in idx["cases"].values())
+    assert idx["cases"]["compliance_auto_abort"]["aborted"] is True
+
+
+def test_capture_golden_propagates_unsafe_shutdown_and_unexpected_abort(tmp_path):
+    # 1. Inject CL failure ONLY on 7th scenario (compliance_auto_abort) -> must raise ShutdownError!
+    call_idx = {"n": 0}
+
+    def _fail_7th_cl_factory(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        faults = (
+            FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+            if idx == 6
+            else FaultInjectionConfig()
+        )
+        return MockVisaTransport(emu, faults=faults)
+
+    gold_bad = tmp_path / "gold_bad_sd"
+    with pytest.raises(ShutdownError, match="without confirmed safe shutdown"):
+        run_capture_golden(
+            "MOCK::GOLD_FAIL_SD",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_bad,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_fail_7th_cl_factory,
+        )
+    assert not (gold_bad / "golden_index.json").exists()
+    assert SafetyLatch("MOCK::GOLD_FAIL_SD").state == SafetyState.UNKNOWN_OUTPUT_STATE
+    SafetyLatch("MOCK::GOLD_FAIL_SD").acknowledge_recovery("Cleared after verifying fault latch")
+
+    # 2. If compliance_auto_abort fails to abort (open circuit), must raise ProtocolError!
+    gold_no_abort = tmp_path / "gold_open"
+    with pytest.raises(ProtocolError, match="expected compliance auto-abort"):
+        run_capture_golden(
+            "MOCK::GOLD_NO_ABORT",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_no_abort,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=lambda _r, _t: MockVisaTransport(
+                FlexInstrumentEmulator(
+                    family=InstrumentFamily.E5270B,
+                    dut=OpenCircuitDUT(leakage_a=1e-12),
+                )
+            ),
+        )
+    assert not (gold_no_abort / "golden_index.json").exists()

@@ -102,6 +102,8 @@ class MeasurementAbortedError(PyVARError):
         expected_points: int | None = None,
         abort_readback_ok: bool = True,
         abort_readback_error: str | None = None,
+        auto_aborted_by_instrument: bool = False,
+        instrument_errors: tuple[int, ...] = (),
     ) -> None:
         super().__init__(message)
         self.mode = mode
@@ -113,3 +115,5 @@ class MeasurementAbortedError(PyVARError):
         self.expected_points = expected_points
         self.abort_readback_ok = abort_readback_ok
         self.abort_readback_error = abort_readback_error
+        self.auto_aborted_by_instrument = auto_aborted_by_instrument
+        self.instrument_errors = instrument_errors

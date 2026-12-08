@@ -32,6 +32,9 @@ class VisaTransport(Protocol):
     def read(self) -> str:
         ...
 
+    def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
+        ...
+
     def query(self, command: str) -> str:
         ...
 
@@ -125,13 +128,29 @@ class MockVisaTransport:
         self._ensure_open()
         if self.faults.timeout_on_read:
             raise InstrumentTimeoutError("Injected VISA timeout on read()")
-        resp = self.emulator.handle_read()  # type: ignore[attr-defined]
+        resp = self.emulator.handle_read_terminated("\n")  # type: ignore[attr-defined]
         if self.faults.truncate_response_chars is not None:
             resp = resp[: self.faults.truncate_response_chars]
         if self.faults.append_garbage_to_response:
             resp = resp + self.faults.append_garbage_to_response
         self.history.append(("READ", resp))
         return resp
+
+    def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
+        self._ensure_open()
+        if count <= 0:
+            raise ValueError(f"count must be > 0, got {count}")
+        if self.faults.timeout_on_read:
+            raise InstrumentTimeoutError("Injected VISA timeout on read_bytes()")
+        raw_bytes = self.emulator.handle_read_bytes(  # type: ignore[attr-defined]
+            count, break_on_termchar=break_on_termchar
+        )
+        if self.faults.truncate_response_chars is not None:
+            raw_bytes = raw_bytes[: self.faults.truncate_response_chars]
+        if self.faults.append_garbage_to_response:
+            raw_bytes = raw_bytes + self.faults.append_garbage_to_response.encode("ascii")
+        self.history.append(("READ_BYTES", raw_bytes.decode("ascii", errors="replace")))
+        return raw_bytes
 
     def query(self, command: str) -> str:
         self._ensure_open()

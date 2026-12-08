@@ -15,12 +15,17 @@ _VISA_RESOURCE_CLASSES = frozenset(
 )
 
 
+def is_sim_resource(resource: str) -> bool:
+    """Return True if ``resource`` is an offline ``sim://`` simulator URI."""
+    return resource.strip().lower().startswith("sim://")
+
+
 def raw_legacy_resource_key(resource: str) -> str:
     """Return the pre-canonicalization normalized resource key used before v2.0 canonicalization."""
     stripped = resource.strip()
     if not stripped:
         raise ValueError("VISA resource string must be non-empty")
-    return stripped.lower() if stripped.lower().startswith("sim://") else stripped.upper()
+    return stripped.lower() if is_sim_resource(stripped) else stripped.upper()
 
 
 def _prepare_rname_input(stripped: str) -> str:
@@ -39,7 +44,7 @@ def is_concrete_visa_resource(resource: str) -> bool:
     stripped = resource.strip()
     if not stripped:
         return False
-    if stripped.lower().startswith("sim://"):
+    if is_sim_resource(stripped):
         return True
     prepared = _prepare_rname_input(stripped)
     try:
@@ -54,7 +59,7 @@ def canonicalize_resource_name(resource: str) -> str:
     stripped = resource.strip()
     if not stripped:
         raise ValueError("VISA resource string must be non-empty")
-    if stripped.lower().startswith("sim://"):
+    if is_sim_resource(stripped):
         return stripped.lower()
 
     prepared = _prepare_rname_input(stripped)

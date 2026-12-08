@@ -124,6 +124,9 @@ class SweepEngine:
             last_expected_points: int | None = None
             last_abort_readback_ok = True
             last_abort_readback_error: str | None = None
+            last_auto_aborted_by_instrument = False
+            last_instrument_errors: tuple[int, ...] = ()
+            prev_shutdown_report = self.backend.safety_latch.last_report
             run_t0 = time.monotonic()
 
             try:
@@ -212,6 +215,8 @@ class SweepEngine:
                     if outcome.auto_aborted_by_instrument or not outcome.parsed.is_complete:
                         aborted_flag = True
                         abort_mode = outcome.parsed.incomplete_reason or "INCOMPLETE_CHUNK"
+                        last_auto_aborted_by_instrument = outcome.auto_aborted_by_instrument
+                        last_instrument_errors = outcome.instrument_errors
                         break
 
                 if token.mode != CancelMode.NONE and not aborted_flag:
@@ -223,13 +228,27 @@ class SweepEngine:
                 logger.error("SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc)
 
             # ALWAYS perform verified safe shutdown when outputs may have been energized.
-            if self.backend.safety_latch.state == SafetyState.ENERGIZED:
+            latch_state = self.backend.safety_latch.state
+            if latch_state == SafetyState.ENERGIZED:
                 reason = (
                     "exception"
                     if primary_exc is not None
                     else ("abort" if aborted_flag else "normal_completion")
                 )
                 shutdown_report = self.backend.verified_safe_shutdown(reason)
+            elif latch_state == SafetyState.UNKNOWN_OUTPUT_STATE or (
+                primary_exc is not None
+                and self.backend.safety_latch.last_report is not None
+                and self.backend.safety_latch.last_report is not prev_shutdown_report
+            ):
+                shutdown_report = self.backend.safety_latch.last_report or ShutdownReport(
+                    confirmed_safe=False,
+                    reason="unknown_output_state",
+                    errors=(
+                        self.backend.safety_latch.fault_reason
+                        or "Safety latch entered UNKNOWN_OUTPUT_STATE during run",
+                    ),
+                )
             else:
                 shutdown_report = ShutdownReport(confirmed_safe=True, reason="never_energized")
 
@@ -273,6 +292,8 @@ class SweepEngine:
                     expected_points=last_expected_points,
                     abort_readback_ok=last_abort_readback_ok,
                     abort_readback_error=last_abort_readback_error,
+                    auto_aborted_by_instrument=last_auto_aborted_by_instrument,
+                    instrument_errors=last_instrument_errors,
                 )
 
             if not shutdown_report.confirmed_safe:

@@ -258,6 +258,14 @@ class PyVisaTransport:
         except pyvisa.VisaIOError as exc:
             raise self._map_visa_error(exc, "read()") from exc
 
+    def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
+        if count <= 0:
+            raise ValueError(f"count must be > 0, got {count}")
+        try:
+            return bytes(self._device.read_bytes(count, break_on_termchar=break_on_termchar))
+        except pyvisa.VisaIOError as exc:
+            raise self._map_visa_error(exc, f"read_bytes({count})") from exc
+
     def query(self, command: str) -> str:
         try:
             return str(self._device.query(command))

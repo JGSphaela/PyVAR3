@@ -17,6 +17,7 @@ from pyvar3.exceptions import SafetyLatchError
 from pyvar3.instruments.resource_id import (
     canonicalize_resource_name,
     is_concrete_visa_resource,
+    is_sim_resource,
     raw_legacy_resource_key,
     resource_digest,
 )
@@ -253,13 +254,6 @@ class SafetyLatch:
             if k and not is_concrete_visa_resource(k)
         }
 
-    def _known_digests_locked(self) -> set[str]:
-        return {
-            f"{resource_digest(k)}.json"
-            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
-            if k
-        }
-
     def bind_canonical_resource(
         self,
         canonical_resource: str,
@@ -305,24 +299,23 @@ class SafetyLatch:
         parse_err: str | None,
     ) -> bool:
         """Return True if a persisted marker should block energization for this latch."""
+        self_is_sim = is_sim_resource(self._normalized_resource)
         if parse_err is not None or raw is None:
-            return path == self._latch_file or path.name in self._known_digests_locked()
+            return (path == self._latch_file) if self_is_sim else True
 
         concrete_values, marker_nonconcrete = _extract_marker_identity(raw)
-        self_concrete = self._self_concrete_locked()
-        self_nonconcrete = self._self_nonconcrete_aliases_locked()
-
         if len(concrete_values) > 1:
-            return (
-                path == self._latch_file
-                or (self_concrete is not None and self_concrete in concrete_values)
-                or bool(self_nonconcrete & marker_nonconcrete)
-            )
+            return (path == self._latch_file) if self_is_sim else True
 
         marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
-        if self_concrete is not None and marker_concrete is not None:
+        if marker_concrete is None:
+            return (path == self._latch_file) if self_is_sim else True
+
+        self_concrete = self._self_concrete_locked()
+        if self_concrete is not None:
             return marker_concrete == self_concrete or path == self._latch_file
 
+        self_nonconcrete = self._self_nonconcrete_aliases_locked()
         return path == self._latch_file or bool(self_nonconcrete & marker_nonconcrete)
 
     def _can_clear_marker_locked(
@@ -436,6 +429,7 @@ class SafetyLatch:
                     f"{', '.join(concrete_values)}"
                 )
                 return
+            marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
             disk_state = str(raw.get("state") or "")
             disk_owner = raw.get("owner_id")
             disk_pid = raw.get("pid")
@@ -448,6 +442,18 @@ class SafetyLatch:
             if not is_this_owner:
                 active_owner_only = False
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                if marker_concrete is None and path != self._latch_file:
+                    alias_label = str(
+                        raw.get("normalized_resource") or raw.get("resource") or path.name
+                    )
+                    orig_reason = str(raw.get("fault_reason") or "Unverified previous shutdown")
+                    self._fault_reason = (
+                        f"Unresolved safety latch marker {alias_label} ({path.name}): "
+                        f"{orig_reason}. Verify hardware is OFF and reconcile via "
+                        f'`pyvar3 safe-shutdown --resource {alias_label} '
+                        f'--acknowledge-offline-note "<note>"`'
+                    )
+                    return
                 if disk_state == SafetyState.ENERGIZED.value:
                     self._fault_reason = str(
                         raw.get("fault_reason")
@@ -579,6 +585,31 @@ class SafetyLatch:
                     "Outputs energized; verified safe shutdown pending",
                 )
             self._state = SafetyState.ENERGIZED
+
+    def clear_provisional_marker(self) -> None:
+        """Remove a provisional current-owner ENERGIZED marker without altering last_report."""
+        with self._lock:
+            if self._state != SafetyState.ENERGIZED:
+                return
+            if self._persist and self._latch_file is not None and self._latch_file.is_file():
+                try:
+                    loaded = json.loads(self._latch_file.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("state") == SafetyState.ENERGIZED.value
+                        and loaded.get("owner_id") == self._owner_id
+                        and loaded.get("pid") == os.getpid()
+                    ):
+                        self._latch_file.unlink()
+                except OSError as exc:
+                    raise SafetyLatchError(
+                        f"Failed clearing provisional safety marker {self._latch_file}: {exc}"
+                    ) from exc
+                except Exception:
+                    pass
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
+            self._sync_from_disk_locked()
 
     def record_shutdown(self, report: ShutdownReport) -> None:
         with self._lock:

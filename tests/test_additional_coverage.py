@@ -99,6 +99,17 @@ def test_pyvisa_transport_maps_timeout_and_conn_lost():
     with pytest.raises(CommunicationLostError):
         t.query("*IDN?")
 
+    mock_dev.read_bytes.return_value = b"000DI+0.000000E+00"
+    assert t.read_bytes(18, break_on_termchar=True) == b"000DI+0.000000E+00"
+    mock_dev.read_bytes.assert_called_once_with(18, break_on_termchar=True)
+
+    with pytest.raises(ValueError, match="count must be > 0"):
+        t.read_bytes(0)
+
+    mock_dev.read_bytes.side_effect = pyvisa.VisaIOError(pyvisa.constants.VI_ERROR_TMO)
+    with pytest.raises(InstrumentTimeoutError):
+        t.read_bytes(18)
+
 
 def test_open_circuit_dut_and_exporter_filters_invalid_rows(tmp_path):
     oc = OpenCircuitDUT(leakage_a=5e-14)

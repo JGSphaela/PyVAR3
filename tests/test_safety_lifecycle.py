@@ -1106,3 +1106,149 @@ def test_reassigned_alias_recovery_preserves_other_canonical_and_ambiguous_marke
     assert not marker_alias.exists()
     assert marker_17.is_file()
     assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+
+def test_unresolved_legacy_alias_marker_blocks_direct_concrete_visa_and_sim_unaffected(tmp_path):
+    from pyvar3.instruments.resource_id import resource_digest
+    from pyvar3.instruments.safety import default_latch_dir
+
+    latch_dir = default_latch_dir()
+    latch_dir.mkdir(parents=True, exist_ok=True)
+    marker_alias = latch_dir / f"{resource_digest('LAB_SMU')}.json"
+    marker_alias.write_text(
+        json.dumps(
+            {
+                "resource": "LAB_SMU",
+                "normalized_resource": "LAB_SMU",
+                "canonical_resolved": False,
+                "aliases": [],
+                "state": "UNKNOWN_OUTPUT_STATE",
+                "fault_reason": "Legacy 64c0977 alias-only crash marker without canonical address",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Direct canonical GPIB0::17::INSTR (without LAB_SMU alias) MUST be blocked fail-closed!
+    direct_latch = SafetyLatch("GPIB0::17::INSTR")
+    assert direct_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert direct_latch.fault_reason is not None
+    assert "LAB_SMU" in direct_latch.fault_reason
+    assert "--acknowledge-offline-note" in direct_latch.fault_reason
+
+    emu_17 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    t_17 = MockVisaTransport(emu_17)
+    b_17 = E5270BBackend("GPIB0::17::INSTR", transport_factory=lambda _r, _t: t_17)
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_17).run(_resistor_plan(), tmp_path / "direct_blocked")
+    assert t_17.history == []
+
+    # Live verified safe-shutdown on GPIB0::17::INSTR verifies hardware safe but preserves LAB_SMU!
+    sd_17 = run_verified_safe_shutdown(
+        "GPIB0::17::INSTR",
+        family=InstrumentFamily.E5270B,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_17),
+    )
+    assert sd_17["confirmed_safe"] is True
+    assert sd_17["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+    assert marker_alias.is_file()
+
+    # Offline simulator URIs remain unblocked so development/tests keep running.
+    sim_latch = SafetyLatch("sim://e5270b")
+    assert sim_latch.state == SafetyState.SAFE
+    sim_res = SweepEngine(E5270BBackend("sim://e5270b-resistor")).run(
+        _resistor_plan(), tmp_path / "sim_allowed"
+    )
+    assert sim_res.final_state == "COMPLETED"
+
+    # Concrete offline ack refuses to delete unresolved alias marker; explicit LAB_SMU ack clears.
+    with pytest.raises(SafetyLatchError, match="LAB_SMU"):
+        SafetyLatch("GPIB0::17::INSTR").acknowledge_recovery("Not sufficient for unresolved alias")
+    assert marker_alias.is_file()
+
+    assert (
+        cli_main(
+            [
+                "safe-shutdown",
+                "--resource",
+                "LAB_SMU",
+                "--acknowledge-offline-note",
+                "Verified all bench instruments powered OFF",
+            ]
+        )
+        == 0
+    )
+    assert not marker_alias.exists()
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.SAFE
+
+    # Corrupt/unreadable latch JSON also blocks concrete VISA while leaving sim:// unaffected.
+    corrupt_file = latch_dir / "corrupt_legacy.json"
+    corrupt_file.write_text("{not-valid-json", encoding="utf-8")
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert SafetyLatch("sim://e5270b").state == SafetyState.SAFE
+    corrupt_file.unlink()
+    assert SafetyLatch("GPIB0::17::INSTR").state == SafetyState.SAFE
+
+
+def test_initialize_session_after_rst_failure_triggers_verified_cm0_shutdown(tmp_path):
+    # 1. BC timeout right after *RST -> shutdown runs IN/CL/CM 0/LOP?/WZ?/ERR? & disables CM 1!
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    # Put emulator auto-cal OFF initially to prove *RST turns it ON and shutdown turns it OFF.
+    emu1.handle_write("CM 0")
+    assert emu1.auto_cal_enabled is False
+
+    tr1 = MockVisaTransport(emu1, faults=FaultInjectionConfig(timeout_on_cmd_prefix="BC"))
+    b1 = E5270BBackend("MOCK::RST_BC_TIMEOUT", transport_factory=lambda _r, _t: tr1)
+    with pytest.raises(InstrumentTimeoutError, match="BC"):
+        SweepEngine(b1).run(_resistor_plan(), tmp_path / "rst_bc_ok_sd")
+
+    assert emu1.auto_cal_enabled is False
+    assert b1.safety_latch.state == SafetyState.SAFE
+    ops1 = [cmd for op, cmd in tr1.history if op in ("WRITE", "QUERY_TX")]
+    assert "*RST" in ops1
+    rst_idx = ops1.index("*RST")
+    assert "CM 0" in ops1[rst_idx:]
+
+    run_dir1 = next((tmp_path / "rst_bc_ok_sd").iterdir())
+    status1 = json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))
+    assert status1["state"] == "FAILED"
+    assert status1["shutdown_report"]["confirmed_safe"] is True
+    assert status1["shutdown_report"]["reason"] == "initialize_session_after_reset_failed"
+    assert "CM 0" in status1["shutdown_report"]["steps_executed"]
+
+    # 2. If CM 0 also fails during post-*RST shutdown -> latch UNKNOWN_OUTPUT_STATE & block next!
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(
+        emu2,
+        faults=FaultInjectionConfig(
+            timeout_on_cmd_prefix="BC",
+            fail_shutdown_cmd_prefix="CM",
+        ),
+    )
+    b2 = E5270BBackend("MOCK::RST_BC_CM_FAIL", transport_factory=lambda _r, _t: tr2)
+    with pytest.raises(InstrumentTimeoutError, match="BC"):
+        SweepEngine(b2).run(_resistor_plan(), tmp_path / "rst_bc_fail_sd")
+
+    assert emu2.auto_cal_enabled is True
+    assert b2.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    run_dir2 = next((tmp_path / "rst_bc_fail_sd").iterdir())
+    status2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
+    assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert status2["shutdown_report"]["confirmed_safe"] is False
+
+    # Subsequent run is strictly blocked until recovery!
+    b2_retry = E5270BBackend(
+        "MOCK::RST_BC_CM_FAIL",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu2),
+    )
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b2_retry).run(_resistor_plan(), tmp_path / "rst_blocked_next")

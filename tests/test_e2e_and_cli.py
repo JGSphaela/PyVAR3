@@ -311,9 +311,12 @@ def test_hil_resistor_fails_on_open_return_lead_and_cli_latch_recovery(tmp_path)
 
 def test_hil_resistor_rejects_ignored_abort_and_fast_uninterrupted_sweep(tmp_path):
     # 1. Transport deliberately ignores AB: all 101 points finish within abort_s -> HIL MUST FAIL!
+    # Use step_delay_sim_s=0.003 (~0.3-0.8s total) so 101 points reliably complete well before
+    # TimeoutPolicy.abort_s (3.0s) even with CI VM timer coalescing (never triggering DCL).
     emu_ignored = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.003,
     )
     ignored_report = run_resistor_hil(
         "MOCK::IGNORE_AB",

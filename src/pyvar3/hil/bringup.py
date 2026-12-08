@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -181,16 +180,58 @@ def run_resistor_hil(
         res = engine.run(plan, out_root)
         rec = RunStore.recover(res.run_dir)
         df = rec.dataframe
-        # Check Ohm's law on nonzero voltages.
+        # Check Ohm's law on nonzero voltages across BOTH Force and Return terminals.
         nz = df[df["set_Force_V"].abs() > 1e-6]
-        measured_r = (nz["set_Force_V"] / nz["meas_Force_I_A"]).median()
-        rel_err_pct = abs(measured_r - expected_ohms) / expected_ohms * 100.0
+        if not nz.empty:
+            force_ok = (
+                nz["valid_Force_I"].fillna(False).astype(bool)
+                & (nz["meas_Force_I_A"].abs() > 0.0)
+            )
+            return_ok = (
+                nz["valid_Return_I"].fillna(False).astype(bool)
+                & (nz["meas_Return_I_A"].abs() > 0.0)
+            )
+            both_ok = force_ok & return_ok
+            valid_force_pts = int(force_ok.sum())
+            valid_return_pts = int(return_ok.sum())
+        else:
+            force_ok = return_ok = both_ok = nz.index
+            valid_force_pts = 0
+            valid_return_pts = 0
+
+        if not nz.empty and bool(both_ok.all()):
+            measured_r = float(
+                (nz["set_Force_V"] / nz["meas_Force_I_A"]).median()
+            )
+            measured_return_r = float(
+                (nz["set_Force_V"] / (-nz["meas_Return_I_A"])).median()
+            )
+            rel_err_pct = abs(measured_r - expected_ohms) / expected_ohms * 100.0
+            ret_rel_err_pct = abs(measured_return_r - expected_ohms) / expected_ohms * 100.0
+            within_tol = bool(
+                rel_err_pct <= tolerance_pct and ret_rel_err_pct <= tolerance_pct
+            )
+        else:
+            measured_r = float("nan")
+            measured_return_r = float("nan")
+            rel_err_pct = 100.0
+            ret_rel_err_pct = 100.0
+            within_tol = False
+
         checks[f"fmt_{fmt}_sweep"] = {
             "run_dir": str(res.run_dir),
             "rows": len(df),
-            "measured_ohms_median": float(measured_r),
+            "nonzero_points": len(nz),
+            "valid_force_points": valid_force_pts,
+            "valid_return_points": valid_return_pts,
+            "all_nonzero_valid": bool(
+                not nz.empty and valid_force_pts == len(nz) and valid_return_pts == len(nz)
+            ),
+            "measured_ohms_median": measured_r,
             "relative_error_pct": float(rel_err_pct),
-            "within_tolerance": bool(rel_err_pct <= tolerance_pct),
+            "measured_return_ohms_median": measured_return_r,
+            "return_relative_error_pct": float(ret_rel_err_pct),
+            "within_tolerance": within_tol,
             "shutdown_confirmed": res.shutdown_report.confirmed_safe,
         }
 
@@ -218,7 +259,7 @@ def run_resistor_hil(
         "passed": comp_hits > 0 and comp_res.shutdown_report.confirmed_safe,
     }
 
-    # 3. Active abort verification (triggered on a separate thread after brief delay).
+    # 3. Deterministic in-flight active abort verification (triggered only after XE is in flight).
     backend_abort = _make_backend(resource, family, transport_factory=transport_factory)
     abort_plan = _resistor_plan(
         family=family,
@@ -229,35 +270,55 @@ def run_resistor_hil(
         steps=101,
         icomp_a=icomp_a,
         output_format=formats[0],
+        step_delay_s=0.02,
     )
     token = CancellationToken()
-    timer = threading.Timer(0.02, token.request_active_abort, args=("HIL abort test",))
-    timer.start()
+    xe_observed_in_flight = False
+
+    def _abort_when_in_flight() -> None:
+        nonlocal xe_observed_in_flight
+        xe_observed_in_flight = True
+        token.request_active_abort("HIL in-flight abort verification")
+
     abort_caught = False
     abort_shutdown_ok = False
     abort_latency: float | None = None
+    abort_escalated = False
     try:
-        SweepEngine(backend_abort).run(abort_plan, out_root, cancel_token=token)
+        SweepEngine(backend_abort).run(
+            abort_plan,
+            out_root,
+            cancel_token=token,
+            on_xe_in_flight=_abort_when_in_flight,
+        )
     except MeasurementAbortedError as exc:
         abort_caught = True
         if exc.shutdown_report is not None:
             abort_shutdown_ok = exc.shutdown_report.confirmed_safe
             abort_latency = exc.shutdown_report.abort_latency_s
-    finally:
-        timer.cancel()
+            abort_escalated = exc.shutdown_report.abort_escalated_to_device_clear
 
-    # Fast sim may finish before 20ms timer; only require safe shutdown either way.
+    abort_passed = bool(
+        xe_observed_in_flight
+        and abort_caught
+        and (abort_latency is not None)
+        and abort_shutdown_ok
+    )
     checks["active_abort_check"] = {
+        "xe_observed_in_flight": xe_observed_in_flight,
         "aborted_mid_sweep": abort_caught,
-        "shutdown_confirmed": abort_shutdown_ok or not abort_caught,
+        "interrupted_by_ab_or_dcl": abort_latency is not None,
+        "escalated_to_device_clear": abort_escalated,
+        "shutdown_confirmed": abort_shutdown_ok,
         "abort_latency_s": abort_latency,
+        "passed": abort_passed,
     }
 
     overall_pass = (
         all(checks[f"fmt_{f}_sweep"]["within_tolerance"] for f in formats)
         and all(checks[f"fmt_{f}_sweep"]["shutdown_confirmed"] for f in formats)
         and checks["compliance_flag_check"]["passed"]
-        and checks["active_abort_check"]["shutdown_confirmed"]
+        and checks["active_abort_check"]["passed"]
     )
     summary = {
         "resource": resource,
@@ -270,6 +331,29 @@ def run_resistor_hil(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     return summary
+
+
+def run_verified_safe_shutdown(
+    resource: str,
+    family: InstrumentFamily = InstrumentFamily.E5270B,
+    *,
+    timeouts: TimeoutPolicy | None = None,
+    transport_factory=None,
+) -> dict[str, Any]:
+    """Connect to ``resource``, force 0V + CL + LOP?/WZ?/ERR?, and clear fault latch if safe."""
+    backend = _make_backend(
+        resource, family, timeouts=timeouts, transport_factory=transport_factory
+    )
+    backend.connect()
+    try:
+        report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
+        out = report.to_dict()
+        out["resource"] = resource
+        out["family"] = family.value
+        out["latch_state"] = backend.safety_latch.state.value
+        return out
+    finally:
+        backend.close()
 
 
 def run_capture_golden(

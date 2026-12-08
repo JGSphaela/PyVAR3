@@ -52,7 +52,6 @@ markers = [
 target-version = "py310"
 line-length = 100
 src = ["src", "tests"]
-exclude = ["examples/legacy"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]

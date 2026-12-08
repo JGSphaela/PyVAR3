@@ -18,11 +18,12 @@ import pandas as pd
 
 import pyvar3
 from pyvar3.exceptions import StorageError
-from pyvar3.experiment.compiler import CompiledExperimentPlan
+from pyvar3.experiment.compiler import CompiledExperimentPlan, PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.instruments.capabilities import MainframeInventory
-from pyvar3.instruments.flex_parser import ParsedSweepResult
+from pyvar3.instruments.flex_parser import ParsedSweepResult, parse_sweep_response
 from pyvar3.instruments.safety import ShutdownReport
+from pyvar3.storage.dataframe import build_chunk_dataframe
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,50 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise StorageError(f"Failed atomic write to {path}: {exc}") from exc
+
+
+def _rebuild_dataframe_from_raw(
+    manifest: dict[str, Any],
+    verified_raw_records: list[tuple[dict[str, Any], Path]],
+) -> pd.DataFrame | None:
+    """Reconstruct committed rows from verified raw chunk payloads + manifest."""
+    req_plan = manifest.get("requested_plan")
+    inv_dict = manifest.get("inventory")
+    if not isinstance(req_plan, dict) or not isinstance(inv_dict, dict):
+        return None
+    try:
+        plan = ExperimentPlan.from_dict(req_plan)
+        inventory = MainframeInventory.from_dict(inv_dict)
+        compiled = PlanCompiler.compile(plan, inventory)
+    except Exception:
+        return None
+
+    frames: list[pd.DataFrame] = []
+    schema = compiled.execution_config.expected_schema
+    curve_by_id = {c.curve_index: c for c in compiled.curves}
+    for rec, raw_file in verified_raw_records:
+        cid = int(rec["chunk_id"])
+        curve = curve_by_id.get(cid)
+        if curve is None:
+            continue
+        raw_text = raw_file.read_text(encoding="utf-8")
+        parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
+        df_chunk = build_chunk_dataframe(
+            cid,
+            curve,
+            compiled,
+            parsed,
+            monotonic_s=float(rec.get("monotonic_s", 0.0)),
+            timestamp_utc=str(rec.get("completed_utc") or ""),
+        )
+        row_cap = rec.get("row_count")
+        if isinstance(row_cap, int) and len(df_chunk) > row_cap:
+            df_chunk = df_chunk.iloc[:row_cap].copy()
+        frames.append(df_chunk)
+
+    if not frames:
+        return None
+    return pd.concat(frames, ignore_index=True)
 
 
 class RunStore:
@@ -357,6 +402,7 @@ class RunStore:
             integrity_errors.append("Missing status.json checkpoint")
 
         committed_records: list[dict[str, Any]] = []
+        verified_raw_records: list[tuple[dict[str, Any], Path]] = []
         seen_ids: set[int] = set()
         expected_csv_rows = 0
 
@@ -382,6 +428,7 @@ class RunStore:
 
                 raw_rel = rec.get("raw_file", "")
                 raw_file = rdir / raw_rel
+                raw_verified = False
                 if not raw_file.is_file():
                     integrity_errors.append(f"Missing raw chunk file {raw_rel}")
                 else:
@@ -392,6 +439,8 @@ class RunStore:
                             f"Raw SHA-256 mismatch for chunk {cid}: "
                             f"expected {expected_sha}, got {actual_sha}"
                         )
+                    else:
+                        raw_verified = True
 
                 if not rec.get("is_complete", False):
                     integrity_errors.append(
@@ -400,26 +449,56 @@ class RunStore:
 
                 expected_csv_rows += int(rec.get("row_count", 0))
                 committed_records.append(rec)
+                if raw_verified:
+                    verified_raw_records.append((rec, raw_file))
         else:
             integrity_errors.append("Missing chunks.jsonl")
 
+        df = pd.DataFrame()
+        csv_prefix_ok = False
         if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
-            try:
-                df = pd.read_csv(data_csv_path)
-            except Exception as exc:
-                integrity_errors.append(f"Failed reading data.csv: {exc}")
-                df = pd.DataFrame()
-            if len(df) != expected_csv_rows:
+            raw_csv_lines = data_csv_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+            actual_data_lines = max(0, len(raw_csv_lines) - 1)
+            if actual_data_lines != expected_csv_rows:
                 integrity_errors.append(
-                    f"data.csv row count ({len(df)}) != committed row total "
-                    f"({expected_csv_rows}); truncating to committed rows"
+                    f"data.csv row count ({actual_data_lines}) != committed row total "
+                    f"({expected_csv_rows}); recovering committed prefix"
                 )
-                if len(df) > expected_csv_rows:
-                    df = df.iloc[:expected_csv_rows].copy()
-        else:
-            df = pd.DataFrame()
-            if expected_csv_rows > 0:
-                integrity_errors.append("Missing or empty data.csv despite committed chunks")
+            if expected_csv_rows > 0 and len(raw_csv_lines) >= 2:
+                prefix_text = "\n".join(raw_csv_lines[: 1 + expected_csv_rows]) + "\n"
+                try:
+                    prefix_df = pd.read_csv(io.StringIO(prefix_text))
+                    if len(prefix_df) == expected_csv_rows:
+                        df = prefix_df
+                        csv_prefix_ok = True
+                    else:
+                        integrity_errors.append(
+                            f"Committed CSV prefix yielded {len(prefix_df)}/{expected_csv_rows} "
+                            "rows; attempting rebuild from raw chunks"
+                        )
+                        if len(prefix_df) > 0:
+                            df = prefix_df
+                except Exception as exc:
+                    integrity_errors.append(f"Failed parsing committed data.csv prefix: {exc}")
+            elif expected_csv_rows == 0 and raw_csv_lines:
+                try:
+                    df = pd.read_csv(io.StringIO(raw_csv_lines[0] + "\n"))
+                    csv_prefix_ok = True
+                except Exception as exc:
+                    integrity_errors.append(f"Failed reading data.csv header: {exc}")
+        elif expected_csv_rows > 0:
+            integrity_errors.append("Missing or empty data.csv despite committed chunks")
+
+        if expected_csv_rows > 0 and not csv_prefix_ok and verified_raw_records:
+            rebuilt_df = _rebuild_dataframe_from_raw(manifest, verified_raw_records)
+            if rebuilt_df is not None and len(rebuilt_df) >= len(df):
+                df = rebuilt_df
+                integrity_errors.append(
+                    f"Recovered {len(df)} row(s) from {len(verified_raw_records)} "
+                    "verified raw chunk file(s)"
+                )
 
         expected_total = manifest.get("effective_plan", {}).get("total_curves")
         if isinstance(expected_total, int) and len(committed_records) != expected_total:

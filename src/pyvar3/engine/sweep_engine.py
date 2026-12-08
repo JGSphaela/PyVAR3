@@ -3,22 +3,19 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-import pandas as pd
-
-from pyvar3.exceptions import MeasurementAbortedError, ShutdownError
-from pyvar3.experiment.compiler import CompiledExperimentPlan, CurvePointSet, PlanCompiler
+from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, ShutdownError
+from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.instruments.base import SMUInstrumentBackend
 from pyvar3.instruments.capabilities import MainframeInventory, SMUSlotCapability
-from pyvar3.instruments.flex_parser import ParsedSweepResult
 from pyvar3.instruments.safety import CancellationToken, CancelMode, SafetyState, ShutdownReport
+from pyvar3.storage.dataframe import build_chunk_dataframe
 from pyvar3.storage.run_store import RunStore, SweepChunk
 
 logger = logging.getLogger(__name__)
@@ -39,95 +36,33 @@ class RunResult:
     error: str | None = None
 
 
-def _build_chunk_dataframe(
-    chunk_id: int,
-    curve: CurvePointSet,
-    compiled: CompiledExperimentPlan,
-    parsed: ParsedSweepResult,
-    *,
-    monotonic_s: float,
-    timestamp_utc: str,
-) -> pd.DataFrame:
-    """Convert ParsedSweepResult into a scientifically explicit DataFrame.
+def _validate_inventory_match(
+    live: MainframeInventory, expected: MainframeInventory
+) -> None:
+    """Verify connected live hardware matches an explicit --inventory expectation."""
+    mismatches: list[str] = []
+    if live.family != expected.family:
+        mismatches.append(f"family live={live.family.value} != expected={expected.family.value}")
+    if expected.model and live.model.upper() != expected.model.upper():
+        mismatches.append(f"model live={live.model!r} != expected={expected.model!r}")
+    if (
+        expected.verified_via_discovery
+        and live.verified_via_discovery
+        and expected.raw_idn
+        and live.raw_idn.strip() != expected.raw_idn.strip()
+    ):
+        mismatches.append(f"*IDN? live={live.raw_idn!r} != expected={expected.raw_idn!r}")
 
-    Commanded coordinates (`set_<role>_V`) and measured quantities (`meas_<role>_*`)
-    are strictly separate columns; commanded voltages NEVER overwrite measured voltages.
-    """
-    inner_role = compiled.plan.inner_sweep.role
-    inner_grid = compiled.inner_grid_v
-    meas_terms = [t for t in compiled.plan.terminals if t.measure_current or t.measure_voltage]
-    ts_enabled = compiled.plan.acquisition.timestamps_enabled
+    live_slots = {s: c.module_type.value for s, c in live.slots.items()}
+    exp_slots = {s: c.module_type.value for s, c in expected.slots.items()}
+    if live_slots != exp_slots:
+        mismatches.append(f"slots live={live_slots} != expected={exp_slots}")
 
-    rows: list[dict[str, Any]] = []
-    for p in parsed.points:
-        cmd_inner_v = p.source_value
-        if cmd_inner_v is None and 0 <= p.point_index < len(inner_grid):
-            cmd_inner_v = inner_grid[p.point_index]
-
-        row: dict[str, Any] = {
-            "chunk_id": chunk_id,
-            "point_index": p.point_index,
-            "timestamp_utc": timestamp_utc,
-            "monotonic_s": monotonic_s,
-            "is_chunk_complete": parsed.is_complete and p.is_complete,
-            f"set_{inner_role}_V": cmd_inner_v if cmd_inner_v is not None else math.nan,
-        }
-        for role, val in curve.outer_coords.items():
-            row[f"set_{role}_V"] = val
-        for role, val in curve.constant_biases.items():
-            row[f"set_{role}_V"] = val
-
-        for term in meas_terms:
-            role = term.role
-            slot = term.slot
-            suffix = "V" if term.measure_voltage else "I"
-            unit_suffix = "V" if term.measure_voltage else "A"
-            tok = p.measurements.get(slot)
-            if tok is not None:
-                row[f"meas_{role}_{suffix}_{unit_suffix}"] = tok.numeric_value
-                row[f"status_{role}_{suffix}"] = tok.status_code
-                row[f"valid_{role}_{suffix}"] = tok.is_valid
-                row[f"comp_{role}_{suffix}"] = tok.compliance_hit
-            else:
-                row[f"meas_{role}_{suffix}_{unit_suffix}"] = math.nan
-                row[f"status_{role}_{suffix}"] = "MISSING"
-                row[f"valid_{role}_{suffix}"] = False
-                row[f"comp_{role}_{suffix}"] = False
-
-            if ts_enabled:
-                t_tok = p.timestamps.get(slot)
-                row[f"meas_{role}_t_s"] = t_tok.numeric_value if t_tok else math.nan
-
-        rows.append(row)
-
-    if not rows:
-        # Preserve deterministic column schema even for an empty chunk.
-        cols = [
-            "chunk_id",
-            "point_index",
-            "timestamp_utc",
-            "monotonic_s",
-            "is_chunk_complete",
-            f"set_{inner_role}_V",
-        ]
-        cols.extend(f"set_{r}_V" for r in curve.outer_coords)
-        cols.extend(f"set_{r}_V" for r in curve.constant_biases)
-        for term in meas_terms:
-            suffix = "V" if term.measure_voltage else "I"
-            unit_suffix = "V" if term.measure_voltage else "A"
-            cols.extend(
-                [
-                    f"meas_{term.role}_{suffix}_{unit_suffix}",
-                    f"status_{term.role}_{suffix}",
-                    f"valid_{term.role}_{suffix}",
-                    f"comp_{term.role}_{suffix}",
-                ]
-            )
-            if ts_enabled:
-                cols.append(f"meas_{term.role}_t_s")
-        return pd.DataFrame(columns=cols)
-
-    return pd.DataFrame(rows)
+    if mismatches:
+        raise ProtocolError(
+            "Connected instrument failed --inventory identity verification: "
+            + "; ".join(mismatches)
+        )
 
 
 class SweepEngine:
@@ -147,6 +82,7 @@ class SweepEngine:
         cancel_token: CancellationToken | None = None,
         on_chunk: Callable[[SweepChunk], None] | None = None,
         on_progress: Callable[[int, int, float], None] | None = None,
+        on_xe_in_flight: Callable[[], None] | None = None,
         reset_instrument: bool = True,
     ) -> RunResult:
         """Compile, validate, execute, stream to RunStore, and verify safe shutdown."""
@@ -155,12 +91,20 @@ class SweepEngine:
 
         self.backend.connect()
         try:
-            active_inventory = inventory
-            if active_inventory is None:
-                active_inventory = self.backend.discover_inventory(
-                    asu_slots=asu_slots,
-                    manual_slots=manual_slots,
+            merged_asu = frozenset(asu_slots)
+            if inventory is not None:
+                merged_asu = merged_asu | frozenset(
+                    s for s, cap in inventory.slots.items() if cap.has_verified_asu
                 )
+
+            # ALWAYS perform read-only identity & slot verification before compiling/energizing,
+            # even when an explicit --inventory expectation file is supplied.
+            active_inventory = self.backend.discover_inventory(
+                asu_slots=merged_asu,
+                manual_slots=manual_slots,
+            )
+            if inventory is not None:
+                _validate_inventory_match(active_inventory, inventory)
 
             # Validate & compile BEFORE sending any output-enabling commands!
             compiled = PlanCompiler.compile(plan, active_inventory)
@@ -194,11 +138,12 @@ class SweepEngine:
                     outcome = self.backend.execute_inner_sweep(
                         compiled.execution_config.expected_schema,
                         cancel_token=token,
+                        on_xe_in_flight=on_xe_in_flight,
                     )
                     done_monotonic = time.monotonic() - run_t0
                     done_utc = datetime.now(timezone.utc).isoformat()
 
-                    df = _build_chunk_dataframe(
+                    df = build_chunk_dataframe(
                         curve.curve_index,
                         curve,
                         compiled,

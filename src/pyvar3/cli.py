@@ -13,7 +13,12 @@ from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import MeasurementAbortedError, PyVARError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
-from pyvar3.hil.bringup import run_capture_golden, run_read_only_probe, run_resistor_hil
+from pyvar3.hil.bringup import (
+    run_capture_golden,
+    run_read_only_probe,
+    run_resistor_hil,
+    run_verified_safe_shutdown,
+)
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import (
     InstrumentFamily,
@@ -22,7 +27,7 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch
 from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
 
@@ -192,6 +197,25 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
+    if args.acknowledge_offline_note:
+        latch = SafetyLatch(args.resource)
+        latch.acknowledge_recovery(args.acknowledge_offline_note)
+        summary = {
+            "resource": args.resource,
+            "recovered_offline": True,
+            "note": args.acknowledge_offline_note,
+            "latch_state": latch.state.value,
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    report = run_verified_safe_shutdown(args.resource, family=family)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if report["confirmed_safe"] else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pyvar3", description="PyVAR3 v2 headless CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -261,6 +285,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("run_dir", help="Path to RunStore folder")
     p_rec.add_argument("--export-csv", default=None, help="Optional recovered CSV export path")
     p_rec.set_defaults(func=_cmd_recover)
+
+    p_sd = sub.add_parser(
+        "safe-shutdown",
+        help="Force IN + CL, verify LOP?/WZ?/ERR?, and clear persisted latch if safe",
+    )
+    p_sd.add_argument("--resource", required=True, help="VISA resource or sim://e5270b")
+    p_sd.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_sd.add_argument(
+        "--acknowledge-offline-note",
+        default=None,
+        help="Clear fault latch offline after physical inspection (use only if powered OFF)",
+    )
+    p_sd.set_defaults(func=_cmd_safe_shutdown)
 
     return parser
 

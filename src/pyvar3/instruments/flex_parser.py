@@ -262,11 +262,16 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
     )
 
 
-def _split_raw_tokens(raw_text: str) -> list[str]:
+def _split_raw_tokens(raw_text: str, *, fmt: int) -> list[str]:
     stripped = raw_text.strip("\r\n\t ")
     if not stripped:
         return []
-    # Reject empty segments (trailing/double commas indicate truncation or framing errors).
+    # FMT 5/15/25 use comma (',') as response terminator (E5260-90010 Table 4-11 p. 4-60).
+    # Strip at most one terminal comma while keeping interior/double commas strict.
+    if fmt in (5, 15, 25) and stripped.endswith(","):
+        stripped = stripped[:-1]
+        if not stripped:
+            return [""]
     return [seg.strip("\r\n\t ") for seg in stripped.split(",")]
 
 
@@ -287,7 +292,7 @@ def parse_sweep_response(
       ``is_complete=False`` with an explicit ``incomplete_reason``.
     """
     anomalies: list[str] = []
-    raw_segments = _split_raw_tokens(raw_text)
+    raw_segments = _split_raw_tokens(raw_text, fmt=schema.fmt)
     if not raw_segments:
         return ParsedSweepResult(
             schema=schema,

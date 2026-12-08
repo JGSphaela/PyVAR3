@@ -16,10 +16,12 @@ from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
+    max_sweep_steps_for_family,
 )
 from pyvar3.instruments.flex_parser import ExpectedSweepSchema
 
 _MAX_BUFFER_ITEMS_E5270B = 34034  # E5260-90010 Error 260 limit
+_DEFAULT_UNSPECIFIED_ICOMP_A = 1e-4  # Fallback current compliance when explicitly permitted
 
 
 @dataclass(frozen=True)
@@ -172,8 +174,12 @@ class PlanCompiler:
 
         if not (math.isfinite(inner.start_v) and math.isfinite(inner.stop_v)):
             errors.append("inner_sweep start_v and stop_v must be finite")
-        if isinstance(inner.steps, bool) or inner.steps < 1 or inner.steps > 10001:
-            errors.append(f"inner_sweep.steps must be 1..10001, got {inner.steps}")
+        max_steps = max_sweep_steps_for_family(inventory.family)
+        if isinstance(inner.steps, bool) or inner.steps < 1 or inner.steps > max_steps:
+            errors.append(
+                f"inner_sweep.steps must be 1..{max_steps} for {inventory.family.value}, "
+                f"got {inner.steps}"
+            )
         if inner.mode.is_log and (
             inner.start_v == 0.0 or inner.stop_v == 0.0 or (inner.start_v * inner.stop_v) < 0
         ):
@@ -300,7 +306,8 @@ class PlanCompiler:
                 )
             role_specs.append((role, icomp, None, abs(v)))
 
-        for role, icomp, pcomp, peak_v in role_specs:
+        effective_icomp_by_role: dict[str, float] = {}
+        for role, raw_icomp, pcomp, peak_v in role_specs:
             cap = slot_caps[role_to_slot[role]]
             if peak_v > cap.max_voltage_v:
                 safety_errors.append(
@@ -322,35 +329,48 @@ class PlanCompiler:
                     f"{pol.max_abs_voltage_by_role[role]} V"
                 )
 
-            if pol.require_explicit_compliance and icomp is None:
+            if pol.require_explicit_compliance and raw_icomp is None:
                 safety_errors.append(
                     f"{role}: explicit current_compliance_a is required by ProtectionPolicy"
                 )
-            if icomp is not None:
-                if not math.isfinite(icomp) or icomp <= 0.0:
-                    safety_errors.append(f"{role}: current_compliance_a must be > 0, got {icomp}")
+                effective_icomp = _DEFAULT_UNSPECIFIED_ICOMP_A
+            else:
+                effective_icomp = (
+                    raw_icomp if raw_icomp is not None else _DEFAULT_UNSPECIFIED_ICOMP_A
+                )
+
+            effective_icomp_by_role[role] = effective_icomp
+            src_note = (
+                " (resolved default when omitted)" if raw_icomp is None else ""
+            )
+
+            if raw_icomp is not None or not pol.require_explicit_compliance:
+                if not math.isfinite(effective_icomp) or effective_icomp <= 0.0:
+                    safety_errors.append(
+                        f"{role}: current_compliance_a must be > 0, got {effective_icomp}"
+                    )
                 else:
                     if role not in pol.max_abs_current_by_role:
                         safety_errors.append(
                             f"Protection policy missing max_abs_current_by_role for {role!r}"
                         )
-                    elif icomp > pol.max_abs_current_by_role[role]:
+                    elif effective_icomp > pol.max_abs_current_by_role[role]:
                         safety_errors.append(
-                            f"{role}: compliance {icomp} A exceeds protection limit "
-                            f"{pol.max_abs_current_by_role[role]} A"
+                            f"{role}: compliance {effective_icomp} A{src_note} exceeds protection "
+                            f"limit {pol.max_abs_current_by_role[role]} A"
                         )
                     try:
                         hw_max_i = cap.max_icomp_for_voltage(peak_v)
-                        if icomp > hw_max_i:
+                        if effective_icomp > hw_max_i:
                             safety_errors.append(
-                                f"{role}: compliance {icomp} A exceeds {cap.module_type.value} "
-                                f"max {hw_max_i} A at {peak_v} V"
+                                f"{role}: compliance {effective_icomp} A{src_note} exceeds "
+                                f"{cap.module_type.value} max {hw_max_i} A at {peak_v} V"
                             )
                     except ValueError as exc:
                         safety_errors.append(str(exc))
 
             if pcomp is not None:
-                if icomp is None:
+                if raw_icomp is None:
                     safety_errors.append(
                         f"{role}: power_compliance_w requires current_compliance_a"
                     )
@@ -466,8 +486,7 @@ class PlanCompiler:
             raise PlanValidationError([f"Invalid ADC integration configuration: {exc}"]) from exc
 
         inner_slot = role_to_slot[inner.role]
-        assert inner.current_compliance_a is not None or not pol.require_explicit_compliance
-        inner_icomp = inner.current_compliance_a if inner.current_compliance_a is not None else 1e-4
+        inner_icomp = effective_icomp_by_role[inner.role]
 
         schema = ExpectedSweepSchema(
             fmt=fmt,
@@ -511,6 +530,7 @@ class PlanCompiler:
             inner_icomp_a=inner_icomp,
             inner_pcomp_w=inner.power_compliance_w,
             expected_schema=schema,
+            family=inventory.family,
         )
 
         curves: list[CurvePointSet] = []
@@ -518,27 +538,26 @@ class PlanCompiler:
             outer_roles = [og[0] for og in outer_grids]
             outer_value_lists = [og[1] for og in outer_grids]
             outer_ranges = {og[0]: og[2] for og in outer_grids}
-            outer_icomps = {og[0]: og[3] for og in outer_grids}
             for c_idx, combo in enumerate(itertools.product(*outer_value_lists)):
                 o_coords = dict(zip(outer_roles, combo))
                 bias_cmds: list[BiasCommandSpec] = []
                 for role in outer_roles:
-                    ic = outer_icomps[role] if outer_icomps[role] is not None else 1e-4
+                    ic = effective_icomp_by_role[role]
                     bias_cmds.append(
                         BiasCommandSpec(
                             slot=role_to_slot[role],
                             voltage_v=o_coords[role],
                             source_range_code=outer_ranges[role],
-                            current_compliance_a=ic,  # type: ignore[arg-type]
+                            current_compliance_a=ic,
                         )
                     )
-                for c_role, (c_v, c_rng, c_ic) in const_map.items():
+                for c_role, (c_v, c_rng, _c_ic) in const_map.items():
                     bias_cmds.append(
                         BiasCommandSpec(
                             slot=role_to_slot[c_role],
                             voltage_v=c_v,
                             source_range_code=c_rng,
-                            current_compliance_a=c_ic if c_ic is not None else 1e-4,
+                            current_compliance_a=effective_icomp_by_role[c_role],
                         )
                     )
                 curves.append(
@@ -555,9 +574,9 @@ class PlanCompiler:
                     slot=role_to_slot[c_role],
                     voltage_v=c_v,
                     source_range_code=c_rng,
-                    current_compliance_a=c_ic if c_ic is not None else 1e-4,
+                    current_compliance_a=effective_icomp_by_role[c_role],
                 )
-                for c_role, (c_v, c_rng, c_ic) in const_map.items()
+                for c_role, (c_v, c_rng, _c_ic) in const_map.items()
             ]
             curves.append(
                 CurvePointSet(
@@ -601,8 +620,14 @@ def _build_preview_commands(
     cmds.append(fc.cmd_adc_integration(ADCType.HSADC, setup.hsadc_mode, setup.hsadc_n))
     cmds.append(fc.cmd_adc_integration(ADCType.HRADC, setup.hradc_mode, setup.hradc_n))
     cmds.append(fc.cmd_auto_zero(setup.auto_zero))
-    cmds.append(fc.cmd_wait_time(1, setup.wait_source_coeff, setup.wait_source_offset_s))
-    cmds.append(fc.cmd_wait_time(2, setup.wait_meas_coeff, setup.wait_meas_offset_s))
+    cmds.append(
+        fc.cmd_wait_time(
+            1, setup.wait_source_coeff, setup.wait_source_offset_s, family=setup.family
+        )
+    )
+    cmds.append(
+        fc.cmd_wait_time(2, setup.wait_meas_coeff, setup.wait_meas_offset_s, family=setup.family)
+    )
     filter_on = [s.slot for s in setup.channel_setups if s.filter_enabled]
     filter_off = [s.slot for s in setup.channel_setups if not s.filter_enabled]
     if filter_on:
@@ -631,6 +656,7 @@ def _build_preview_commands(
             step=setup.inner_steps,
             icomp=setup.inner_icomp_a,
             pcomp=setup.inner_pcomp_w,
+            family=setup.family,
         )
     )
     for b in first_biases:

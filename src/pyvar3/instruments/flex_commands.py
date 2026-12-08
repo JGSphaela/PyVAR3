@@ -5,7 +5,12 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
-from pyvar3.instruments.capabilities import ADCType, SweepMode
+from pyvar3.instruments.capabilities import (
+    ADCType,
+    InstrumentFamily,
+    SweepMode,
+    max_sweep_steps_for_family,
+)
 
 VALID_ASCII_FORMATS = frozenset({1, 2, 5, 11, 12, 15, 21, 22, 25})
 VALID_ALL_FORMATS = VALID_ASCII_FORMATS | frozenset({3, 4})
@@ -140,7 +145,7 @@ def cmd_adc_integration(adc_type: ADCType | int, mode: int, n: int | None = None
         if not (1 <= n <= max_n):
             raise ValueError(f"HSADC AIT N must be 1..{max_n} for mode={mode}, got {n}")
     else:
-        max_n = 127 if mode == 0 else 100
+        max_n = 100 if mode == 2 else 127
         if not (1 <= n <= max_n):
             raise ValueError(f"HRADC AIT N must be 1..{max_n} for mode={mode}, got {n}")
     return f"AIT {int(adc)},{mode},{n}"
@@ -150,10 +155,22 @@ def cmd_auto_zero(enable: bool) -> str:
     return f"AZ {1 if enable else 0}"
 
 
-def cmd_wait_time(wait_type: int, coeff: float = 1.0, offset: float = 0.0) -> str:
-    """Set source/measurement wait time (`WAT wait_type,coeff,offset`, p. 4-131)."""
-    if wait_type not in (1, 2, 3):
-        raise ValueError(f"WAT wait_type must be 1, 2, or 3, got {wait_type}")
+def cmd_wait_time(
+    wait_type: int,
+    coeff: float = 1.0,
+    offset: float = 0.0,
+    *,
+    family: InstrumentFamily = InstrumentFamily.E5270B,
+) -> str:
+    """Set wait time (`WAT wait_type,coeff[,offset]`, E5260-90010 p. 4-130).
+
+    E5270B only supports types 1 (source) and 2 (measurement); B1500 also allows 3.
+    """
+    allowed_types = (1, 2, 3) if family == InstrumentFamily.B1500 else (1, 2)
+    if wait_type not in allowed_types:
+        raise ValueError(
+            f"WAT wait_type must be in {allowed_types} for {family.value}, got {wait_type}"
+        )
     c = _require_finite(coeff, "coeff")
     o = _require_finite(offset, "offset")
     if not (0.0 <= c <= 10.0):
@@ -240,6 +257,8 @@ def cmd_voltage_sweep(
     step: int,
     icomp: float | None = None,
     pcomp: float | None = None,
+    *,
+    family: InstrumentFamily = InstrumentFamily.E5270B,
 ) -> str:
     """Encode `WV ch,mode,range,start,stop,step[,Icomp[,Pcomp]]` (p. 4-147)."""
     slot = _require_slot(channel)
@@ -248,8 +267,9 @@ def cmd_voltage_sweep(
         raise ValueError(f"WV source v_range must be non-negative int, got {v_range!r}")
     s_start = _require_finite(start, "start")
     s_stop = _require_finite(stop, "stop")
-    if isinstance(step, bool) or not isinstance(step, int) or step < 1 or step > 10001:
-        raise ValueError(f"WV step must be integer 1..10001, got {step!r}")
+    max_steps = max_sweep_steps_for_family(family)
+    if isinstance(step, bool) or not isinstance(step, int) or step < 1 or step > max_steps:
+        raise ValueError(f"WV step must be integer 1..{max_steps} for {family.value}, got {step!r}")
     if sweep_mode.is_log and (s_start == 0.0 or s_stop == 0.0 or (s_start * s_stop) < 0):
         raise ValueError("Log sweep start and stop must be non-zero with identical polarity")
     if pcomp is not None and icomp is None:

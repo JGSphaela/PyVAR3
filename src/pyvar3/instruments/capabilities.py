@@ -19,6 +19,17 @@ class InstrumentFamily(str, Enum):
     B1500 = "B1500"
 
 
+MAX_SWEEP_STEPS_BY_FAMILY: dict[InstrumentFamily, int] = {
+    InstrumentFamily.E5270B: 1001,  # E5260-90010 p. 4-148: WV step 1 to 1001
+    InstrumentFamily.B1500: 10001,
+}
+
+
+def max_sweep_steps_for_family(family: InstrumentFamily) -> int:
+    """Return the documented maximum staircase sweep steps (`WV` `step`) per mainframe family."""
+    return MAX_SWEEP_STEPS_BY_FAMILY[family]
+
+
 class SMUModuleType(str, Enum):
     """Supported SMU module types across E5270B and B1500 mainframes."""
 

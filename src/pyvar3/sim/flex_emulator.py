@@ -21,6 +21,7 @@ from pyvar3.instruments.capabilities import (
     SweepMode,
     default_b1500_inventory,
     default_lab_e5270b_inventory,
+    max_sweep_steps_for_family,
 )
 from pyvar3.instruments.flex_parser import SLOT_TO_CHANNEL_CHAR, StatusFlag
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, ResistorDUT
@@ -430,7 +431,17 @@ class FlexInstrumentEmulator:
             parts = [int(x.strip()) for x in cmd[4:].split(",")]
             adc = ADCType(parts[0])
             mode = parts[1]
-            n = parts[2] if len(parts) > 2 else 1
+            if mode not in (0, 1, 2):
+                self._push_error(120)
+                return
+            default_n = 1 if adc == ADCType.HSADC else (6 if mode == 0 else 3)
+            n = parts[2] if len(parts) > 2 else default_n
+            max_n = (100 if mode == 2 else 1023) if adc == ADCType.HSADC else (
+                100 if mode == 2 else 127
+            )
+            if not (1 <= n <= max_n):
+                self._push_error(120)
+                return
             self.ait[adc] = (mode, n)
             return
         if upper.startswith("AZ "):
@@ -438,7 +449,12 @@ class FlexInstrumentEmulator:
             return
         if upper.startswith("WAT "):
             parts = [float(x.strip()) for x in cmd[4:].split(",")]
-            self.wat[int(parts[0])] = (parts[1], parts[2] if len(parts) > 2 else 0.0)
+            wtype = int(parts[0])
+            allowed_wtypes = (1, 2, 3) if self.family == InstrumentFamily.B1500 else (1, 2)
+            if wtype not in allowed_wtypes:
+                self._push_error(120)
+                return
+            self.wat[wtype] = (parts[1], parts[2] if len(parts) > 2 else 0.0)
             return
         if upper.startswith("MM "):
             parts = [int(x.strip()) for x in cmd[3:].split(",")]
@@ -532,6 +548,10 @@ class FlexInstrumentEmulator:
                 self._push_error(153)
                 return
             peak_v = max(abs(start_v), abs(stop_v))
+            max_steps = max_sweep_steps_for_family(self.family)
+            if not (1 <= steps <= max_steps):
+                self._push_error(120)
+                return
             if v_range not in cap.valid_v_source_ranges or peak_v > cap.max_voltage_v:
                 self._push_error(124)
                 return
@@ -644,13 +664,22 @@ class FlexInstrumentEmulator:
         num = self._format_num(value, digits=digits)
         return f"{marker}{ch_char}V{num}"
 
+    def _format_buffer_payload(self, tokens: list[str]) -> str:
+        # FMT 5/15/25 terminate the data response with a trailing comma (Table 4-11 p. 4-60).
+        term = "," if self.fmt in (5, 15, 25) else "\r\n"
+        return ",".join(tokens) + term
+
+    def _effective_step_delay_s(self) -> float:
+        wt_sdelay = self.wt[2] if len(self.wt) >= 3 else 0.0
+        return self.step_delay_sim_s if self.step_delay_sim_s > 0.0 else wt_sdelay
+
     def _start_xe(self) -> None:
         self._abort_event.clear()
         self.executing_xe = True
         self.set_ready = False
         gen = self._clear_generation
 
-        if self.step_delay_sim_s <= 0.0:
+        if self._effective_step_delay_s() <= 0.0:
             self._run_sweep_loop(gen)
         else:
             self._sweep_thread = threading.Thread(
@@ -666,6 +695,7 @@ class FlexInstrumentEmulator:
         grid = self._compute_sweep_grid(cfg)
         tokens: list[str] = []
         t_step = 0.0
+        step_delay = self._effective_step_delay_s()
 
         for idx, v_sweep in enumerate(grid):
             if self._abort_event.is_set():
@@ -675,20 +705,20 @@ class FlexInstrumentEmulator:
                         return
                     self.forced_voltages[cfg.channel] = cfg.start_v
                     if tokens:
-                        self.data_buffer.append(",".join(tokens) + "\r\n")
+                        self.data_buffer.append(self._format_buffer_payload(tokens))
                     self.executing_xe = False
                     self.set_ready = True
                 return
 
-            if self.step_delay_sim_s > 0.0:
-                time.sleep(self.step_delay_sim_s)
+            if step_delay > 0.0:
+                time.sleep(step_delay)
                 if self._abort_event.is_set():
                     with self._lock:
                         if clear_gen != self._clear_generation:
                             return
                         self.forced_voltages[cfg.channel] = cfg.start_v
                         if tokens:
-                            self.data_buffer.append(",".join(tokens) + "\r\n")
+                            self.data_buffer.append(self._format_buffer_payload(tokens))
                         self.executing_xe = False
                         self.set_ready = True
                     return
@@ -773,7 +803,7 @@ class FlexInstrumentEmulator:
                         return
                     self._push_error(227)
                     self.forced_voltages[cfg.channel] = cfg.start_v
-                    self.data_buffer.append(",".join(tokens) + "\r\n")
+                    self.data_buffer.append(self._format_buffer_payload(tokens))
                     self.executing_xe = False
                     self.set_ready = True
                 return
@@ -782,7 +812,7 @@ class FlexInstrumentEmulator:
             if clear_gen != self._clear_generation:
                 return
             self.forced_voltages[cfg.channel] = cfg.stop_v if self.wm_post == 2 else cfg.start_v
-            self.data_buffer.append(",".join(tokens) + "\r\n")
+            self.data_buffer.append(self._format_buffer_payload(tokens))
             self.executing_xe = False
             self.set_ready = True
 

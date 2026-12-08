@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Sequence
+from typing import Callable, Sequence
 
 from pyvar3.exceptions import (
     InstrumentError,
@@ -91,6 +92,7 @@ class SweepExecutionConfig:
     inner_icomp_a: float
     inner_pcomp_w: float | None
     expected_schema: ExpectedSweepSchema
+    family: InstrumentFamily = InstrumentFamily.E5270B
 
     @property
     def enabled_slots(self) -> tuple[int, ...]:
@@ -134,6 +136,7 @@ class SMUInstrumentBackend(ABC):
         )
         self._last_abort_escalated: bool = False
         self._last_abort_latency_s: float | None = None
+        self._acquisition_active: bool = False
         self._inventory: MainframeInventory | None = None
 
     @property
@@ -218,10 +221,14 @@ class SMUInstrumentBackend(ABC):
         self.transport.write(fc.cmd_adc_integration(ADCType.HRADC, setup.hradc_mode, setup.hradc_n))
         self.transport.write(fc.cmd_auto_zero(setup.auto_zero))
         self.transport.write(
-            fc.cmd_wait_time(1, setup.wait_source_coeff, setup.wait_source_offset_s)
+            fc.cmd_wait_time(
+                1, setup.wait_source_coeff, setup.wait_source_offset_s, family=self.family
+            )
         )
         self.transport.write(
-            fc.cmd_wait_time(2, setup.wait_meas_coeff, setup.wait_meas_offset_s)
+            fc.cmd_wait_time(
+                2, setup.wait_meas_coeff, setup.wait_meas_offset_s, family=self.family
+            )
         )
 
         filter_on_slots = [s.slot for s in setup.channel_setups if s.filter_enabled]
@@ -269,6 +276,7 @@ class SMUInstrumentBackend(ABC):
                 step=setup.inner_steps,
                 icomp=setup.inner_icomp_a,
                 pcomp=setup.inner_pcomp_w,
+                family=self.family,
             )
         )
         self._raise_if_errors()
@@ -295,6 +303,8 @@ class SMUInstrumentBackend(ABC):
         self,
         schema: ExpectedSweepSchema,
         cancel_token: CancellationToken | None = None,
+        *,
+        on_xe_in_flight: Callable[[], None] | None = None,
     ) -> SweepExecutionOutcome:
         """Trigger `XE` standalone and wait via bounded out-of-band serial polling."""
         self.safety_latch.assert_can_energize()
@@ -307,42 +317,65 @@ class SMUInstrumentBackend(ABC):
             self.transport.write(fc.cmd_timestamp_reset())
 
         # CRITICAL (E5260-90010 p. 4-19): Send XE alone; NEVER queue *OPC? behind XE.
+        self._acquisition_active = True
         self.transport.write(fc.cmd_execute())
 
         start_t = time.monotonic()
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
+        xe_in_flight_notified = False
 
-        while True:
-            if token.is_active_abort:
-                aborted_by_user = True
-                break
+        try:
+            while True:
+                if token.is_active_abort:
+                    aborted_by_user = True
+                    break
 
-            stb = self.transport.read_stb()
-            if stb & 128:  # Shutdown bit
-                codes = self._query_errors()
-                raise InstrumentError(
-                    f"{self.family.value} reported hardware Shutdown bit (STB={stb})",
-                    error_codes=tuple(codes),
-                )
-            if stb & 8:  # Interlock open
-                codes = self._query_errors()
-                raise InstrumentError(
-                    f"{self.family.value} interlock open during sweep (STB={stb})",
-                    error_codes=tuple(codes),
-                )
-            if stb & 16:  # Set Ready: XE completed
-                break
+                stb = self.transport.read_stb()
+                if stb & 128:  # Shutdown bit
+                    if not (stb & 16):
+                        self._interrupt_active_operation()
+                    else:
+                        self._acquisition_active = False
+                    codes = self._query_errors()
+                    raise InstrumentError(
+                        f"{self.family.value} reported hardware Shutdown bit (STB={stb})",
+                        error_codes=tuple(codes),
+                    )
+                if stb & 8:  # Interlock open
+                    if not (stb & 16):
+                        self._interrupt_active_operation()
+                    else:
+                        self._acquisition_active = False
+                    codes = self._query_errors()
+                    raise InstrumentError(
+                        f"{self.family.value} interlock open during sweep (STB={stb})",
+                        error_codes=tuple(codes),
+                    )
+                if stb & 16:  # Set Ready: XE completed
+                    self._acquisition_active = False
+                    break
 
-            now = time.monotonic()
-            if now >= sweep_deadline:
-                # Sweep timed out: perform active abort + device clear.
+                if not xe_in_flight_notified and on_xe_in_flight is not None:
+                    xe_in_flight_notified = True
+                    on_xe_in_flight()
+                    if token.is_active_abort:
+                        aborted_by_user = True
+                        break
+
+                now = time.monotonic()
+                if now >= sweep_deadline:
+                    # Sweep timed out: perform active abort + device clear.
+                    self._interrupt_active_operation()
+                    raise InstrumentTimeoutError(
+                        f"Sweep execution exceeded finite deadline {self.timeouts.sweep_s:.1f}s"
+                    )
+
+                time.sleep(min(self.timeouts.poll_interval_s, max(0.001, sweep_deadline - now)))
+        except BaseException:
+            if self._acquisition_active:
                 self._interrupt_active_operation()
-                raise InstrumentTimeoutError(
-                    f"Sweep execution exceeded finite deadline {self.timeouts.sweep_s:.1f}s"
-                )
-
-            time.sleep(min(self.timeouts.poll_interval_s, max(0.001, sweep_deadline - now)))
+            raise
 
         if aborted_by_user:
             self._interrupt_active_operation()
@@ -398,41 +431,51 @@ class SMUInstrumentBackend(ABC):
         escalated = False
         ab_sent = False
 
-        self.session.set_deadline_s(self.timeouts.abort_s)
         try:
-            self.transport.write(fc.cmd_abort())
-            ab_sent = True
-        except TransportError as exc:
-            logger.warning("AB command failed (%s); escalating to VISA Device Clear", exc)
-            escalated = True
+            self.session.set_deadline_s(self.timeouts.abort_s)
             try:
-                self.transport.clear()
-            except Exception as clr_exc:
-                logger.warning("Device Clear also failed: %s", clr_exc)
-
-        if ab_sent and not escalated:
-            deadline = t0 + self.timeouts.abort_s
-            while time.monotonic() < deadline:
-                try:
-                    stb = self.transport.read_stb()
-                    if stb & 16:  # Set Ready
-                        break
-                except TransportError:
-                    break
-                time.sleep(min(0.02, self.timeouts.poll_interval_s))
-            else:
-                logger.warning(
-                    "AB timed out after %.2fs; escalating to VISA Device Clear",
-                    self.timeouts.abort_s,
-                )
+                self.transport.write(fc.cmd_abort())
+                ab_sent = True
+            except TransportError as exc:
+                logger.warning("AB command failed (%s); escalating to VISA Device Clear", exc)
                 escalated = True
                 try:
                     self.transport.clear()
                 except Exception as clr_exc:
-                    logger.warning("Device Clear failed after AB timeout: %s", clr_exc)
+                    logger.warning("Device Clear also failed: %s", clr_exc)
 
-        self._last_abort_escalated = escalated
-        self._last_abort_latency_s = time.monotonic() - t0
+            if ab_sent and not escalated:
+                ready_confirmed = False
+                deadline = t0 + self.timeouts.abort_s
+                while time.monotonic() < deadline:
+                    try:
+                        stb = self.transport.read_stb()
+                        if stb & 16:  # Set Ready
+                            ready_confirmed = True
+                            break
+                    except TransportError as exc:
+                        logger.warning(
+                            "read_stb failed while awaiting AB completion (%s); "
+                            "escalating to VISA Device Clear",
+                            exc,
+                        )
+                        break
+                    time.sleep(min(0.02, self.timeouts.poll_interval_s))
+
+                if not ready_confirmed:
+                    logger.warning(
+                        "AB did not confirm Set Ready; escalating to VISA Device Clear"
+                    )
+                    escalated = True
+                    try:
+                        self.transport.clear()
+                    except Exception as clr_exc:
+                        logger.warning("Device Clear failed after AB: %s", clr_exc)
+
+            self._last_abort_escalated = escalated
+            self._last_abort_latency_s = time.monotonic() - t0
+        finally:
+            self._acquisition_active = False
 
     def _salvage_partial_buffer(self) -> tuple[str, int | None]:
         try:
@@ -477,6 +520,10 @@ class SMUInstrumentBackend(ABC):
         wz_resp: str | None = None
         err_resp: str | None = None
 
+        if self._acquisition_active:
+            self._interrupt_active_operation()
+            steps.append("DCL" if self._last_abort_escalated else "AB")
+
         try:
             self.session.set_deadline_s(self.timeouts.shutdown_s)
         except Exception as exc:
@@ -505,6 +552,12 @@ class SMUInstrumentBackend(ABC):
         inv = self._inventory
         check_lop = True if inv is None else inv.supports_lop_query
         check_wz = True if inv is None else inv.supports_wz_query
+        if self.family == InstrumentFamily.B1500:
+            expected_lop_slots = 10
+        elif inv is not None and ("E5262" in inv.model.upper() or "E5263" in inv.model.upper()):
+            expected_lop_slots = 2
+        else:
+            expected_lop_slots = 8
 
         if check_lop:
             try:
@@ -513,14 +566,25 @@ class SMUInstrumentBackend(ABC):
                 if not lop_resp.startswith("LOP"):
                     errors.append(f"Unexpected LOP? response {lop_resp!r}")
                 else:
-                    slot_codes = [s.strip() for s in lop_resp[3:].split(",") if s.strip()]
-                    nonzero = [
-                        f"slot{idx + 1}={code}"
-                        for idx, code in enumerate(slot_codes)
-                        if code != "00"
-                    ]
-                    if nonzero:
-                        errors.append(f"LOP? reports active/faulted modules: {', '.join(nonzero)}")
+                    body = lop_resp[3:].strip()
+                    slot_codes = [s.strip() for s in body.split(",")] if body else []
+                    if len(slot_codes) != expected_lop_slots:
+                        errors.append(
+                            f"Incomplete LOP? response {lop_resp!r}: expected "
+                            f"{expected_lop_slots} slot statuses, got {len(slot_codes)}"
+                        )
+                    elif any(not re.fullmatch(r"\d{2}", code) for code in slot_codes):
+                        errors.append(f"Malformed LOP? status code in {lop_resp!r}")
+                    else:
+                        nonzero = [
+                            f"slot{idx + 1}={code}"
+                            for idx, code in enumerate(slot_codes)
+                            if code != "00"
+                        ]
+                        if nonzero:
+                            errors.append(
+                                f"LOP? reports active/faulted modules: {', '.join(nonzero)}"
+                            )
             except Exception as exc:
                 errors.append(f"LOP? verification failed: {exc}")
 
@@ -543,7 +607,12 @@ class SMUInstrumentBackend(ABC):
         except Exception as exc:
             errors.append(f"ERR? query failed during shutdown: {exc}")
 
-        confirmed = len(errors) == 0 and ("CL" in steps) and (not check_lop or lop_resp is not None)
+        confirmed = (
+            len(errors) == 0
+            and ("CL" in steps)
+            and (not check_lop or lop_resp is not None)
+            and (not check_wz or wz_resp is not None)
+        )
         report = ShutdownReport(
             confirmed_safe=confirmed,
             reason=reason,

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
+from typing import Any
 
 from pyvar3.exceptions import SafetyLatchError
 
@@ -104,49 +110,150 @@ class ShutdownReport:
             "timestamp_utc": self.timestamp_utc,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ShutdownReport:
+        lat = data.get("abort_latency_s")
+        return cls(
+            confirmed_safe=bool(data.get("confirmed_safe", False)),
+            reason=str(data.get("reason", "")),
+            steps_executed=tuple(str(s) for s in data.get("steps_executed", ())),
+            lop_response=data.get("lop_response"),
+            wz_response=data.get("wz_response"),
+            err_response=data.get("err_response"),
+            errors=tuple(str(e) for e in data.get("errors", ())),
+            abort_escalated_to_device_clear=bool(
+                data.get("abort_escalated_to_device_clear", False)
+            ),
+            abort_latency_s=float(lat) if lat is not None else None,
+            timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def _normalize_latch_resource(resource: str) -> str:
+    stripped = resource.strip() or "default"
+    return stripped.lower() if stripped.lower().startswith("sim://") else stripped.upper()
+
+
+def default_latch_dir() -> Path:
+    """Return directory for persisted per-resource safety latch fault files."""
+    override = os.environ.get("PYVAR3_STATE_DIR", "").strip()
+    if override:
+        return Path(override) / "safety_latches"
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    return base / "pyvar3" / "safety_latches"
+
 
 class SafetyLatch:
-    """Process-local safety latch blocking runs after an unconfirmed shutdown.
+    """Persistent per-resource safety latch blocking runs after an unconfirmed shutdown.
 
     Note: A software latch and software abort are NOT substitutes for a physical
     hardware interlock or emergency power cutoff.
     """
 
-    def __init__(self, resource: str = "default") -> None:
+    def __init__(
+        self,
+        resource: str = "default",
+        *,
+        state_dir: str | Path | None = None,
+        persist: bool = True,
+    ) -> None:
         self.resource = resource
+        self._normalized_resource = _normalize_latch_resource(resource)
+        self._persist = persist
+        self._latch_file: Path | None = None
+        if persist:
+            root = Path(state_dir) if state_dir is not None else default_latch_dir()
+            digest = hashlib.sha256(self._normalized_resource.encode("utf-8")).hexdigest()[:24]
+            self._latch_file = root / f"{digest}.json"
+
         self._lock = threading.Lock()
         self._state = SafetyState.SAFE
         self._last_report: ShutdownReport | None = None
         self._fault_reason: str | None = None
         self._audit_log: list[str] = []
+        self._sync_from_disk_locked()
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self._persist or self._latch_file is None:
+            return
+        if self._latch_file.is_file():
+            try:
+                raw = json.loads(self._latch_file.read_text(encoding="utf-8"))
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = str(raw.get("fault_reason") or "Unverified previous shutdown")
+                if isinstance(raw.get("last_report"), dict):
+                    self._last_report = ShutdownReport.from_dict(raw["last_report"])
+            except Exception as exc:
+                # Fail closed if latch metadata on disk cannot be parsed.
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = f"Corrupt safety latch file {self._latch_file}: {exc}"
+        elif self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
+
+    def _persist_fault_locked(self) -> None:
+        if not self._persist or self._latch_file is None:
+            return
+        self._latch_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "resource": self.resource,
+            "normalized_resource": self._normalized_resource,
+            "state": SafetyState.UNKNOWN_OUTPUT_STATE.value,
+            "fault_reason": self._fault_reason,
+            "last_report": self._last_report.to_dict() if self._last_report else None,
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp = self._latch_file.with_name(f".{self._latch_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(payload, indent=2, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._latch_file)
+
+    def _clear_persisted_fault_locked(self) -> None:
+        if not self._persist or self._latch_file is None:
+            return
+        try:
+            if self._latch_file.exists():
+                self._latch_file.unlink()
+        except OSError as exc:
+            logger.warning("Failed removing safety latch file %s: %s", self._latch_file, exc)
 
     @property
     def state(self) -> SafetyState:
         with self._lock:
+            self._sync_from_disk_locked()
             return self._state
 
     @property
     def last_report(self) -> ShutdownReport | None:
         with self._lock:
+            self._sync_from_disk_locked()
             return self._last_report
 
     @property
     def fault_reason(self) -> str | None:
         with self._lock:
+            self._sync_from_disk_locked()
             return self._fault_reason
 
     def assert_can_energize(self) -> None:
         with self._lock:
+            self._sync_from_disk_locked()
             if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                 raise SafetyLatchError(
                     f"Safety latch for {self.resource!r} is in UNKNOWN_OUTPUT_STATE "
                     f"({self._fault_reason or 'unverified shutdown'}). "
-                    "Inspect hardware outputs physically and call acknowledge_recovery() "
-                    "before retrying."
+                    f"Run `pyvar3 safe-shutdown --resource {self.resource}` or inspect hardware "
+                    "outputs physically before retrying."
                 )
 
     def mark_energized(self) -> None:
         with self._lock:
+            self._sync_from_disk_locked()
             if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                 raise SafetyLatchError(
                     f"Cannot energize {self.resource!r} while latched in UNKNOWN_OUTPUT_STATE"
@@ -159,12 +266,14 @@ class SafetyLatch:
             if report.confirmed_safe:
                 self._state = SafetyState.SAFE
                 self._fault_reason = None
+                self._clear_persisted_fault_locked()
                 self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
             else:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = (
                     "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
                 )
+                self._persist_fault_locked()
                 self._audit_log.append(
                     f"LATCHED UNKNOWN_OUTPUT_STATE: {self._fault_reason} @ {report.timestamp_utc}"
                 )
@@ -181,6 +290,7 @@ class SafetyLatch:
         with self._lock:
             self._state = SafetyState.SAFE
             self._fault_reason = None
+            self._clear_persisted_fault_locked()
             ts = datetime.now(timezone.utc).isoformat()
             self._audit_log.append(f"OPERATOR_RECOVERY ({note}) @ {ts}")
             logger.warning(

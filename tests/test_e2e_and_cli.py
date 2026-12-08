@@ -1,0 +1,239 @@
+"""End-to-end integration tests for SweepEngine, B1500/E5270B, HIL kit, and CLI (#10, #12)."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from pyvar3.cli import main as cli_main
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.hil.bringup import run_read_only_probe
+from pyvar3.instruments.b1500 import B1500Backend
+from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+from pyvar3.storage.run_store import RunStore
+
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "plans"
+
+
+def test_cli_validate_and_run_e5270b_nmos_pmos_and_3axis_idvd_vsub(tmp_path):
+    nmos_plan = EXAMPLES_DIR / "e5270b_nmos_idvg.json"
+    pmos_plan = EXAMPLES_DIR / "e5270b_pmos_idvg.json"
+    idvd_plan = EXAMPLES_DIR / "e5270b_nmos_idvd_vsub.json"
+
+    assert cli_main(["validate", str(nmos_plan), "--backend", "sim-e5270b", "--json"]) == 0
+    assert cli_main(["validate", str(pmos_plan), "--backend", "sim-e5270b"]) == 0
+    assert cli_main(["validate", str(idvd_plan), "--backend", "sim-e5270b"]) == 0
+
+    nmos_runs = tmp_path / "nmos"
+    assert (
+        cli_main(
+            [
+                "run",
+                str(nmos_plan),
+                "--resource",
+                "sim://e5270b",
+                "--out-dir",
+                str(nmos_runs),
+                "--export-csv",
+                str(tmp_path / "nmos_export.csv"),
+            ]
+        )
+        == 0
+    )
+    run_dir = next(p for p in nmos_runs.iterdir() if p.is_dir())
+    rec = RunStore.recover(run_dir)
+    assert rec.is_clean is True
+    assert rec.status["state"] == "COMPLETED"
+    # 2 outer Vds curves * 37 Gate points = 74 rows; NMOS Drain current rises strongly when on.
+    assert len(rec.dataframe) == 74
+    assert rec.dataframe["meas_Drain_I_A"].max() > 1e-4
+
+    # PMOS run preserves negative signed drain currents!
+    pmos_runs = tmp_path / "pmos"
+    assert (
+        cli_main(
+            [
+                "run",
+                str(pmos_plan),
+                "--resource",
+                "sim://e5270b-pmos",
+                "--out-dir",
+                str(pmos_runs),
+            ]
+        )
+        == 0
+    )
+    pmos_rec = RunStore.recover(next(p for p in pmos_runs.iterdir() if p.is_dir()))
+    assert pmos_rec.dataframe["meas_Drain_I_A"].min() < -1e-4
+
+    # 3-axis Id-Vd x Vg x Vsub (3 * 4 = 12 outer curves * 19 inner points = 228 rows).
+    idvd_runs = tmp_path / "idvd"
+    assert (
+        cli_main(
+            [
+                "run",
+                str(idvd_plan),
+                "--resource",
+                "sim://e5270b",
+                "--out-dir",
+                str(idvd_runs),
+            ]
+        )
+        == 0
+    )
+    idvd_rec = RunStore.recover(next(p for p in idvd_runs.iterdir() if p.is_dir()))
+    assert idvd_rec.is_clean is True
+    assert len(idvd_rec.dataframe) == 228
+    assert {"set_Drain_V", "set_Gate_V", "set_Bulk_V", "set_Source_V"} <= set(
+        idvd_rec.dataframe.columns
+    )
+
+
+def test_b1500_backend_e2e_compatibility(tmp_path):
+    plan = ExperimentPlan(
+        name="b1500_nmos_check",
+        instrument_family=InstrumentFamily.B1500,
+        terminals=(
+            TerminalMapping(role="Gate", slot=2, measure_current=True),
+            TerminalMapping(role="Drain", slot=1, measure_current=True),
+            TerminalMapping(role="Source", slot=3, measure_current=False),
+            TerminalMapping(role="Bulk", slot=4, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate",
+            start_v=0.0,
+            stop_v=1.2,
+            steps=13,
+            mode=SweepMode.LINEAR_DOUBLE,  # Tests 2x branch points on B1500!
+            current_compliance_a=0.01,
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Drain", values_v=(0.1, 1.0), current_compliance_a=0.01),
+        ),
+        constant_biases=(
+            ConstantBias(role="Source", voltage_v=0.0, current_compliance_a=0.01),
+            ConstantBias(role="Bulk", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0, "Source": 0.5, "Bulk": 0.5},
+            max_abs_current_by_role={"Gate": 0.02, "Drain": 0.02, "Source": 0.02, "Bulk": 0.02},
+        ),
+        acquisition=AcquisitionSettings(),
+    )
+    res = SweepEngine(B1500Backend("sim://b1500")).run(plan, tmp_path)
+    rec = RunStore.recover(res.run_dir)
+    assert rec.is_clean is True
+    assert res.final_state == "COMPLETED"
+    # 2 outer points * (13 * 2 double sweep points) = 52 rows!
+    assert len(rec.dataframe) == 52
+
+
+def test_read_only_probe_never_emits_energizing_or_reset_commands(tmp_path):
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    transport = MockVisaTransport(emu)
+    out_file = tmp_path / "hw_inv.json"
+
+    report = run_read_only_probe(
+        "MOCK::PROBE",
+        family=InstrumentFamily.E5270B,
+        out_path=out_file,
+        transport_factory=lambda _r, _t: transport,
+    )
+    assert report["read_only_verified"] is True
+    assert report["lop"] == "LOP00,00,00,00,00,00,00,00"
+    assert report["wz"] == "0"
+    assert out_file.is_file()
+
+    # Strictly zero CN/DV/WV/XE/*RST commands sent!
+    all_tx = [cmd for op, cmd in transport.history if op in ("WRITE", "QUERY_TX")]
+    forbidden = ("CN", "DV", "WV", "DI", "WI", "XE", "*RST")
+    assert not any(c.upper().startswith(forbidden) for c in all_tx)
+
+
+def test_cli_hil_resistor_capture_golden_and_recover(tmp_path):
+    hil_dir = tmp_path / "hil"
+    # Refuses without --confirm-sacrificial-load!
+    assert (
+        cli_main(
+            [
+                "hil-resistor",
+                "--resource",
+                "sim://e5270b-resistor",
+                "--force-slot",
+                "4",
+                "--sense-slot",
+                "5",
+                "--expected-ohms",
+                "1000",
+                "--out-dir",
+                str(hil_dir),
+            ]
+        )
+        != 0
+    )
+
+    assert (
+        cli_main(
+            [
+                "hil-resistor",
+                "--resource",
+                "sim://e5270b-resistor",
+                "--force-slot",
+                "4",
+                "--sense-slot",
+                "5",
+                "--expected-ohms",
+                "1000",
+                "--confirm-sacrificial-load",
+                "--out-dir",
+                str(hil_dir),
+            ]
+        )
+        == 0
+    )
+    report = json.loads((hil_dir / "hil_resistor_report.json").read_text(encoding="utf-8"))
+    assert report["overall_pass"] is True
+    assert report["checks"]["fmt_21_sweep"]["measured_ohms_median"] == pytest.approx(
+        1000.0, rel=1e-3
+    )
+    assert report["checks"]["compliance_flag_check"]["passed"] is True
+
+    gold_dir = tmp_path / "golden"
+    assert (
+        cli_main(
+            [
+                "capture-golden",
+                "--resource",
+                "sim://e5270b-resistor",
+                "--force-slot",
+                "4",
+                "--sense-slot",
+                "5",
+                "--out-dir",
+                str(gold_dir),
+                "--confirm-sacrificial-load",
+            ]
+        )
+        == 0
+    )
+    idx = json.loads((gold_dir / "golden_index.json").read_text(encoding="utf-8"))
+    assert "compliance_auto_abort" in idx["cases"]
+    assert idx["cases"]["compliance_auto_abort"]["aborted"] is True
+
+    # Recover command works on one of the captured runs.
+    raw_run = next(p for p in hil_dir.iterdir() if p.is_dir())
+    assert (
+        cli_main(["recover", str(raw_run), "--export-csv", str(tmp_path / "recovered.csv")]) == 0
+    )
+    assert (tmp_path / "recovered.csv").is_file()

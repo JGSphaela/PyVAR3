@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -438,6 +442,37 @@ def run_verified_safe_shutdown(
         backend.close()
 
 
+def _publish_staged_directory(stage_dir: Path, dest_abs: Path) -> None:
+    """Atomically publish staged golden fixtures to ``dest_abs``, preserving prior files on fail."""
+    if not dest_abs.exists():
+        os.replace(stage_dir, dest_abs)
+        return
+
+    backup_dir = dest_abs.parent / f".{dest_abs.name}.backup-{uuid.uuid4().hex[:8]}"
+    try:
+        os.replace(dest_abs, backup_dir)
+    except OSError:
+        # Windows / CWD handle locks can block renaming an open destination dir; swap contents.
+        dest_runs = dest_abs / "_raw_runs"
+        if dest_runs.exists():
+            shutil.rmtree(dest_runs)
+        shutil.copytree(stage_dir / "_raw_runs", dest_runs)
+        for src_file in sorted(stage_dir.glob("*.raw.txt")):
+            shutil.copy2(src_file, dest_abs / src_file.name)
+        shutil.copy2(stage_dir / "golden_index.json", dest_abs / "golden_index.json")
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return
+
+    try:
+        os.replace(stage_dir, dest_abs)
+    except BaseException:
+        if backup_dir.exists() and not dest_abs.exists():
+            os.replace(backup_dir, dest_abs)
+        raise
+    else:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def run_capture_golden(
     resource: str,
     family: InstrumentFamily = InstrumentFamily.E5270B,
@@ -457,8 +492,16 @@ def run_capture_golden(
     tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
     dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-    runs_dir = dest / "_raw_runs"
+    dest_abs = dest.resolve()
+    if dest_abs == dest_abs.parent:
+        raise ValueError(f"Refusing root path as golden capture destination: {out_dir!r}")
+    if dest_abs.exists() and not dest_abs.is_dir():
+        raise ValueError(
+            f"Golden capture destination exists and is not a directory: {out_dir!r}"
+        )
+
+    dest_abs.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{dest_abs.name}.staging-", dir=dest_abs.parent))
 
     scenarios = [
         ("normal_linear_fmt21", 21, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
@@ -500,74 +543,91 @@ def run_capture_golden(
         ),
     ]
 
-    index: dict[str, Any] = {"captured_utc": datetime.now(timezone.utc).isoformat(), "cases": {}}
-    for label, fmt, v0, v1, steps, icomp, mode, auto_abort, expect_auto_abort in scenarios:
-        backend = _make_backend(resource, family, transport_factory=transport_factory)
-        plan = _resistor_plan(
-            family=family,
-            force_slot=force_slot,
-            sense_slot=sense_slot,
-            start_v=v0,
-            stop_v=v1,
-            steps=steps,
-            icomp_a=icomp,
-            output_format=fmt,
-            sweep_mode=mode,
-            auto_abort=auto_abort,
-            max_abs_v=max_v,
-            max_abs_i=icomp,
-        )
-        aborted = False
-        run_dir: Path
-        try:
-            res = SweepEngine(backend).run(plan, runs_dir)
-            if not res.shutdown_report.confirmed_safe:
-                raise ShutdownError(
-                    f"Golden capture scenario {label!r} completed without confirmed safe shutdown",
-                    shutdown_report=res.shutdown_report,
-                )
-            if expect_auto_abort:
-                raise ProtocolError(
-                    f"Golden capture scenario {label!r} expected compliance auto-abort, "
-                    "but completed normally without hitting compliance/abort"
-                )
-            run_dir = res.run_dir
-        except MeasurementAbortedError as exc:
-            if exc.shutdown_report is None or not exc.shutdown_report.confirmed_safe:
-                raise ShutdownError(
-                    f"Golden capture scenario {label!r} aborted without confirmed safe shutdown",
-                    shutdown_report=exc.shutdown_report,
-                ) from exc
-            is_compliance_auto_abort = bool(
-                exc.auto_aborted_by_instrument
-                or 227 in exc.instrument_errors
-                or exc.mode in ("auto_aborted_sentinel", "instrument_error_227")
-            )
-            if not expect_auto_abort or not is_compliance_auto_abort:
-                raise
-            if exc.run_dir is None:
-                raise ProtocolError(
-                    f"Golden capture scenario {label!r} aborted without run_dir"
-                ) from exc
-            aborted = True
-            run_dir = Path(exc.run_dir)
-
-        rec = RunStore.recover(run_dir)
-        raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
-        raw_payload = raw_txt_path.read_text(encoding="utf-8") if raw_txt_path.is_file() else ""
-        (dest / f"{label}.raw.txt").write_text(raw_payload, encoding="utf-8")
-        index["cases"][label] = {
-            "fmt": fmt,
-            "sweep_mode": int(mode),
-            "steps": steps,
-            "auto_abort": auto_abort,
-            "aborted": aborted,
-            "shutdown_confirmed": True,
-            "rows": len(rec.dataframe),
-            "raw_file": f"{label}.raw.txt",
+    try:
+        runs_dir = stage_dir / "_raw_runs"
+        index: dict[str, Any] = {
+            "captured_utc": datetime.now(timezone.utc).isoformat(),
+            "cases": {},
         }
+        for label, fmt, v0, v1, steps, icomp, mode, auto_abort, expect_auto_abort in scenarios:
+            backend = _make_backend(resource, family, transport_factory=transport_factory)
+            plan = _resistor_plan(
+                family=family,
+                force_slot=force_slot,
+                sense_slot=sense_slot,
+                start_v=v0,
+                stop_v=v1,
+                steps=steps,
+                icomp_a=icomp,
+                output_format=fmt,
+                sweep_mode=mode,
+                auto_abort=auto_abort,
+                max_abs_v=max_v,
+                max_abs_i=icomp,
+            )
+            aborted = False
+            instrument_errors: tuple[int, ...] = ()
+            run_dir: Path
+            try:
+                res = SweepEngine(backend).run(plan, runs_dir)
+                if not res.shutdown_report.confirmed_safe:
+                    raise ShutdownError(
+                        f"Golden capture scenario {label!r} completed without confirmed safe "
+                        "shutdown",
+                        shutdown_report=res.shutdown_report,
+                    )
+                if expect_auto_abort:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} expected compliance auto-abort, "
+                        "but completed normally without hitting compliance/abort"
+                    )
+                run_dir = res.run_dir
+            except MeasurementAbortedError as exc:
+                if exc.shutdown_report is None or not exc.shutdown_report.confirmed_safe:
+                    raise ShutdownError(
+                        f"Golden capture scenario {label!r} aborted without confirmed safe "
+                        "shutdown",
+                        shutdown_report=exc.shutdown_report,
+                    ) from exc
+                # Require explicit instrument abort evidence (e.g. error 227) rather than an
+                # isolated ADC-overflow sentinel without hardware auto-abort.
+                is_compliance_auto_abort = bool(
+                    exc.auto_aborted_by_instrument or 227 in exc.instrument_errors
+                )
+                if not expect_auto_abort or not is_compliance_auto_abort:
+                    raise
+                if exc.run_dir is None:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} aborted without run_dir"
+                    ) from exc
+                aborted = True
+                instrument_errors = exc.instrument_errors
+                run_dir = Path(exc.run_dir)
 
-    (dest / "golden_index.json").write_text(
-        json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+            rec = RunStore.recover(run_dir)
+            raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
+            raw_payload = (
+                raw_txt_path.read_text(encoding="utf-8") if raw_txt_path.is_file() else ""
+            )
+            (stage_dir / f"{label}.raw.txt").write_text(raw_payload, encoding="utf-8")
+            index["cases"][label] = {
+                "fmt": fmt,
+                "sweep_mode": int(mode),
+                "steps": steps,
+                "auto_abort": auto_abort,
+                "aborted": aborted,
+                "instrument_errors": list(instrument_errors),
+                "shutdown_confirmed": True,
+                "rows": len(rec.dataframe),
+                "raw_file": f"{label}.raw.txt",
+            }
+
+        (stage_dir / "golden_index.json").write_text(
+            json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        _publish_staged_directory(stage_dir, dest_abs)
+    except BaseException:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
     return dest

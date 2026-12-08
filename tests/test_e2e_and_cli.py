@@ -841,3 +841,160 @@ def test_capture_golden_propagates_unsafe_shutdown_and_unexpected_abort(tmp_path
             ),
         )
     assert not (gold_no_abort / "golden_index.json").exists()
+
+
+def test_capture_golden_rejects_isolated_adc_overflow_sentinel_without_error_227(tmp_path):
+    import re
+
+    call_idx = {"n": 0}
+
+    def _isolated_overflow_on_7th_factory(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 6:
+            orig_write = tr.write
+            orig_read = tr.read
+
+            def _disable_wm_abort(cmd: str) -> None:
+                if cmd.strip().upper().startswith("WM "):
+                    orig_write("WM 1,1")
+                    return
+                orig_write(cmd)
+
+            def _inject_adc_overflow_sentinel() -> str:
+                raw = orig_read()
+                return re.sub(
+                    r"\d{3}DI[+-]\d+\.\d+E[+-]\d{2}",
+                    "001DI+199.9999E+99",
+                    raw,
+                    count=1,
+                )
+
+            tr.write = _disable_wm_abort  # type: ignore[method-assign]
+            tr.read = _inject_adc_overflow_sentinel  # type: ignore[method-assign]
+        return tr
+
+    gold_dest = tmp_path / "gold_overflow_no_227"
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        run_capture_golden(
+            "MOCK::GOLD_OVERFLOW_NO_227",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_dest,
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_isolated_overflow_on_7th_factory,
+        )
+
+    assert exc_info.value.mode == "auto_aborted_sentinel"
+    assert exc_info.value.auto_aborted_by_instrument is False
+    assert exc_info.value.instrument_errors == ()
+    assert not gold_dest.exists()
+    assert [p for p in tmp_path.iterdir() if ".staging-" in p.name] == []
+
+
+def test_capture_golden_preserves_prior_baseline_when_recapture_fails(tmp_path):
+    gold_dest = tmp_path / "gold_baseline"
+    resource = "MOCK::GOLD_ATOMIC_STAGE"
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    run_capture_golden(
+        resource,
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_dest,
+        expected_ohms=1000.0,
+        max_v=0.1,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+
+    baseline_idx = json.loads((gold_dest / "golden_index.json").read_text(encoding="utf-8"))
+    assert 227 in baseline_idx["cases"]["compliance_auto_abort"]["instrument_errors"]
+    baseline_bytes = {
+        p.name: p.read_bytes()
+        for p in sorted(gold_dest.iterdir())
+        if p.is_file()
+    }
+    assert "+5.000000E-02" in baseline_bytes["single_point.raw.txt"].decode("utf-8")
+
+    # Rerun at 0.08 V into same destination with CL failure on 7th scenario -> baseline intact!
+    call_idx = {"n": 0}
+
+    def _fail_7th_cl(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        faults = (
+            FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+            if idx == 6
+            else FaultInjectionConfig()
+        )
+        return MockVisaTransport(emu, faults=faults)
+
+    with pytest.raises(ShutdownError, match="without confirmed safe shutdown"):
+        run_capture_golden(
+            resource,
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_dest,
+            expected_ohms=1000.0,
+            max_v=0.08,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_fail_7th_cl,
+        )
+
+    after_fail_bytes = {
+        p.name: p.read_bytes()
+        for p in sorted(gold_dest.iterdir())
+        if p.is_file()
+    }
+    assert after_fail_bytes == baseline_bytes
+    assert [
+        p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
+    ] == []
+
+    # Clear fault latch and perform a clean 0.08 V recapture -> atomically replaces baseline.
+    SafetyLatch(resource).acknowledge_recovery("Verified hardware safe before recapture")
+    run_capture_golden(
+        resource,
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=gold_dest,
+        expected_ohms=1000.0,
+        max_v=0.08,
+        icomp_a=1e-3,
+        confirm_sacrificial_load=True,
+        transport_factory=_clean_factory,
+    )
+    new_single = (gold_dest / "single_point.raw.txt").read_text(encoding="utf-8")
+    assert "+4.000000E-02" in new_single
+    assert "+5.000000E-02" not in new_single
+    new_idx = json.loads((gold_dest / "golden_index.json").read_text(encoding="utf-8"))
+    assert all(case["shutdown_confirmed"] is True for case in new_idx["cases"].values())
+    assert [
+        p for p in tmp_path.iterdir() if ".staging-" in p.name or ".backup-" in p.name
+    ] == []

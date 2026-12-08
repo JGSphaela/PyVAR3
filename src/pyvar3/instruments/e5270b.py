@@ -25,6 +25,7 @@ class E5270BBackend(SMUInstrumentBackend):
         timeouts: TimeoutPolicy | None = None,
         safety_latch: SafetyLatch | None = None,
         transport_factory=None,
+        resource_manager=None,
     ) -> None:
         super().__init__(
             resource,
@@ -33,6 +34,7 @@ class E5270BBackend(SMUInstrumentBackend):
             timeouts=timeouts,
             safety_latch=safety_latch,
             transport_factory=transport_factory,
+            resource_manager=resource_manager,
         )
 
     def discover_inventory(

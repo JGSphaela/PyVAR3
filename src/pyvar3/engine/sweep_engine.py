@@ -91,6 +91,9 @@ class SweepEngine:
 
         self.backend.connect()
         try:
+            # Re-verify latch AFTER connect() resolves any VISA alias to its canonical resource.
+            self.backend.safety_latch.assert_can_energize()
+
             merged_asu = frozenset(asu_slots)
             if inventory is not None:
                 merged_asu = merged_asu | frozenset(
@@ -119,6 +122,8 @@ class SweepEngine:
             last_sweep_interrupted = False
             last_salvaged_points: int | None = None
             last_expected_points: int | None = None
+            last_abort_readback_ok = True
+            last_abort_readback_error: str | None = None
             run_t0 = time.monotonic()
 
             try:
@@ -201,6 +206,8 @@ class SweepEngine:
                         last_sweep_interrupted = outcome.sweep_interrupted
                         last_salvaged_points = outcome.salvaged_points
                         last_expected_points = outcome.expected_points
+                        last_abort_readback_ok = outcome.abort_readback_ok
+                        last_abort_readback_error = outcome.abort_readback_error
                         break
                     if outcome.auto_aborted_by_instrument or not outcome.parsed.is_complete:
                         aborted_flag = True
@@ -264,6 +271,8 @@ class SweepEngine:
                     sweep_interrupted=last_sweep_interrupted,
                     salvaged_points=last_salvaged_points,
                     expected_points=last_expected_points,
+                    abort_readback_ok=last_abort_readback_ok,
+                    abort_readback_error=last_abort_readback_error,
                 )
 
             if not shutdown_report.confirmed_safe:

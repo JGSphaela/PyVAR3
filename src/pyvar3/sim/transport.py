@@ -50,6 +50,7 @@ class FaultInjectionConfig:
     """Deterministic transport/hardware fault triggers for resilience testing."""
 
     timeout_on_cmd_prefix: str | None = None
+    timeout_on_read: bool = False
     disconnect_on_cmd_prefix: str | None = None
     fail_abort_write: bool = False
     ignore_abort_write: bool = False
@@ -122,6 +123,8 @@ class MockVisaTransport:
 
     def read(self) -> str:
         self._ensure_open()
+        if self.faults.timeout_on_read:
+            raise InstrumentTimeoutError("Injected VISA timeout on read()")
         resp = self.emulator.handle_read()  # type: ignore[attr-defined]
         if self.faults.truncate_response_chars is not None:
             resp = resp[: self.faults.truncate_response_chars]

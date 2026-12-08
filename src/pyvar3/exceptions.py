@@ -100,6 +100,8 @@ class MeasurementAbortedError(PyVARError):
         sweep_interrupted: bool = False,
         salvaged_points: int | None = None,
         expected_points: int | None = None,
+        abort_readback_ok: bool = True,
+        abort_readback_error: str | None = None,
     ) -> None:
         super().__init__(message)
         self.mode = mode
@@ -109,3 +111,5 @@ class MeasurementAbortedError(PyVARError):
         self.sweep_interrupted = sweep_interrupted
         self.salvaged_points = salvaged_points
         self.expected_points = expected_points
+        self.abort_readback_ok = abort_readback_ok
+        self.abort_readback_error = abort_readback_error

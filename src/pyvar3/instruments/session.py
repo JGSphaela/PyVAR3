@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import logging
 import math
 import os
@@ -21,6 +20,12 @@ from pyvar3.exceptions import (
     InstrumentTimeoutError,
     ResourceBusyError,
     TransportError,
+)
+from pyvar3.instruments.resource_id import (
+    canonicalize_resource_name,
+    raw_legacy_resource_key,
+    resolve_visa_identity,
+    resource_digest,
 )
 from pyvar3.instruments.safety import default_state_root
 from pyvar3.sim.flex_emulator import create_sim_transport
@@ -50,7 +55,7 @@ class CrossProcessResourceLock:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
         root = Path(lock_dir) if lock_dir is not None else default_lock_dir()
-        digest = hashlib.sha256(self.normalized_resource.encode("utf-8")).hexdigest()[:24]
+        digest = resource_digest(self.normalized_resource)
         self.lock_path = root / f"{digest}.lock"
         self._fd: int | None = None
 
@@ -129,35 +134,55 @@ class CrossProcessResourceLock:
         self.release()
 
 
+def _lock_keys_for_identity(canonical: str, aliases: frozenset[str]) -> list[str]:
+    return sorted(
+        {canonical} | {a for a in aliases if canonicalize_resource_name(a) != canonical}
+    )
+
+
 @contextmanager
 def exclusive_resource_guard(
-    resource: str, *, lock_dir: str | Path | None = None
+    resource: str,
+    *,
+    lock_dir: str | Path | None = None,
+    resource_manager: pyvisa.ResourceManager | None = None,
+    allow_open_rm: bool = False,
 ) -> Iterator[None]:
     """Acquire both in-process and cross-process exclusive ownership for ``resource``."""
-    norm = normalize_resource_name(resource)
-    with VisaSessionOwner._registry_lock:
-        if norm in VisaSessionOwner._active_resources:
-            raise ResourceBusyError(
-                f"VISA resource {resource!r} is already owned by an active session"
-            )
-        VisaSessionOwner._active_resources.add(norm)
-    proc_lock = CrossProcessResourceLock(resource, lock_dir=lock_dir)
+    canon, aliases = resolve_visa_identity(
+        resource,
+        resource_manager=resource_manager,
+        allow_open_rm=allow_open_rm,
+    )
+    lock_keys = _lock_keys_for_identity(canon, aliases)
+    acquired_keys: list[str] = []
+    proc_locks: list[CrossProcessResourceLock] = []
     try:
-        proc_lock.acquire()
+        for key in lock_keys:
+            with VisaSessionOwner._registry_lock:
+                if key in VisaSessionOwner._active_resources:
+                    raise ResourceBusyError(
+                        f"VISA resource {resource!r} ({key}) is already owned by an active session"
+                    )
+                VisaSessionOwner._active_resources.add(key)
+                acquired_keys.append(key)
+            plock = CrossProcessResourceLock(key, lock_dir=lock_dir)
+            plock.acquire()
+            proc_locks.append(plock)
         yield
     finally:
-        try:
-            proc_lock.release()
-        finally:
-            with VisaSessionOwner._registry_lock:
-                VisaSessionOwner._active_resources.discard(norm)
+        for plock in reversed(proc_locks):
+            try:
+                plock.release()
+            except Exception:
+                pass
+        with VisaSessionOwner._registry_lock:
+            for key in acquired_keys:
+                VisaSessionOwner._active_resources.discard(key)
 
 
 def normalize_resource_name(resource: str) -> str:
-    stripped = resource.strip()
-    if not stripped:
-        raise ValueError("VISA resource string must be non-empty")
-    return stripped.upper() if not stripped.lower().startswith("sim://") else stripped.lower()
+    return canonicalize_resource_name(resource)
 
 
 @dataclass(frozen=True)
@@ -272,14 +297,18 @@ class VisaSessionOwner:
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
+        raw_key = raw_legacy_resource_key(self.resource)
+        self.aliases: frozenset[str] = (
+            frozenset({raw_key}) if raw_key != self.normalized_resource else frozenset()
+        )
         self.timeouts = timeouts or TimeoutPolicy()
         self._transport_factory = transport_factory
         self._external_rm = resource_manager
         self._lock_dir = lock_dir
         self._owned_rm: pyvisa.ResourceManager | None = None
         self._transport: VisaTransport | None = None
-        self._lock_held: bool = False
-        self._process_lock: CrossProcessResourceLock | None = None
+        self._held_registry_keys: list[str] = []
+        self._process_locks: list[CrossProcessResourceLock] = []
 
     @property
     def is_open(self) -> bool:
@@ -293,22 +322,53 @@ class VisaSessionOwner:
             )
         return self._transport
 
+    def _acquire_key_locks(self, key: str) -> None:
+        if key in self._held_registry_keys:
+            return
+        with self._registry_lock:
+            if key in self._active_resources:
+                raise ResourceBusyError(
+                    f"VISA resource {self.resource!r} ({key}) is already owned "
+                    "by an active session"
+                )
+            self._active_resources.add(key)
+            self._held_registry_keys.append(key)
+        proc_lock = CrossProcessResourceLock(key, lock_dir=self._lock_dir)
+        proc_lock.acquire()
+        self._process_locks.append(proc_lock)
+
+    def _refresh_identity(self, rm: pyvisa.ResourceManager | None) -> None:
+        canon, extra_aliases = resolve_visa_identity(
+            self.resource,
+            resource_manager=rm,
+            allow_open_rm=False,
+        )
+        merged = set(self.aliases) | set(extra_aliases)
+        if canon != self.normalized_resource:
+            merged.add(self.normalized_resource)
+            self.normalized_resource = canon
+        merged.discard(self.normalized_resource)
+        self.aliases = frozenset(merged)
+
     def open(self) -> VisaTransport:
         if self._transport is not None:
             raise ResourceBusyError(f"Session for {self.resource!r} is already open")
 
-        with self._registry_lock:
-            if self.normalized_resource in self._active_resources:
-                raise ResourceBusyError(
-                    f"VISA resource {self.resource!r} is already owned by an active session"
-                )
-            self._active_resources.add(self.normalized_resource)
-            self._lock_held = True
-
         try:
-            proc_lock = CrossProcessResourceLock(self.resource, lock_dir=self._lock_dir)
-            proc_lock.acquire()
-            self._process_lock = proc_lock
+            rm_for_resolve: pyvisa.ResourceManager | None = self._external_rm
+            if (
+                rm_for_resolve is None
+                and self._transport_factory is None
+                and not self.normalized_resource.startswith("sim://")
+            ):
+                rm_for_resolve = pyvisa.ResourceManager()
+                self._owned_rm = rm_for_resolve
+
+            if rm_for_resolve is not None:
+                self._refresh_identity(rm_for_resolve)
+
+            for key in _lock_keys_for_identity(self.normalized_resource, self.aliases):
+                self._acquire_key_locks(key)
 
             if self._transport_factory is not None:
                 transport = self._transport_factory(self.resource, self.timeouts)
@@ -322,7 +382,7 @@ class VisaSessionOwner:
                 self._transport = transport
                 return transport
 
-            rm = self._external_rm
+            rm = self._external_rm if self._external_rm is not None else self._owned_rm
             if rm is None:
                 rm = pyvisa.ResourceManager()
                 self._owned_rm = rm
@@ -369,6 +429,22 @@ class VisaSessionOwner:
             if not isinstance(raw_res, pyvisa.resources.MessageBasedResource):
                 raw_res.close()
                 raise TransportError(f"Resource {self.resource!r} is not message-based")
+
+            # Lock resolved canonical resource post-open if resource_info() missed it.
+            post_rname = getattr(raw_res, "resource_name", None)
+            if isinstance(post_rname, str) and post_rname.strip():
+                resolved_post = canonicalize_resource_name(post_rname)
+                if resolved_post != self.normalized_resource:
+                    try:
+                        self._acquire_key_locks(resolved_post)
+                    except Exception:
+                        raw_res.close()
+                        raise
+                    new_aliases = set(self.aliases) | {self.normalized_resource}
+                    new_aliases.discard(resolved_post)
+                    self.normalized_resource = resolved_post
+                    self.aliases = frozenset(new_aliases)
+
             self._transport = PyVisaTransport(raw_res, timeout_ms=self.timeouts.command_s * 1000.0)
             return self._transport
         except Exception:
@@ -402,19 +478,21 @@ class VisaSessionOwner:
                 errors.append(f"ResourceManager close error: {exc}")
                 logger.exception("Error closing ResourceManager for %s", self.resource)
 
-        proc_lock = self._process_lock
-        self._process_lock = None
-        if proc_lock is not None:
+        process_locks = list(self._process_locks)
+        self._process_locks.clear()
+        for proc_lock in reversed(process_locks):
             try:
                 proc_lock.release()
             except Exception as exc:
                 errors.append(f"Process lock release error: {exc}")
                 logger.exception("Error releasing process lock for %s", self.resource)
 
-        if self._lock_held:
+        held_keys = list(self._held_registry_keys)
+        self._held_registry_keys.clear()
+        if held_keys:
             with self._registry_lock:
-                self._active_resources.discard(self.normalized_resource)
-            self._lock_held = False
+                for key in held_keys:
+                    self._active_resources.discard(key)
 
         return errors
 

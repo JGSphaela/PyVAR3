@@ -109,10 +109,23 @@ class SweepExecutionOutcome:
     sweep_interrupted: bool = False
     salvaged_points: int = 0
     expected_points: int = 0
+    abort_readback_ok: bool = True
+    abort_readback_error: str | None = None
     auto_aborted_by_instrument: bool = False
     abort_latency_s: float | None = None
     abort_escalated_to_device_clear: bool = False
     instrument_errors: tuple[int, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class _AbortReadbackResult:
+    """Result of reading back the instrument output buffer after abort."""
+
+    raw_text: str
+    expected_nub: int | None
+    readback_ok: bool
+    buffer_empty_confirmed: bool
+    readback_error: str | None = None
 
 
 class SMUInstrumentBackend(ABC):
@@ -127,6 +140,7 @@ class SMUInstrumentBackend(ABC):
         timeouts: TimeoutPolicy | None = None,
         safety_latch: SafetyLatch | None = None,
         transport_factory=None,
+        resource_manager=None,
     ) -> None:
         self.resource = resource
         self.family = family
@@ -137,6 +151,7 @@ class SMUInstrumentBackend(ABC):
             resource,
             timeouts=self.timeouts,
             transport_factory=transport_factory,
+            resource_manager=resource_manager,
         )
         self._last_abort_escalated: bool = False
         self._last_abort_latency_s: float | None = None
@@ -151,6 +166,14 @@ class SMUInstrumentBackend(ABC):
 
     def connect(self) -> None:
         self.session.open()
+        try:
+            self.safety_latch.bind_canonical_resource(
+                self.session.normalized_resource,
+                aliases=self.session.aliases,
+            )
+        except Exception:
+            self.session.close()
+            raise
 
     def close(self) -> list[str]:
         return self.session.close()
@@ -435,26 +458,68 @@ class SMUInstrumentBackend(ABC):
 
         if aborted_by_user:
             self._interrupt_active_operation()
-            raw_partial, expected_nub = self._salvage_partial_buffer()
-            if raw_partial.strip():
-                parsed = parse_sweep_response(raw_partial, schema, expected_nub=expected_nub)
-            else:
+            readback = self._salvage_partial_buffer()
+            abort_readback_ok = readback.readback_ok
+            abort_readback_error = readback.readback_error
+
+            if readback.readback_ok and readback.raw_text.strip():
+                parsed = parse_sweep_response(
+                    readback.raw_text, schema, expected_nub=readback.expected_nub
+                )
+            elif readback.readback_ok:
                 parsed = parse_sweep_response("", schema)
+            else:
+                parsed = ParsedSweepResult(
+                    schema=schema,
+                    raw_text=readback.raw_text,
+                    points=(),
+                    is_complete=False,
+                    incomplete_reason="abort_readback_error",
+                    anomalies=(f"Abort readback failed: {readback.readback_error}",),
+                    total_tokens_parsed=0,
+                    raw_tokens=(),
+                )
+
             salvaged_pts = len(parsed.points)
             expected_pts = schema.expected_points
+
+            if (
+                readback.readback_ok
+                and not readback.buffer_empty_confirmed
+                and not parsed.is_complete
+                and parsed.incomplete_reason != "point_count_mismatch"
+            ):
+                abort_readback_ok = False
+                detail = "; ".join(parsed.anomalies) or str(parsed.incomplete_reason)
+                abort_readback_error = (
+                    f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
+                )
+
             if self._last_abort_escalated:
                 sweep_interrupted = bool(self._last_abort_dcl_succeeded)
             else:
-                sweep_interrupted = bool(
-                    self._last_abort_command_ack
-                    and (salvaged_pts < expected_pts or not parsed.is_complete)
+                valid_short_payload = abort_readback_ok and (
+                    readback.buffer_empty_confirmed
+                    or (
+                        salvaged_pts < expected_pts
+                        and parsed.incomplete_reason == "point_count_mismatch"
+                        and all(p.is_complete for p in parsed.points)
+                        and (
+                            readback.expected_nub is None
+                            or readback.expected_nub == len(parsed.raw_tokens)
+                        )
+                    )
                 )
+                sweep_interrupted = bool(self._last_abort_command_ack and valid_short_payload)
+
             return SweepExecutionOutcome(
                 parsed=parsed,
                 aborted_by_user=True,
                 sweep_interrupted=sweep_interrupted,
                 salvaged_points=salvaged_pts,
                 expected_points=expected_pts,
+                abort_readback_ok=abort_readback_ok,
+                abort_readback_error=abort_readback_error,
                 abort_latency_s=self._last_abort_latency_s,
                 abort_escalated_to_device_clear=self._last_abort_escalated,
             )
@@ -546,20 +611,58 @@ class SMUInstrumentBackend(ABC):
         finally:
             self._acquisition_active = False
 
-    def _salvage_partial_buffer(self) -> tuple[str, int | None]:
+    def _salvage_partial_buffer(self) -> _AbortReadbackResult:
         try:
             stb = self.transport.read_stb()
             if not (stb & 1):
-                return "", None
+                return _AbortReadbackResult(
+                    raw_text="",
+                    expected_nub=0,
+                    readback_ok=True,
+                    buffer_empty_confirmed=True,
+                )
             nub_str = self.transport.query(fc.cmd_query_nub()).strip()
-            nub = int(nub_str) if nub_str else None
+            try:
+                nub = int(nub_str)
+            except ValueError:
+                return _AbortReadbackResult(
+                    raw_text="",
+                    expected_nub=None,
+                    readback_ok=False,
+                    buffer_empty_confirmed=False,
+                    readback_error=f"Invalid NUB? response during abort readback: {nub_str!r}",
+                )
             if nub == 0:
-                return "", 0
+                return _AbortReadbackResult(
+                    raw_text="",
+                    expected_nub=0,
+                    readback_ok=True,
+                    buffer_empty_confirmed=True,
+                )
             raw = self.transport.read()
-            return raw, nub
+            if not raw.strip():
+                return _AbortReadbackResult(
+                    raw_text="",
+                    expected_nub=nub,
+                    readback_ok=False,
+                    buffer_empty_confirmed=False,
+                    readback_error=f"Empty readback despite NUB?={nub}",
+                )
+            return _AbortReadbackResult(
+                raw_text=raw,
+                expected_nub=nub,
+                readback_ok=True,
+                buffer_empty_confirmed=False,
+            )
         except Exception as exc:
             logger.warning("Unable to salvage partial buffer after abort: %s", exc)
-            return "", None
+            return _AbortReadbackResult(
+                raw_text="",
+                expected_nub=None,
+                readback_ok=False,
+                buffer_empty_confirmed=False,
+                readback_error=str(exc),
+            )
 
     def verified_safe_shutdown(self, reason: str) -> ShutdownReport:
         """Zero outputs (`IN`), disconnect switches (`CL`), and verify `LOP?` + `WZ?`.

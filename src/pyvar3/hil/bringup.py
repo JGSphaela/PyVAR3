@@ -32,11 +32,22 @@ def _make_backend(
     *,
     timeouts: TimeoutPolicy | None = None,
     transport_factory=None,
+    resource_manager=None,
 ):
     if family == InstrumentFamily.E5270B:
-        return E5270BBackend(resource, timeouts=timeouts, transport_factory=transport_factory)
+        return E5270BBackend(
+            resource,
+            timeouts=timeouts,
+            transport_factory=transport_factory,
+            resource_manager=resource_manager,
+        )
     if family == InstrumentFamily.B1500:
-        return B1500Backend(resource, timeouts=timeouts, transport_factory=transport_factory)
+        return B1500Backend(
+            resource,
+            timeouts=timeouts,
+            transport_factory=transport_factory,
+            resource_manager=resource_manager,
+        )
     raise ValueError(f"Unsupported family: {family}")
 
 
@@ -287,6 +298,8 @@ def run_resistor_hil(
     sweep_interrupted = False
     salvaged_points: int | None = None
     expected_points: int | None = None
+    abort_readback_ok = False
+    abort_readback_error: str | None = None
     try:
         SweepEngine(backend_abort).run(
             abort_plan,
@@ -299,6 +312,8 @@ def run_resistor_hil(
         sweep_interrupted = exc.sweep_interrupted
         salvaged_points = exc.salvaged_points
         expected_points = exc.expected_points
+        abort_readback_ok = exc.abort_readback_ok
+        abort_readback_error = exc.abort_readback_error
         if exc.shutdown_report is not None:
             abort_shutdown_ok = exc.shutdown_report.confirmed_safe
             abort_latency = exc.shutdown_report.abort_latency_s
@@ -312,7 +327,8 @@ def run_resistor_hil(
         and (
             abort_escalated
             or (
-                salvaged_points is not None
+                abort_readback_ok
+                and salvaged_points is not None
                 and expected_points is not None
                 and salvaged_points < expected_points
             )
@@ -323,6 +339,8 @@ def run_resistor_hil(
         "aborted_mid_sweep": abort_caught,
         "interrupted_by_ab_or_dcl": sweep_interrupted,
         "escalated_to_device_clear": abort_escalated,
+        "readback_ok": abort_readback_ok,
+        "readback_error": abort_readback_error,
         "salvaged_points": salvaged_points,
         "expected_points": expected_points,
         "shutdown_confirmed": abort_shutdown_ok,
@@ -355,10 +373,15 @@ def run_verified_safe_shutdown(
     *,
     timeouts: TimeoutPolicy | None = None,
     transport_factory=None,
+    resource_manager=None,
 ) -> dict[str, Any]:
     """Connect to ``resource``, force 0V + CL + LOP?/WZ?/ERR?, and clear fault latch if safe."""
     backend = _make_backend(
-        resource, family, timeouts=timeouts, transport_factory=transport_factory
+        resource,
+        family,
+        timeouts=timeouts,
+        transport_factory=transport_factory,
+        resource_manager=resource_manager,
     )
     backend.connect()
     try:

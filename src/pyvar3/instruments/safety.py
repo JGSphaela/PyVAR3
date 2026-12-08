@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -15,6 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from pyvar3.exceptions import SafetyLatchError
+from pyvar3.instruments.resource_id import (
+    canonicalize_resource_name,
+    raw_legacy_resource_key,
+    resource_digest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +134,7 @@ class ShutdownReport:
 
 
 def _normalize_latch_resource(resource: str) -> str:
-    stripped = resource.strip() or "default"
-    return stripped.lower() if stripped.lower().startswith("sim://") else stripped.upper()
+    return canonicalize_resource_name(resource.strip() or "default")
 
 
 def default_state_root() -> Path:
@@ -170,14 +173,22 @@ class SafetyLatch:
         persist: bool = True,
     ) -> None:
         self.resource = resource
-        self._normalized_resource = _normalize_latch_resource(resource)
+        res_nonempty = resource.strip() or "default"
+        self._normalized_resource = _normalize_latch_resource(res_nonempty)
+        self._legacy_raw_key = raw_legacy_resource_key(res_nonempty)
+        self._aliases: frozenset[str] = (
+            frozenset({self._legacy_raw_key})
+            if self._legacy_raw_key != self._normalized_resource
+            else frozenset()
+        )
         self._persist = persist
         self._owner_id = uuid.uuid4().hex
+        self._latch_root: Path | None = None
         self._latch_file: Path | None = None
         if persist:
             root = Path(state_dir) if state_dir is not None else default_latch_dir()
-            digest = hashlib.sha256(self._normalized_resource.encode("utf-8")).hexdigest()[:24]
-            self._latch_file = root / f"{digest}.json"
+            self._latch_root = root
+            self._latch_file = root / f"{resource_digest(self._normalized_resource)}.json"
 
         self._lock = threading.Lock()
         self._state = SafetyState.SAFE
@@ -186,24 +197,98 @@ class SafetyLatch:
         self._audit_log: list[str] = []
         self._sync_from_disk_locked()
 
+    def bind_canonical_resource(
+        self,
+        canonical_resource: str,
+        *,
+        aliases: frozenset[str] = frozenset(),
+    ) -> None:
+        """Bind latch to resolved canonical resource identity (e.g. after VISA alias lookup)."""
+        with self._lock:
+            canon = canonicalize_resource_name(canonical_resource)
+            merged = set(self._aliases) | set(aliases)
+            if self._normalized_resource != canon:
+                merged.add(self._normalized_resource)
+            merged.discard(canon)
+            self._normalized_resource = canon
+            self._aliases = frozenset(merged)
+            if self._persist and self._latch_root is not None:
+                self._latch_file = self._latch_root / f"{resource_digest(canon)}.json"
+            self._sync_from_disk_locked()
+
+    def _matches_marker_json(self, raw: dict[str, Any]) -> bool:
+        known = {self._normalized_resource, self._legacy_raw_key, *self._aliases}
+        candidates: set[str] = set()
+        for key_field in ("resource", "normalized_resource"):
+            val = raw.get(key_field)
+            if isinstance(val, str) and val.strip():
+                candidates.add(raw_legacy_resource_key(val))
+                candidates.add(canonicalize_resource_name(val))
+        raw_aliases = raw.get("aliases")
+        if isinstance(raw_aliases, list):
+            for entry in raw_aliases:
+                if isinstance(entry, str) and entry.strip():
+                    candidates.add(raw_legacy_resource_key(entry))
+                    candidates.add(canonicalize_resource_name(entry))
+        return not known.isdisjoint(candidates)
+
+    def _matching_disk_markers_locked(
+        self,
+    ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
+        if not self._persist or self._latch_file is None or self._latch_root is None:
+            return []
+        known_digests = {
+            f"{resource_digest(k)}.json"
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+        }
+        candidates: list[Path] = []
+        if self._latch_file.is_file():
+            candidates.append(self._latch_file)
+        if self._latch_root.is_dir():
+            for entry in sorted(self._latch_root.glob("*.json")):
+                if entry != self._latch_file:
+                    candidates.append(entry)
+
+        matched: list[tuple[Path, dict[str, Any] | None, str | None]] = []
+        for path in candidates:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("Latch file JSON root is not an object")
+                if path == self._latch_file or self._matches_marker_json(raw):
+                    matched.append((path, raw, None))
+            except Exception as exc:
+                if path == self._latch_file or path.name in known_digests:
+                    matched.append((path, None, str(exc)))
+        return matched
+
     def _sync_from_disk_locked(self) -> None:
         if not self._persist or self._latch_file is None:
             return
-        if self._latch_file.is_file():
-            try:
-                raw = json.loads(self._latch_file.read_text(encoding="utf-8"))
-                disk_state = str(raw.get("state") or "")
-                disk_owner = raw.get("owner_id")
-                disk_pid = raw.get("pid")
-                if (
-                    disk_state == SafetyState.ENERGIZED.value
-                    and disk_owner == self._owner_id
-                    and disk_pid == os.getpid()
-                ):
-                    self._state = SafetyState.ENERGIZED
-                    self._fault_reason = None
-                    return
+        markers = self._matching_disk_markers_locked()
+        if not markers:
+            if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                self._state = SafetyState.SAFE
+                self._fault_reason = None
+            return
 
+        active_owner_only = True
+        for path, raw, parse_err in markers:
+            if parse_err is not None or raw is None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = f"Corrupt safety latch file {path}: {parse_err}"
+                return
+            disk_state = str(raw.get("state") or "")
+            disk_owner = raw.get("owner_id")
+            disk_pid = raw.get("pid")
+            is_this_owner = (
+                path == self._latch_file
+                and disk_state == SafetyState.ENERGIZED.value
+                and disk_owner == self._owner_id
+                and disk_pid == os.getpid()
+            )
+            if not is_this_owner:
+                active_owner_only = False
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 if disk_state == SafetyState.ENERGIZED.value:
                     self._fault_reason = str(
@@ -219,12 +304,10 @@ class SafetyLatch:
                     )
                 if isinstance(raw.get("last_report"), dict):
                     self._last_report = ShutdownReport.from_dict(raw["last_report"])
-            except Exception as exc:
-                # Fail closed if latch metadata on disk cannot be parsed.
-                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                self._fault_reason = f"Corrupt safety latch file {self._latch_file}: {exc}"
-        elif self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
-            self._state = SafetyState.SAFE
+                return
+
+        if active_owner_only:
+            self._state = SafetyState.ENERGIZED
             self._fault_reason = None
 
     def _persist_state_locked(self, state: SafetyState, reason: str | None) -> None:
@@ -236,6 +319,7 @@ class SafetyLatch:
             payload = {
                 "resource": self.resource,
                 "normalized_resource": self._normalized_resource,
+                "aliases": sorted(self._aliases),
                 "state": state.value,
                 "owner_id": self._owner_id,
                 "pid": os.getpid(),
@@ -263,13 +347,17 @@ class SafetyLatch:
     def _clear_persisted_fault_locked(self) -> None:
         if not self._persist or self._latch_file is None:
             return
-        try:
-            if self._latch_file.exists():
-                self._latch_file.unlink()
-        except OSError as exc:
-            raise SafetyLatchError(
-                f"Failed clearing safety latch file {self._latch_file}: {exc}"
-            ) from exc
+        to_remove = [path for path, _, _ in self._matching_disk_markers_locked()]
+        if self._latch_file.exists() and self._latch_file not in to_remove:
+            to_remove.append(self._latch_file)
+        for path in to_remove:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError as exc:
+                raise SafetyLatchError(
+                    f"Failed clearing safety latch file {path}: {exc}"
+                ) from exc
 
     @property
     def state(self) -> SafetyState:

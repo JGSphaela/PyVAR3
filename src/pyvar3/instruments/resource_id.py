@@ -1,0 +1,109 @@
+"""Canonical VISA resource naming, alias resolution, and latch/lock keying."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import TYPE_CHECKING
+
+from pyvisa import rname
+
+if TYPE_CHECKING:
+    import pyvisa
+
+_VISA_RESOURCE_CLASSES = frozenset(
+    {"INSTR", "SOCKET", "INTFC", "RAW", "BACKPLANE", "MEMACC", "SERVANT"}
+)
+
+
+def raw_legacy_resource_key(resource: str) -> str:
+    """Return the pre-canonicalization normalized resource key used before v2.0 canonicalization."""
+    stripped = resource.strip()
+    if not stripped:
+        raise ValueError("VISA resource string must be non-empty")
+    return stripped.lower() if stripped.lower().startswith("sim://") else stripped.upper()
+
+
+def _prepare_rname_input(stripped: str) -> str:
+    """Normalize interface prefix and trailing class case for ``pyvisa.rname`` parsing."""
+    parts = stripped.split("::")
+    if not parts:
+        return stripped
+    parts[0] = parts[0].upper()
+    if len(parts) >= 2 and parts[-1].upper() in _VISA_RESOURCE_CLASSES:
+        parts[-1] = parts[-1].upper()
+    return "::".join(parts)
+
+
+def canonicalize_resource_name(resource: str) -> str:
+    """Return a canonical uppercase VISA identity (preserving lowercase ``sim://`` URIs)."""
+    stripped = resource.strip()
+    if not stripped:
+        raise ValueError("VISA resource string must be non-empty")
+    if stripped.lower().startswith("sim://"):
+        return stripped.lower()
+
+    prepared = _prepare_rname_input(stripped)
+    try:
+        canonical = str(rname.to_canonical_name(prepared))
+        return canonical.upper()
+    except rname.InvalidResourceName:
+        return stripped.upper()
+
+
+def resource_digest(key: str) -> str:
+    """Return stable 24-hex-char SHA-256 prefix for a canonical resource key."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+
+def resolve_visa_identity(
+    resource: str,
+    *,
+    resource_manager: pyvisa.ResourceManager | None = None,
+    allow_open_rm: bool = False,
+) -> tuple[str, frozenset[str]]:
+    """Resolve a VISA resource string or alias to ``(canonical_resource, aliases)``."""
+    canonical = canonicalize_resource_name(resource)
+    aliases: set[str] = set()
+    raw_key = raw_legacy_resource_key(resource)
+    if raw_key != canonical:
+        aliases.add(raw_key)
+
+    if not canonical.startswith("sim://"):
+        rm = resource_manager
+        owned_rm: pyvisa.ResourceManager | None = None
+        if rm is None and allow_open_rm:
+            try:
+                import pyvisa as pv
+
+                owned_rm = pv.ResourceManager()
+                rm = owned_rm
+            except Exception:
+                rm = None
+
+        try:
+            if rm is not None:
+                try:
+                    info = rm.resource_info(resource.strip())
+                    rname_val = getattr(info, "resource_name", None)
+                    if isinstance(rname_val, str) and rname_val.strip():
+                        resolved = canonicalize_resource_name(rname_val)
+                        if resolved != canonical:
+                            aliases.add(canonical)
+                        raw_resolved = raw_legacy_resource_key(rname_val)
+                        if raw_resolved != resolved:
+                            aliases.add(raw_resolved)
+                        canonical = resolved
+                    alias_val = getattr(info, "alias", None)
+                    if isinstance(alias_val, str) and alias_val.strip():
+                        aliases.add(alias_val.strip().upper())
+                except Exception:
+                    pass
+        finally:
+            if owned_rm is not None:
+                try:
+                    owned_rm.close()
+                except Exception:
+                    pass
+
+    aliases.discard(canonical)
+    return canonical, frozenset(aliases)

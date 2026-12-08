@@ -91,14 +91,19 @@ _ONE_CHAR_STATUS_TO_FLAGS: dict[str, StatusFlag] = {
     "S": StatusFlag.SEARCH_AUTO_STOPPED,
 }
 
-# Full-token strict regexes (no prefix matching).
-_FMT_3CHAR_RE = re.compile(
-    r"^(?P<status>[NTCVXGSWE])(?P<channel>[A-HVZ])(?P<dtype>[VITZ])"
-    r"(?P<value>[+-]?\d+\.\d+E[+-]\d{2})$"
+# Full-token strict regexes (no prefix matching; E5260-90010 Ed. 4 p. 1-27 exact sign & widths).
+_FLEX_NUM_12 = r"[+-](?:\d\.\d{5}|\d{2}\.\d{4}|\d{3}\.\d{3})E[+-]\d{2}"
+_FLEX_NUM_13 = r"[+-](?:\d\.\d{6}|\d{2}\.\d{5}|\d{3}\.\d{4})E[+-]\d{2}"
+
+_FMT_3CHAR_12_RE = re.compile(
+    rf"^(?P<status>[NTCVXGSWE])(?P<channel>[A-HVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_12})$"
 )
-_FMT_5CHAR_RE = re.compile(
+_FMT_3CHAR_13_RE = re.compile(
+    rf"^(?P<status>[NTCVXGSWE])(?P<channel>[A-HVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_13})$"
+)
+_FMT_5CHAR_13_RE = re.compile(
     r"^(?:(?P<bitmask>\d{3})|(?P<src_marker>(?:00)?[WE]))(?P<channel>[A-HVZ])"
-    r"(?P<dtype>[VvIiTZz])(?P<value>[+-]?\d+\.\d+E[+-]\d{2})$"
+    rf"(?P<dtype>[VvIiTZz])(?P<value>{_FLEX_NUM_13})$"
 )
 
 _SENTINEL_THRESHOLD = 1.99e99
@@ -201,9 +206,11 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
 
     is_5char = fmt in (21, 25)
     if is_5char:
-        match = _FMT_5CHAR_RE.match(token)
-    elif fmt in (1, 5, 11, 15):
-        match = _FMT_3CHAR_RE.match(token)
+        match = _FMT_5CHAR_13_RE.match(token)
+    elif fmt in (1, 5):
+        match = _FMT_3CHAR_12_RE.match(token)
+    elif fmt in (11, 15):
+        match = _FMT_3CHAR_13_RE.match(token)
     else:
         raise ValueError(f"Unsupported FLEX header format FMT {fmt}")
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.metadata
 import io
+import itertools
 import json
+import math
 import os
 import re
 import subprocess
@@ -13,18 +16,27 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
 import pyvar3
 from pyvar3.exceptions import StorageError
-from pyvar3.experiment.compiler import CompiledExperimentPlan, PlanCompiler
-from pyvar3.experiment.plan import ExperimentPlan
-from pyvar3.instruments.capabilities import MainframeInventory
-from pyvar3.instruments.flex_parser import ParsedSweepResult, parse_sweep_response
+from pyvar3.experiment.compiler import CompiledExperimentPlan
+from pyvar3.experiment.plan import (
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import MainframeInventory, SweepMode
+from pyvar3.instruments.flex_parser import (
+    ExpectedSweepSchema,
+    ParsedSweepResult,
+    parse_sweep_response,
+)
 from pyvar3.instruments.safety import ShutdownReport, _fsync_directory
-from pyvar3.storage.dataframe import build_chunk_dataframe
+from pyvar3.storage.dataframe import build_chunk_dataframe_from_spec
 
 
 @dataclass(frozen=True)
@@ -196,35 +208,227 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise StorageError(f"Failed atomic write to {path}: {exc}") from exc
 
 
+def _extract_float_dict(val: Any) -> dict[str, float] | None:
+    if not isinstance(val, dict):
+        return None
+    out: dict[str, float] = {}
+    for k, v in val.items():
+        if (
+            not isinstance(k, str)
+            or not k.strip()
+            or isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(float(v))
+        ):
+            return None
+        out[k] = float(v)
+    return out
+
+
+def _build_fallback_curves(
+    req_plan: dict[str, Any],
+) -> dict[int, tuple[dict[str, float], dict[str, float]]]:
+    const_biases: dict[str, float] = {}
+    raw_const = req_plan.get("constant_biases")
+    if isinstance(raw_const, list):
+        for cb in raw_const:
+            if isinstance(cb, dict) and isinstance(cb.get("role"), str):
+                v = cb.get("voltage_v")
+                if (
+                    not isinstance(v, bool)
+                    and isinstance(v, (int, float))
+                    and math.isfinite(float(v))
+                ):
+                    const_biases[cb["role"].strip()] = float(v)
+
+    outer_roles: list[str] = []
+    outer_lists: list[tuple[float, ...]] = []
+    raw_outer = req_plan.get("outer_axes")
+    if isinstance(raw_outer, list):
+        for ax in raw_outer:
+            if not isinstance(ax, dict) or not isinstance(ax.get("role"), str):
+                return {}
+            try:
+                vals_raw = ax.get("values_v")
+                vals_tuple = (
+                    tuple(float(x) for x in vals_raw) if isinstance(vals_raw, list) else None
+                )
+                vals = OuterVoltageAxis(
+                    role=ax["role"].strip(),
+                    values_v=vals_tuple,
+                    start_v=ax.get("start_v"),
+                    stop_v=ax.get("stop_v"),
+                    steps=ax.get("steps"),
+                ).resolved_values()
+            except Exception:
+                return {}
+            outer_roles.append(ax["role"].strip())
+            outer_lists.append(vals)
+
+    if not outer_roles:
+        return {0: ({}, const_biases)}
+    return {
+        idx: (dict(zip(outer_roles, combo)), dict(const_biases))
+        for idx, combo in enumerate(itertools.product(*outer_lists))
+    }
+
+
+def _build_recovery_spec(
+    manifest: dict[str, Any],
+) -> tuple[
+    str,
+    tuple[float, ...],
+    list[TerminalMapping],
+    ExpectedSweepSchema,
+    dict[int, tuple[dict[str, float], dict[str, float]]],
+]:
+    """Reconstruct recovery schema and inner grid directly from recorded manifest."""
+    req_plan = manifest.get("requested_plan")
+    if not isinstance(req_plan, dict):
+        raise ValueError("manifest missing requested_plan object")
+    eff_raw = manifest.get("effective_plan")
+    eff_plan = eff_raw if isinstance(eff_raw, dict) else {}
+
+    raw_terms = req_plan.get("terminals")
+    if not isinstance(raw_terms, list) or not raw_terms:
+        raise ValueError("requested_plan.terminals must be a non-empty list")
+
+    terminals: list[TerminalMapping] = []
+    for idx, item in enumerate(raw_terms):
+        if not isinstance(item, dict):
+            raise ValueError(f"requested_plan.terminals[{idx}] must be an object")
+        role = item.get("role")
+        slot = item.get("slot")
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError(f"requested_plan.terminals[{idx}].role invalid")
+        if isinstance(slot, bool) or not isinstance(slot, int):
+            raise ValueError(f"requested_plan.terminals[{idx}].slot invalid")
+        meas_i = item.get("measure_current", True)
+        meas_v = item.get("measure_voltage", False)
+        if not isinstance(meas_i, bool) or not isinstance(meas_v, bool):
+            raise ValueError(f"requested_plan.terminals[{idx}] measure flags must be bool")
+        terminals.append(
+            TerminalMapping(
+                role=role.strip(),
+                slot=slot,
+                measure_current=meas_i,
+                measure_voltage=meas_v,
+            )
+        )
+
+    inner = req_plan.get("inner_sweep")
+    if not isinstance(inner, dict):
+        raise ValueError("requested_plan missing inner_sweep object")
+    inner_role_raw = inner.get("role")
+    if not isinstance(inner_role_raw, str) or not inner_role_raw.strip():
+        raise ValueError("requested_plan.inner_sweep.role invalid")
+    inner_role = inner_role_raw.strip()
+
+    start_v = inner.get("start_v")
+    stop_v = inner.get("stop_v")
+    steps = inner.get("steps")
+    if (
+        isinstance(start_v, bool)
+        or not isinstance(start_v, (int, float))
+        or not math.isfinite(float(start_v))
+    ):
+        raise ValueError(f"requested_plan.inner_sweep.start_v invalid: {start_v!r}")
+    if (
+        isinstance(stop_v, bool)
+        or not isinstance(stop_v, (int, float))
+        or not math.isfinite(float(stop_v))
+    ):
+        raise ValueError(f"requested_plan.inner_sweep.stop_v invalid: {stop_v!r}")
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError(f"requested_plan.inner_sweep.steps invalid: {steps!r}")
+
+    mode_raw = inner.get("mode", int(SweepMode.LINEAR_SINGLE))
+    if isinstance(mode_raw, bool) or not isinstance(mode_raw, int):
+        raise ValueError(f"requested_plan.inner_sweep.mode invalid: {mode_raw!r}")
+    mode = SweepMode(mode_raw)
+
+    inner_grid = InnerSweepAxis(
+        role=inner_role,
+        start_v=float(start_v),
+        stop_v=float(stop_v),
+        steps=steps,
+        mode=mode,
+    ).grid()
+
+    acq = req_plan.get("acquisition")
+    acq_dict = acq if isinstance(acq, dict) else {}
+    timestamps_enabled = bool(acq_dict.get("timestamps_enabled", False))
+
+    fmt = eff_plan.get("fmt")
+    if isinstance(fmt, bool) or not isinstance(fmt, int):
+        acq_fmt = acq_dict.get("output_format")
+        if not isinstance(acq_fmt, bool) and isinstance(acq_fmt, int):
+            fmt = acq_fmt
+        else:
+            family_str = eff_plan.get("instrument_family") or req_plan.get("instrument_family")
+            fmt = 21 if family_str == "E5270B" else 11
+
+    fmt_mode = eff_plan.get("fmt_mode", 1)
+    if isinstance(fmt_mode, bool) or not isinstance(fmt_mode, int):
+        fmt_mode = 1
+
+    meas_terms = [t for t in terminals if t.measure_current or t.measure_voltage]
+    if not meas_terms:
+        raise ValueError("requested_plan has no measured terminals")
+    mm_channels = tuple(t.slot for t in meas_terms)
+    measured_types: dict[int, Literal["I", "V"]] = {
+        t.slot: ("V" if t.measure_voltage else "I") for t in meas_terms
+    }
+    role_to_slot = {t.role: t.slot for t in terminals}
+    source_channel = role_to_slot.get(inner_role) if fmt_mode == 1 else None
+    schema = ExpectedSweepSchema(
+        fmt=fmt,
+        fmt_mode=fmt_mode,
+        measured_channels=mm_channels,
+        measured_types=measured_types,
+        source_channel=source_channel,
+        source_type="V",
+        sweep_mode=mode,
+        steps=steps,
+        timestamps_enabled=timestamps_enabled,
+    )
+    fallback_curves = _build_fallback_curves(req_plan)
+    return inner_role, inner_grid, meas_terms, schema, fallback_curves
+
+
 def _rebuild_dataframe_from_raw(
     manifest: dict[str, Any],
     verified_raw_records: list[tuple[dict[str, Any], Path]],
 ) -> tuple[pd.DataFrame | None, list[str]]:
-    """Reconstruct committed rows from verified raw chunk payloads + manifest."""
-    req_plan = manifest.get("requested_plan")
-    inv_dict = manifest.get("inventory")
-    if not isinstance(req_plan, dict) or not isinstance(inv_dict, dict):
-        return None, [
-            "Cannot rebuild from raw chunks: manifest missing requested_plan or inventory"
-        ]
+    """Reconstruct committed rows directly from verified raw chunk payloads + manifest."""
     try:
-        plan = ExperimentPlan.from_dict(req_plan)
-        inventory = MainframeInventory.from_dict(inv_dict)
-        compiled = PlanCompiler.compile(plan, inventory)
+        inner_role, inner_grid, meas_terms, schema, fallback_curves = _build_recovery_spec(
+            manifest
+        )
     except Exception as exc:
-        return None, [f"Cannot rebuild from raw chunks: failed recompiling plan ({exc})"]
+        return None, [f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"]
 
     frames: list[pd.DataFrame] = []
     rebuild_errors: list[str] = []
-    schema = compiled.execution_config.expected_schema
-    curve_by_id = {c.curve_index: c for c in compiled.curves}
     for rec, raw_file in verified_raw_records:
         cid = int(rec["chunk_id"])
-        curve = curve_by_id.get(cid)
-        if curve is None:
-            rebuild_errors.append(f"Missing compiled curve for committed chunk {cid}")
+        outer_coords = _extract_float_dict(rec.get("outer_coords"))
+        constant_biases = _extract_float_dict(rec.get("constant_biases"))
+        if outer_coords is None or constant_biases is None:
+            fb = fallback_curves.get(cid)
+            if fb is None:
+                rebuild_errors.append(f"Missing curve coordinates for committed chunk {cid}")
+                continue
+            if outer_coords is None:
+                outer_coords = fb[0]
+            if constant_biases is None:
+                constant_biases = fb[1]
+
+        try:
+            raw_text = raw_file.read_text(encoding="utf-8")
+        except Exception as exc:
+            rebuild_errors.append(f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}")
             continue
-        raw_text = raw_file.read_text(encoding="utf-8")
         parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
 
         journal_complete = rec.get("is_complete")
@@ -245,16 +449,29 @@ def _rebuild_dataframe_from_raw(
                 "contradicting journal is_complete=True"
             )
 
-        df_chunk = build_chunk_dataframe(
-            cid,
-            curve,
-            compiled,
-            parsed,
-            monotonic_s=float(rec.get("monotonic_s", 0.0)),
+        mono_raw = rec.get("monotonic_s", 0.0)
+        mono_s = (
+            float(mono_raw)
+            if not isinstance(mono_raw, bool)
+            and isinstance(mono_raw, (int, float))
+            and math.isfinite(float(mono_raw))
+            else 0.0
+        )
+
+        df_chunk = build_chunk_dataframe_from_spec(
+            chunk_id=cid,
+            inner_role=inner_role,
+            inner_grid=inner_grid,
+            meas_terms=meas_terms,
+            timestamps_enabled=schema.timestamps_enabled,
+            outer_coords=outer_coords,
+            constant_biases=constant_biases,
+            parsed=parsed,
+            monotonic_s=mono_s,
             timestamp_utc=str(rec.get("completed_utc") or ""),
         )
         row_cap = rec.get("row_count")
-        if isinstance(row_cap, int):
+        if not isinstance(row_cap, bool) and isinstance(row_cap, int):
             if len(df_chunk) > row_cap:
                 df_chunk = df_chunk.iloc[:row_cap].copy()
             elif len(df_chunk) != row_cap:
@@ -522,18 +739,31 @@ class RunStore:
         integrity_errors: list[str] = []
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise StorageError(
+                    f"Invalid manifest.json root type in {rdir}: {type(manifest).__name__}"
+                )
+        except StorageError:
+            raise
         except Exception as exc:
             raise StorageError(f"Corrupt manifest.json in {rdir}: {exc}") from exc
 
         status: dict[str, Any] = {}
         if status_path.is_file():
             try:
-                status = json.loads(status_path.read_text(encoding="utf-8"))
+                loaded_status = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_status, dict):
+                    status = loaded_status
+                else:
+                    integrity_errors.append(
+                        f"Invalid status.json root type: {type(loaded_status).__name__}"
+                    )
             except Exception as exc:
                 integrity_errors.append(f"Corrupt status.json: {exc}")
         else:
             integrity_errors.append("Missing status.json checkpoint")
 
+        rdir_resolved = rdir.resolve()
         committed_records: list[dict[str, Any]] = []
         verified_raw_records: list[tuple[dict[str, Any], Path]] = []
         seen_ids: set[int] = set()
@@ -561,16 +791,53 @@ class RunStore:
                     continue
 
                 cid = rec.get("chunk_id")
-                if not isinstance(cid, int):
-                    integrity_errors.append(f"Invalid chunk_id in JSONL line {idx + 1}")
+                if isinstance(cid, bool) or not isinstance(cid, int) or cid < 0:
+                    integrity_errors.append(f"Invalid chunk_id in JSONL line {idx + 1}: {cid!r}")
                     continue
                 if cid in seen_ids:
                     integrity_errors.append(f"Duplicate committed chunk_id {cid}")
                     continue
+
+                raw_rel = rec.get("raw_file")
+                if (
+                    not isinstance(raw_rel, str)
+                    or not raw_rel.strip()
+                    or raw_rel.startswith(("/", "\\"))
+                    or Path(raw_rel).is_absolute()
+                    or ".." in raw_rel.replace("\\", "/").split("/")
+                ):
+                    integrity_errors.append(
+                        f"Invalid raw_file in JSONL line {idx + 1}: {raw_rel!r}"
+                    )
+                    continue
+                raw_file = rdir / raw_rel
+                raw_resolved = raw_file.resolve()
+                if rdir_resolved not in raw_resolved.parents:
+                    integrity_errors.append(
+                        f"raw_file escapes RunStore directory in JSONL line {idx + 1}: {raw_rel!r}"
+                    )
+                    continue
+
+                row_count = rec.get("row_count", 0)
+                if (
+                    isinstance(row_count, bool)
+                    or not isinstance(row_count, int)
+                    or row_count < 0
+                ):
+                    integrity_errors.append(
+                        f"Invalid row_count in JSONL line {idx + 1}: {row_count!r}"
+                    )
+                    continue
+
+                if "is_complete" in rec and not isinstance(rec["is_complete"], bool):
+                    integrity_errors.append(
+                        f"Invalid is_complete in JSONL line {idx + 1}: {rec['is_complete']!r}"
+                    )
+                    continue
+                is_complete = bool(rec.get("is_complete", False))
+
                 seen_ids.add(cid)
 
-                raw_rel = rec.get("raw_file", "")
-                raw_file = rdir / raw_rel
                 raw_verified = False
                 if not raw_file.is_file():
                     integrity_errors.append(f"Missing raw chunk file {raw_rel}")
@@ -585,12 +852,12 @@ class RunStore:
                     else:
                         raw_verified = True
 
-                if not rec.get("is_complete", False):
+                if not is_complete:
                     integrity_errors.append(
                         f"Chunk {cid} marked incomplete ({rec.get('incomplete_reason')})"
                     )
 
-                expected_csv_rows += int(rec.get("row_count", 0))
+                expected_csv_rows += row_count
                 committed_records.append(rec)
                 if raw_verified:
                     verified_raw_records.append((rec, raw_file))
@@ -602,6 +869,14 @@ class RunStore:
         if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
             raw_csv_bytes = data_csv_path.read_bytes()
             raw_csv_line_bytes = raw_csv_bytes.splitlines(keepends=True)
+            header_cols = (
+                next(csv.reader([raw_csv_line_bytes[0].decode("utf-8", errors="replace")]), [])
+                if raw_csv_line_bytes
+                else []
+            )
+            status_dtypes: dict[str, Any] = {
+                col: str for col in header_cols if col.startswith("status_")
+            }
             actual_data_lines = max(0, len(raw_csv_line_bytes) - 1)
             if actual_data_lines != expected_csv_rows:
                 integrity_errors.append(
@@ -641,7 +916,7 @@ class RunStore:
                     "utf-8", errors="replace"
                 )
                 try:
-                    prefix_df = pd.read_csv(io.StringIO(prefix_text))
+                    prefix_df = pd.read_csv(io.StringIO(prefix_text), dtype=status_dtypes)
                     if len(prefix_df) == expected_csv_rows:
                         df = prefix_df
                         csv_prefix_ok = True
@@ -655,7 +930,7 @@ class RunStore:
             elif expected_csv_rows == 0 and raw_csv_line_bytes:
                 try:
                     header_text = raw_csv_line_bytes[0].decode("utf-8", errors="replace")
-                    df = pd.read_csv(io.StringIO(header_text))
+                    df = pd.read_csv(io.StringIO(header_text), dtype=status_dtypes)
                     csv_prefix_ok = True
                 except Exception as exc:
                     integrity_errors.append(f"Failed reading data.csv header: {exc}")
@@ -674,8 +949,13 @@ class RunStore:
                     "verified raw chunk file(s)"
                 )
 
-        expected_total = manifest.get("effective_plan", {}).get("total_curves")
-        if isinstance(expected_total, int) and len(committed_records) != expected_total:
+        eff_plan = manifest.get("effective_plan")
+        expected_total = eff_plan.get("total_curves") if isinstance(eff_plan, dict) else None
+        if (
+            not isinstance(expected_total, bool)
+            and isinstance(expected_total, int)
+            and len(committed_records) != expected_total
+        ):
             integrity_errors.append(
                 f"Incomplete run: {len(committed_records)}/{expected_total} chunks committed"
             )

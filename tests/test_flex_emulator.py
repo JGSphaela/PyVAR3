@@ -218,3 +218,68 @@ def test_emulator_enforces_e5270b_limits_and_comma_terminator_for_fmt25():
     parsed = parse_sweep_response(raw, schema25, expected_nub=nub)
     assert parsed.is_complete is True
     assert len(parsed.points) == 3
+
+
+def test_emulator_power_compliance_auto_aborts_even_with_wm_disabled():
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=10.0),
+    )
+    emu.handle_write("FMT 21,1")
+    emu.handle_write("MM 16,4,5")
+    emu.handle_write("WM 1,1")  # Auto-abort explicitly disabled
+    emu.handle_write("CN 4,5")
+    emu.handle_write("DV 5,0,0.0,0.1")
+    # 20 mA Icomp + 2.0 W Pcomp: hits 20 mA compliance at 0.25 V (< 2 W), must auto-abort anyway!
+    emu.handle_write("WV 4,1,0,0.0,1.0,5,0.02,2.0")
+    emu.handle_write("XE")
+
+    assert 227 in _check_no_err(emu)
+    raw = emu.handle_read()
+    schema = ExpectedSweepSchema(
+        fmt=21,
+        fmt_mode=1,
+        measured_channels=(4, 5),
+        measured_types={4: "I", 5: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=5,
+    )
+    parsed = parse_sweep_response(raw, schema)
+    assert parsed.is_complete is False
+    assert parsed.incomplete_reason == "auto_aborted_sentinel"
+
+
+def test_emulator_table_4_6_dv_wv_icomp_range_distinction():
+    from dataclasses import replace
+
+    from pyvar3.instruments.capabilities import (
+        SMUModuleType,
+        build_slot_capability,
+        default_lab_e5270b_inventory,
+    )
+
+    # E5287A at 1 V on 100 V range (code 14) allows up to 100 mA.
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    emu.handle_write("CN 4")
+    emu.handle_write("DV 4,14,1.0,0.05")
+    assert _check_no_err(emu) == []
+    emu.handle_write("WV 4,1,14,0.0,1.0,3,0.1")
+    assert _check_no_err(emu) == []
+    emu.handle_write("WV 4,1,14,0.0,1.0,3,0.101")
+    assert 123 in _check_no_err(emu)
+
+    # E5280B at 1 V on 100 V range (code 14) caps at 125 mA per Table 4-6.
+    inv_hpsmu = default_lab_e5270b_inventory()
+    slots = dict(inv_hpsmu.slots)
+    slots[4] = build_slot_capability(4, SMUModuleType.E5280B, revision="1")
+    inv_hpsmu = replace(inv_hpsmu, slots=slots, raw_unt=inv_hpsmu.format_unt(mode=1))
+    emu_hpsmu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=inv_hpsmu)
+    emu_hpsmu.handle_write("CN 4")
+    emu_hpsmu.handle_write("DV 4,14,1.0,0.2")
+    assert 123 in _check_no_err(emu_hpsmu)
+    emu_hpsmu.handle_write("WV 4,1,14,0.0,1.0,3,0.2")
+    assert 123 in _check_no_err(emu_hpsmu)
+    emu_hpsmu.handle_write("WV 4,1,14,0.0,1.0,3,0.125")
+    assert _check_no_err(emu_hpsmu) == []

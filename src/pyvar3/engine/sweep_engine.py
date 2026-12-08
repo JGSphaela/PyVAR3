@@ -46,9 +46,8 @@ def _validate_inventory_match(
     if expected.model and live.model.upper() != expected.model.upper():
         mismatches.append(f"model live={live.model!r} != expected={expected.model!r}")
     if (
-        expected.verified_via_discovery
-        and live.verified_via_discovery
-        and expected.raw_idn
+        expected.raw_idn.strip()
+        and live.raw_idn.strip()
         and live.raw_idn.strip() != expected.raw_idn.strip()
     ):
         mismatches.append(f"*IDN? live={live.raw_idn!r} != expected={expected.raw_idn!r}")
@@ -144,101 +143,116 @@ class SweepEngine:
                         aborted_flag = True
                         abort_mode = token.mode.value
                     else:
-                        self.backend.configure_sweep(compiled.execution_config)
+                        self.backend.configure_sweep(
+                            compiled.execution_config, cancel_token=token
+                        )
 
-                        for curve in compiled.curves:
-                            if token.mode != CancelMode.NONE:
-                                aborted_flag = True
-                                abort_mode = token.mode.value
-                                break
+                        if token.mode != CancelMode.NONE:
+                            aborted_flag = True
+                            abort_mode = token.mode.value
+                        else:
+                            for curve in compiled.curves:
+                                if token.mode != CancelMode.NONE:
+                                    aborted_flag = True
+                                    abort_mode = token.mode.value
+                                    break
 
-                            curve_start_utc = datetime.now(timezone.utc).isoformat()
-                            self.backend.set_constant_biases(curve.bias_commands)
-                            if token.mode != CancelMode.NONE:
-                                aborted_flag = True
-                                abort_mode = token.mode.value
-                                break
-
-                            outcome = self.backend.execute_inner_sweep(
-                                compiled.execution_config.expected_schema,
-                                cancel_token=token,
-                                on_xe_in_flight=on_xe_in_flight,
-                            )
-                            done_monotonic = time.monotonic() - run_t0
-                            done_utc = datetime.now(timezone.utc).isoformat()
-
-                            df = build_chunk_dataframe(
-                                curve.curve_index,
-                                curve,
-                                compiled,
-                                outcome.parsed,
-                                monotonic_s=done_monotonic,
-                                timestamp_utc=done_utc,
-                            )
-                            chunk = SweepChunk(
-                                chunk_id=curve.curve_index,
-                                outer_coords=dict(curve.outer_coords),
-                                constant_biases=dict(curve.constant_biases),
-                                parsed=outcome.parsed,
-                                dataframe=df,
-                                started_utc=curve_start_utc,
-                                completed_utc=done_utc,
-                                monotonic_s=done_monotonic,
-                            )
-
-                            # Durability FIRST: commit chunk to RunStore before UI/plot callbacks.
-                            if outcome.parsed.total_tokens_parsed > 0 or outcome.parsed.anomalies:
-                                receipt = store.commit_chunk(chunk)
-                                if receipt.is_complete:
-                                    completed_chunks += 1
-                                else:
-                                    incomplete_chunks += 1
-
-                            # Observer errors must never block cleanup or corrupt RunStore.
-                            if on_chunk is not None:
-                                try:
-                                    on_chunk(chunk)
-                                except Exception as cb_exc:
-                                    err_msg = (
-                                        f"on_chunk error (chunk {curve.curve_index}): {cb_exc}"
-                                    )
-                                    observer_errors.append(err_msg)
-                                    logger.exception(
-                                        "Observer on_chunk failed on chunk %s", curve.curve_index
-                                    )
-
-                            if on_progress is not None:
-                                try:
-                                    on_progress(
-                                        curve.curve_index + 1,
-                                        compiled.total_curves,
-                                        done_monotonic,
-                                    )
-                                except Exception as pg_exc:
-                                    observer_errors.append(f"on_progress error: {pg_exc}")
-                                    logger.exception("Observer on_progress failed")
-
-                            if outcome.aborted_by_user:
-                                aborted_flag = True
-                                abort_mode = (
-                                    token.mode.value
-                                    if token.mode != CancelMode.NONE
-                                    else CancelMode.ACTIVE_ABORT.value
+                                curve_start_utc = datetime.now(timezone.utc).isoformat()
+                                self.backend.set_constant_biases(
+                                    curve.bias_commands, cancel_token=token
                                 )
-                                last_sweep_interrupted = outcome.sweep_interrupted
-                                last_salvaged_points = outcome.salvaged_points
-                                last_expected_points = outcome.expected_points
-                                last_abort_readback_ok = outcome.abort_readback_ok
-                                last_abort_readback_error = outcome.abort_readback_error
-                                break
-                            if outcome.auto_aborted_by_instrument or not outcome.parsed.is_complete:
-                                aborted_flag = True
-                                abort_mode = outcome.parsed.incomplete_reason or "INCOMPLETE_CHUNK"
-                                last_auto_aborted_by_instrument = (
+                                if token.mode != CancelMode.NONE:
+                                    aborted_flag = True
+                                    abort_mode = token.mode.value
+                                    break
+
+                                outcome = self.backend.execute_inner_sweep(
+                                    compiled.execution_config.expected_schema,
+                                    cancel_token=token,
+                                    on_xe_in_flight=on_xe_in_flight,
+                                )
+                                done_monotonic = time.monotonic() - run_t0
+                                done_utc = datetime.now(timezone.utc).isoformat()
+
+                                df = build_chunk_dataframe(
+                                    curve.curve_index,
+                                    curve,
+                                    compiled,
+                                    outcome.parsed,
+                                    monotonic_s=done_monotonic,
+                                    timestamp_utc=done_utc,
+                                )
+                                chunk = SweepChunk(
+                                    chunk_id=curve.curve_index,
+                                    outer_coords=dict(curve.outer_coords),
+                                    constant_biases=dict(curve.constant_biases),
+                                    parsed=outcome.parsed,
+                                    dataframe=df,
+                                    started_utc=curve_start_utc,
+                                    completed_utc=done_utc,
+                                    monotonic_s=done_monotonic,
+                                )
+
+                                # Durability FIRST: commit chunk before callbacks.
+                                parsed_ok = outcome.parsed
+                                if parsed_ok.total_tokens_parsed > 0 or parsed_ok.anomalies:
+                                    receipt = store.commit_chunk(chunk)
+                                    if receipt.is_complete:
+                                        completed_chunks += 1
+                                    else:
+                                        incomplete_chunks += 1
+
+                                # Observer errors must never block cleanup or corrupt RunStore.
+                                if on_chunk is not None:
+                                    try:
+                                        on_chunk(chunk)
+                                    except Exception as cb_exc:
+                                        err_msg = (
+                                            f"on_chunk error (chunk {curve.curve_index}): {cb_exc}"
+                                        )
+                                        observer_errors.append(err_msg)
+                                        logger.exception(
+                                            "Observer on_chunk failed on chunk %s",
+                                            curve.curve_index,
+                                        )
+
+                                if on_progress is not None:
+                                    try:
+                                        on_progress(
+                                            curve.curve_index + 1,
+                                            compiled.total_curves,
+                                            done_monotonic,
+                                        )
+                                    except Exception as pg_exc:
+                                        observer_errors.append(f"on_progress error: {pg_exc}")
+                                        logger.exception("Observer on_progress failed")
+
+                                if outcome.aborted_by_user:
+                                    aborted_flag = True
+                                    abort_mode = (
+                                        token.mode.value
+                                        if token.mode != CancelMode.NONE
+                                        else CancelMode.ACTIVE_ABORT.value
+                                    )
+                                    last_sweep_interrupted = outcome.sweep_interrupted
+                                    last_salvaged_points = outcome.salvaged_points
+                                    last_expected_points = outcome.expected_points
+                                    last_abort_readback_ok = outcome.abort_readback_ok
+                                    last_abort_readback_error = outcome.abort_readback_error
+                                    break
+                                if (
                                     outcome.auto_aborted_by_instrument
-                                )
-                                last_instrument_errors = outcome.instrument_errors
-                                break
+                                    or not outcome.parsed.is_complete
+                                ):
+                                    aborted_flag = True
+                                    abort_mode = (
+                                        outcome.parsed.incomplete_reason or "INCOMPLETE_CHUNK"
+                                    )
+                                    last_auto_aborted_by_instrument = (
+                                        outcome.auto_aborted_by_instrument
+                                    )
+                                    last_instrument_errors = outcome.instrument_errors
+                                    break
 
                         if token.mode != CancelMode.NONE and not aborted_flag:
                             aborted_flag = True

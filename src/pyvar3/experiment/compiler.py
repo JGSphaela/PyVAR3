@@ -17,6 +17,7 @@ from pyvar3.instruments.capabilities import (
     ADCType,
     InstrumentFamily,
     MainframeInventory,
+    SMUModuleType,
     SMUSlotCapability,
     max_sweep_steps_for_family,
 )
@@ -617,16 +618,24 @@ class PlanCompiler:
                             limit_desc = f"with Pcomp={float(pcomp):g} W"
                         else:
                             range_floor_v = (
-                                VOLTAGE_RANGE_FULLSCALE_V.get(src_rng, 0.0)
+                                VOLTAGE_RANGE_FULLSCALE_V.get(src_rng)
                                 if src_rng > 0
-                                else 0.0
+                                else None
                             )
-                            effective_v = max(peak_v, range_floor_v)
-                            hw_max_i = cap.max_icomp_for_voltage(effective_v)
+                            hw_max_i = cap.max_icomp_for_voltage(
+                                peak_v, output_range_v=range_floor_v
+                            )
+                            is_hpsmu = cap.module_type in (
+                                SMUModuleType.E5280B,
+                                SMUModuleType.B1510A,
+                            )
                             limit_desc = (
-                                f"at limited-auto range floor {range_floor_v} V "
-                                f"(peak {peak_v} V)"
-                                if range_floor_v > peak_v
+                                f"at limited-auto range floor {range_floor_v} V (peak {peak_v} V)"
+                                if (
+                                    is_hpsmu
+                                    and range_floor_v is not None
+                                    and range_floor_v > peak_v
+                                )
                                 else f"at {peak_v} V"
                             )
                         if effective_icomp > hw_max_i:

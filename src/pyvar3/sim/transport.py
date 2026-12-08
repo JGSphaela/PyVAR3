@@ -32,6 +32,9 @@ class VisaTransport(Protocol):
     def read(self) -> str:
         ...
 
+    def read_raw(self) -> bytes:
+        ...
+
     def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
         ...
 
@@ -135,6 +138,9 @@ class MockVisaTransport:
             resp = resp + self.faults.append_garbage_to_response
         self.history.append(("READ", resp))
         return resp
+
+    def read_raw(self) -> bytes:
+        return self.read().encode("ascii")
 
     def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
         self._ensure_open()

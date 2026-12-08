@@ -64,6 +64,7 @@ class B1500Backend(SMUInstrumentBackend):
         raw_unt, slots, verified = self._resolve_slots_via_unt(
             asu_slots=asu_slots,
             manual_slots=manual_slots,
+            expected_slots=10,
         )
 
         inv = MainframeInventory(

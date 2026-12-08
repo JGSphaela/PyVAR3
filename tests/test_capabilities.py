@@ -41,17 +41,25 @@ def test_e5281b_vs_e5287a_range_and_asu_asymmetry():
 
 def test_icomp_voltage_derating_table_4_6():
     mpsmu = build_slot_capability(1, SMUModuleType.E5281B)
+    hrsmu = build_slot_capability(4, SMUModuleType.E5287A)
     assert mpsmu.max_icomp_for_voltage(5.0) == pytest.approx(0.1)
     assert mpsmu.max_icomp_for_voltage(20.0) == pytest.approx(0.1)
     assert mpsmu.max_icomp_for_voltage(25.0) == pytest.approx(0.05)
     assert mpsmu.max_icomp_for_voltage(40.0) == pytest.approx(0.05)
     assert mpsmu.max_icomp_for_voltage(100.0) == pytest.approx(0.02)
+    # 100 V MPSMU/HRSMU derate by actual voltage regardless of output_range_v.
+    assert mpsmu.max_icomp_for_voltage(1.0, output_range_v=100.0) == pytest.approx(0.1)
+    assert hrsmu.max_icomp_for_voltage(25.0, output_range_v=100.0) == pytest.approx(0.05)
     with pytest.raises(ValueError, match="exceeds"):
         mpsmu.max_icomp_for_voltage(105.0)
 
     hpsmu = build_slot_capability(4, SMUModuleType.E5280B)
+    b1510a = build_slot_capability(2, SMUModuleType.B1510A)
     assert hpsmu.max_icomp_for_voltage(20.0) == pytest.approx(1.0)
     assert hpsmu.max_icomp_for_voltage(150.0) == pytest.approx(0.05)
+    # 200 V HPSMU derates by output_range_v when higher than actual voltage.
+    assert hpsmu.max_icomp_for_voltage(1.0, output_range_v=100.0) == pytest.approx(0.125)
+    assert b1510a.max_icomp_for_voltage(1.0, output_range_v=200.0) == pytest.approx(0.05)
 
 
 def test_parse_unt_mode_1_with_mixed_modules_and_empty_slots():
@@ -80,6 +88,10 @@ def test_parse_unt_rejects_asu_on_mpsmu_and_malformed_strings():
         parse_unt_response("", mode=1)
     with pytest.raises(ValueError, match="Unrecognized SMU model"):
         parse_unt_response("UNKNOWN_SMU,1", mode=0)
+    with pytest.raises(ValueError, match="expected 8"):
+        parse_unt_response("E5270B,0;E5281B,0;0,0", mode=1, expected_slots=8)
+    with pytest.raises(ValueError, match="expected 10"):
+        parse_unt_response("B1500A,0;" + ";".join(["0,0"] * 8), mode=1, expected_slots=10)
 
 
 def test_inventory_round_trip():
@@ -89,3 +101,25 @@ def test_inventory_round_trip():
     assert reloaded.slots[1].module_type == SMUModuleType.E5281B
     assert reloaded.slots[4].has_verified_asu is True
     assert reloaded.slots[5].has_verified_asu is False
+
+    from pyvar3.instruments.capabilities import default_b1500_inventory
+
+    b1500_unt = default_b1500_inventory().format_unt(mode=1)
+    assert len(b1500_unt.split(";")) == 11
+
+
+def test_inventory_and_slot_reject_non_bool_security_flags():
+    for bad_flag in ("false", "true", 1, 0):
+        with pytest.raises(ValueError, match="has_verified_asu must be a bool"):
+            build_slot_capability(4, SMUModuleType.E5287A, has_verified_asu=bad_flag)  # type: ignore[arg-type]
+
+        inv_d = default_lab_e5270b_inventory().to_dict()
+        inv_d["slots"]["4"]["has_verified_asu"] = bad_flag
+        with pytest.raises(ValueError, match="has_verified_asu must be a bool"):
+            MainframeInventory.from_dict(inv_d)
+
+        for top_key in ("verified_via_discovery", "supports_lop_query", "supports_wz_query"):
+            inv_top = default_lab_e5270b_inventory().to_dict()
+            inv_top[top_key] = bad_flag
+            with pytest.raises(ValueError, match=f"{top_key} must be a bool"):
+                MainframeInventory.from_dict(inv_top)

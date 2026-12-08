@@ -584,11 +584,8 @@ class FlexInstrumentEmulator:
                 self.interlock_tripped_bit = True
                 self._push_error(202)
                 return
-            range_floor_v = (
-                VOLTAGE_RANGE_FULLSCALE_V.get(v_range, 0.0) if v_range > 0 else 0.0
-            )
-            eff_v = max(abs(voltage), range_floor_v)
-            if abs(icomp) > cap.max_icomp_for_voltage(eff_v):
+            range_floor_v = VOLTAGE_RANGE_FULLSCALE_V.get(v_range) if v_range > 0 else None
+            if abs(icomp) > cap.max_icomp_for_voltage(abs(voltage), output_range_v=range_floor_v):
                 self._push_error(123)
                 return
             self.forced_voltages[ch] = voltage
@@ -622,11 +619,8 @@ class FlexInstrumentEmulator:
                     return
                 hw_max_i = cap.max_icomp_for_voltage(0.0)
             else:
-                range_floor_v = (
-                    VOLTAGE_RANGE_FULLSCALE_V.get(v_range, 0.0) if v_range > 0 else 0.0
-                )
-                eff_v = max(peak_v, range_floor_v)
-                hw_max_i = cap.max_icomp_for_voltage(eff_v)
+                range_floor_v = VOLTAGE_RANGE_FULLSCALE_V.get(v_range) if v_range > 0 else None
+                hw_max_i = cap.max_icomp_for_voltage(peak_v, output_range_v=range_floor_v)
             if abs(icomp) > hw_max_i:
                 self._push_error(123)
                 return
@@ -842,7 +836,10 @@ class FlexInstrumentEmulator:
                 if power > cfg.pcomp_w:
                     pcomp_hit = True
 
-            auto_aborted = (self.wm_abort == 2 and (any_comp or any_overrange)) or pcomp_hit
+            auto_aborted = (
+                ((self.wm_abort == 2 or cfg.pcomp_w is not None) and (any_comp or any_overrange))
+                or pcomp_hit
+            )
             is_last = (idx == len(grid) - 1) or auto_aborted
 
             t_step += 0.002

@@ -175,3 +175,34 @@ def test_fmt_5_15_25_terminal_comma_and_strict_interior_empty_fields():
     # Non-comma-terminated formats (e.g. FMT 21) STILL reject trailing commas.
     res21_trailing = parse_sweep_response(raw25, _schema(fmt=21, steps=1), expected_nub=3)
     assert res21_trailing.is_complete is False
+
+
+def test_strict_flex_numeric_sign_and_fixed_width():
+    from pyvar3.exceptions import ProtocolError
+
+    # Valid 12-char layouts (FMT 1/5): sn.nnnnn, snn.nnnn, snnn.nnn
+    for tok in ("NAI+1.23456E-06", "NAI-12.3456E+00", "VAI+199.999E+99"):
+        assert decode_token(tok, fmt=1).raw_token == tok
+        assert decode_token(tok, fmt=5).raw_token == tok
+
+    # Valid 13-char layouts (FMT 11/15/21/25): sn.nnnnnn, snn.nnnnn, snnn.nnnn
+    for tok in ("NAI+1.234567E-06", "NAI-12.34567E+00", "VAI+199.9999E+99"):
+        assert decode_token(tok, fmt=11).raw_token == tok
+        assert decode_token(tok, fmt=15).raw_token == tok
+    for tok in ("000AI+1.234567E-06", "000AI-12.34567E+00", "001AI+199.9999E+99"):
+        assert decode_token(tok, fmt=21).raw_token == tok
+        assert decode_token(tok, fmt=25).raw_token == tok
+
+    # Missing leading sign, short mantissa, and mismatched FMT 12/13 width MUST fail closed.
+    bad_cases = [
+        ("000AI1.234567E-06", 21),
+        ("NAI1.23456E-06", 1),
+        ("NAI1.234567E-06", 11),
+        ("000AI+1.0E-06", 21),
+        ("NAI+1.23456E-06", 11),
+        ("NAI+1.234567E-06", 1),
+        ("000AI+1234.567E+00", 21),
+    ]
+    for bad_tok, fmt in bad_cases:
+        with pytest.raises(ProtocolError, match="Malformed FLEX token"):
+            decode_token(bad_tok, fmt=fmt)

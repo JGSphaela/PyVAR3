@@ -1684,3 +1684,382 @@ def test_safety_latch_fsyncs_parent_directory_on_posix(monkeypatch, tmp_path):
         )
     )
     assert len(fsynced_dirs) >= 2
+
+
+def test_cancellation_during_configure_sweep_biases_and_tsr_halts_before_cn_wv_xe(tmp_path):
+    from pyvar3.experiment.compiler import PlanCompiler
+
+    # (a) Cancellation arriving during RI inside configure_sweep skips CN/WV/DV/XE.
+    emu_ri = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_ri = MockVisaTransport(emu_ri)
+    tok_ri = CancellationToken()
+    orig_write_ri = tr_ri.write
+
+    def _cancel_on_ri(cmd: str) -> None:
+        orig_write_ri(cmd)
+        if cmd.strip().upper().startswith("RI "):
+            tok_ri.request_active_abort("cancel during RI setup")
+
+    tr_ri.write = _cancel_on_ri  # type: ignore[method-assign]
+    b_ri = E5270BBackend("MOCK::CANCEL_RI", transport_factory=lambda _r, _t: tr_ri)
+    with pytest.raises(MeasurementAbortedError) as exc_ri:
+        SweepEngine(b_ri).run(_resistor_plan(), tmp_path / "cancel_ri", cancel_token=tok_ri)
+    assert exc_ri.value.shutdown_report is not None
+    assert exc_ri.value.shutdown_report.confirmed_safe is True
+    assert exc_ri.value.shutdown_report.reason == "never_energized"
+    writes_ri = [cmd for op, cmd in tr_ri.history if op == "WRITE"]
+    assert not any(c.startswith(("CN", "WV", "DV", "XE")) for c in writes_ri)
+
+    # (b) Cancellation arriving during CN inside configure_sweep skips WV/DV/XE and runs shutdown.
+    emu_cn = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_cn = MockVisaTransport(emu_cn)
+    tok_cn = CancellationToken()
+    orig_write_cn = tr_cn.write
+
+    def _cancel_on_cn(cmd: str) -> None:
+        orig_write_cn(cmd)
+        if cmd.strip().upper().startswith("CN"):
+            tok_cn.request_active_abort("cancel during CN")
+
+    tr_cn.write = _cancel_on_cn  # type: ignore[method-assign]
+    b_cn = E5270BBackend("MOCK::CANCEL_CN", transport_factory=lambda _r, _t: tr_cn)
+    with pytest.raises(MeasurementAbortedError) as exc_cn:
+        SweepEngine(b_cn).run(_resistor_plan(), tmp_path / "cancel_cn", cancel_token=tok_cn)
+    assert exc_cn.value.shutdown_report is not None
+    assert exc_cn.value.shutdown_report.confirmed_safe is True
+    assert exc_cn.value.shutdown_report.reason == "abort"
+    writes_cn = [cmd for op, cmd in tr_cn.history if op == "WRITE"]
+    assert any(c.startswith("CN") for c in writes_cn)
+    assert not any(c.startswith(("WV", "DV", "XE")) for c in writes_cn)
+    assert b_cn.safety_latch.state == SafetyState.SAFE
+
+    # (c) Cancellation arriving during first DV skips remaining DVs and XE.
+    multi_bias_plan = ExperimentPlan(
+        name="multi_bias_cancel",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Gate", slot=4, measure_current=True),
+            TerminalMapping(role="Drain", slot=1, measure_current=True),
+            TerminalMapping(role="Source", slot=2, measure_current=False),
+            TerminalMapping(role="Bulk", slot=3, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate", start_v=0.0, stop_v=0.5, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Drain", voltage_v=0.1, current_compliance_a=0.01),
+            ConstantBias(role="Source", voltage_v=0.0, current_compliance_a=0.01),
+            ConstantBias(role="Bulk", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 1.0, "Drain": 1.0, "Source": 1.0, "Bulk": 1.0},
+            max_abs_current_by_role={"Gate": 0.02, "Drain": 0.02, "Source": 0.02, "Bulk": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu_dv = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr_dv = MockVisaTransport(emu_dv)
+    tok_dv = CancellationToken()
+    orig_write_dv = tr_dv.write
+
+    def _cancel_on_first_dv(cmd: str) -> None:
+        orig_write_dv(cmd)
+        if cmd.strip().upper().startswith("DV "):
+            tok_dv.request_active_abort("cancel during DV")
+
+    tr_dv.write = _cancel_on_first_dv  # type: ignore[method-assign]
+    b_dv = E5270BBackend("MOCK::CANCEL_DV", transport_factory=lambda _r, _t: tr_dv)
+    with pytest.raises(MeasurementAbortedError) as exc_dv:
+        SweepEngine(b_dv).run(multi_bias_plan, tmp_path / "cancel_dv", cancel_token=tok_dv)
+    assert exc_dv.value.shutdown_report is not None
+    assert exc_dv.value.shutdown_report.confirmed_safe is True
+    writes_dv = [cmd for op, cmd in tr_dv.history if op == "WRITE"]
+    assert sum(1 for c in writes_dv if c.startswith("DV ")) == 1
+    assert "XE" not in writes_dv
+
+    # (d) Cancellation arriving during TSR inside execute_inner_sweep skips XE and AB.
+    emu_tsr = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_tsr = MockVisaTransport(emu_tsr)
+    tok_tsr = CancellationToken()
+    orig_write_tsr = tr_tsr.write
+
+    def _cancel_on_tsr(cmd: str) -> None:
+        orig_write_tsr(cmd)
+        if cmd.strip().upper() == "TSR":
+            tok_tsr.request_active_abort("cancel during TSR")
+
+    tr_tsr.write = _cancel_on_tsr  # type: ignore[method-assign]
+    ts_plan = replace(
+        _resistor_plan(),
+        acquisition=AcquisitionSettings(output_format=21, timestamps_enabled=True),
+    )
+    schema_ts = PlanCompiler.compile(
+        ts_plan, default_lab_e5270b_inventory()
+    ).execution_config.expected_schema
+    b_tsr = E5270BBackend("MOCK::CANCEL_TSR", transport_factory=lambda _r, _t: tr_tsr)
+    b_tsr.connect()
+    try:
+        b_tsr.initialize_session()
+        b_tsr.configure_sweep(
+            PlanCompiler.compile(ts_plan, default_lab_e5270b_inventory()).execution_config
+        )
+        outcome = b_tsr.execute_inner_sweep(schema_ts, cancel_token=tok_tsr)
+        assert outcome.aborted_by_user is True
+        assert outcome.sweep_interrupted is False
+        assert outcome.salvaged_points == 0
+        writes_tsr = [cmd for op, cmd in tr_tsr.history if op == "WRITE"]
+        assert "TSR" in writes_tsr
+        assert "XE" not in writes_tsr
+        assert "AB" not in writes_tsr
+        b_tsr.verified_safe_shutdown("tsr_cancel_cleanup")
+    finally:
+        b_tsr.close()
+
+
+def test_verified_safe_shutdown_runs_in_cl_when_interrupt_and_deadline_fail(tmp_path):
+    # (1) set_deadline_s raising during _interrupt_active_operation still runs AB/IN/CL/CM 0.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1 = MockVisaTransport(emu1)
+    b1 = E5270BBackend("MOCK::ABORT_DEADLINE_ERR", transport_factory=lambda _r, _t: tr1)
+    b1.connect()
+    try:
+        b1.initialize_session()
+        b1.safety_latch.mark_energized()
+        b1._outputs_may_be_energized = True
+        b1._acquisition_active = True
+        tr1.write("CN 4,5")
+        orig_set_deadline = b1.session.set_deadline_s
+
+        def _fail_abort_deadline(seconds: float) -> None:
+            if seconds == b1.timeouts.abort_s:
+                raise RuntimeError("abort deadline failed")
+            orig_set_deadline(seconds)
+
+        b1.session.set_deadline_s = _fail_abort_deadline  # type: ignore[method-assign]
+        rep1 = b1.verified_safe_shutdown("deadline error test")
+        assert rep1.confirmed_safe is True
+        assert "IN" in rep1.steps_executed
+        assert "CL" in rep1.steps_executed
+        assert "CM 0" in rep1.steps_executed
+        assert emu1.enabled_channels == set()
+        assert b1.safety_latch.state == SafetyState.SAFE
+    finally:
+        b1.close()
+
+    # (2) Unexpected exception in _interrupt_active_operation still runs IN/CL/CM 0 & latches.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend("MOCK::INTERRUPT_CRASH", transport_factory=lambda _r, _t: tr2)
+    b2.connect()
+    try:
+        b2.initialize_session()
+        b2.safety_latch.mark_energized()
+        b2._outputs_may_be_energized = True
+        b2._acquisition_active = True
+        tr2.write("CN 4,5")
+
+        def _boom_interrupt() -> None:
+            raise RuntimeError("interrupt crashed")
+
+        b2._interrupt_active_operation = _boom_interrupt  # type: ignore[method-assign]
+        rep2 = b2.verified_safe_shutdown("interrupt crash test")
+        assert rep2.confirmed_safe is False
+        assert any("interrupt crashed" in err for err in rep2.errors)
+        assert {"IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"} <= set(rep2.steps_executed)
+        assert emu2.enabled_channels == set()
+        assert b2.outputs_may_be_energized is False
+        assert b2.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    finally:
+        b2.close()
+
+
+def test_same_owner_concurrent_open_serialized_and_post_open_handle_closed_on_failure(tmp_path):
+    import pyvisa
+
+    # (1) Concurrent open() calls on the SAME VisaSessionOwner are serialized cleanly.
+    entered = threading.Event()
+    release = threading.Event()
+    factory_calls = {"n": 0}
+
+    def _slow_factory(_res, _to):
+        factory_calls["n"] += 1
+        entered.set()
+        assert release.wait(timeout=3.0)
+        return MockVisaTransport(FlexInstrumentEmulator(family=InstrumentFamily.E5270B))
+
+    owner = VisaSessionOwner(
+        "MOCK::SAME_OWNER_RACE",
+        lock_dir=tmp_path / "locks",
+        transport_factory=_slow_factory,
+    )
+    successes: list[object] = []
+    errors: list[Exception] = []
+
+    def _worker(wait_first: bool) -> None:
+        if wait_first:
+            assert entered.wait(timeout=3.0)
+        try:
+            successes.append(owner.open())
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(False,))
+    t2 = threading.Thread(target=_worker, args=(True,))
+    t1.start()
+    t2.start()
+    assert entered.wait(timeout=3.0)
+    time.sleep(0.03)
+    release.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    try:
+        assert factory_calls["n"] == 1
+        assert len(successes) == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], ResourceBusyError)
+        assert owner.is_open is True
+        assert owner.transport.query("*IDN?").strip() != ""
+    finally:
+        owner.close()
+
+    # (2) Post-open PyVisaTransport setup failure closes raw_res without leaking handle or locks.
+    class _FailingTermHandle(pyvisa.resources.MessageBasedResource):
+        _session = None
+        resource_name = "GPIB0::29::INSTR"
+        write_termination = "\n"
+
+        def __init__(self) -> None:
+            self._timeout = 5000.0
+            self.closed = False
+
+        def __del__(self) -> None:
+            pass
+
+        @property
+        def timeout(self) -> float:
+            return self._timeout
+
+        @timeout.setter
+        def timeout(self, val: float) -> None:
+            self._timeout = float(val)
+
+        @property
+        def read_termination(self) -> str:
+            return "\n"
+
+        @read_termination.setter
+        def read_termination(self, _val: str) -> None:
+            raise RuntimeError("failed configuring read_termination")
+
+        def close(self) -> None:
+            self.closed = True
+
+    raw_handle = _FailingTermHandle()
+    mock_rm = MagicMock()
+    mock_rm.resource_info.side_effect = Exception("no alias info")
+    mock_rm.open_resource.return_value = raw_handle
+
+    s_fail = VisaSessionOwner(
+        "GPIB0::29::INSTR",
+        resource_manager=mock_rm,
+        lock_dir=tmp_path / "locks",
+    )
+    with pytest.raises(RuntimeError, match="read_termination"):
+        s_fail.open()
+    assert raw_handle.closed is True
+    assert s_fail.is_open is False
+
+    # Same resource lock is released cleanly and can be acquired immediately.
+    mock_ok_res = MagicMock()
+    mock_ok_res.__class__ = pyvisa.resources.MessageBasedResource
+    mock_rm.open_resource.return_value = mock_ok_res
+    s_ok = VisaSessionOwner(
+        "GPIB0::29::INSTR",
+        resource_manager=mock_rm,
+        lock_dir=tmp_path / "locks",
+    )
+    s_ok.open()
+    s_ok.close()
+
+
+def test_discovery_rejects_truncated_unt_and_manual_slots_enforces_idn_match(tmp_path):
+    # (1) Truncated UNT? 1 fails closed on both E5270B (<8 slots) and B1500 (<10 slots).
+    emu_e = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr_e = MockVisaTransport(emu_e)
+    orig_qe = tr_e.query
+    tr_e.query = (  # type: ignore[method-assign]
+        lambda cmd: "E5270B,B.01.04;E5281B,0;0,0;0,0;0,0"
+        if cmd.strip().upper().startswith("UNT?")
+        else orig_qe(cmd)
+    )
+    b_e = E5270BBackend("MOCK::TRUNC_UNT_E5270B", transport_factory=lambda _r, _t: tr_e)
+    b_e.connect()
+    try:
+        with pytest.raises(ValueError, match="expected 8"):
+            b_e.discover_inventory()
+    finally:
+        b_e.close()
+
+    emu_b = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+    tr_b = MockVisaTransport(emu_b)
+    orig_qb = tr_b.query
+    tr_b.query = (  # type: ignore[method-assign]
+        lambda cmd: "B1500A,A.01.00;" + ";".join(["B1517A,0"] * 8)
+        if cmd.strip().upper().startswith("UNT?")
+        else orig_qb(cmd)
+    )
+    b_b = B1500Backend("MOCK::TRUNC_UNT_B1500", transport_factory=lambda _r, _t: tr_b)
+    b_b.connect()
+    try:
+        with pytest.raises(ValueError, match="expected 10"):
+            b_b.discover_inventory()
+    finally:
+        b_b.close()
+
+    # (2) Even under manual_slots fallback (verified_via_discovery=False), mismatched live *IDN?
+    #     must fail _validate_inventory_match BEFORE emitting CN/DV/WV/XE!
+    expected_inv = replace(
+        default_lab_e5270b_inventory(verified_via_discovery=False),
+        raw_idn="Agilent Technologies,E5270B,SN_EXPECTED,B.01.04",
+    )
+    live_inv = replace(
+        default_lab_e5270b_inventory(verified_via_discovery=True),
+        raw_idn="Agilent Technologies,E5270B,SN_OTHER_BENCH,B.01.04",
+    )
+    emu_idn = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=live_inv)
+    tr_idn = MockVisaTransport(emu_idn)
+    orig_qidn = tr_idn.query
+
+    def _fail_unt(cmd: str) -> str:
+        if cmd.strip().upper().startswith("UNT?"):
+            raise TransportError("UNT? unsupported on legacy firmware")
+        return orig_qidn(cmd)
+
+    tr_idn.query = _fail_unt  # type: ignore[method-assign]
+    b_idn = E5270BBackend("MOCK::MANUAL_IDN_MISMATCH", transport_factory=lambda _r, _t: tr_idn)
+    with pytest.raises(ProtocolError, match="\\*IDN\\? live="):
+        SweepEngine(b_idn).run(
+            _resistor_plan(),
+            tmp_path / "manual_idn_mismatch",
+            inventory=expected_inv,
+            manual_slots=expected_inv.slots,
+        )
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in tr_idn.history
+    )

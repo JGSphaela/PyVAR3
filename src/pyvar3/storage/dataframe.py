@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import pandas as pd
 
@@ -11,27 +11,23 @@ from pyvar3.instruments.flex_parser import ParsedSweepResult
 
 if TYPE_CHECKING:
     from pyvar3.experiment.compiler import CompiledExperimentPlan, CurvePointSet
+    from pyvar3.experiment.plan import TerminalMapping
 
 
-def build_chunk_dataframe(
-    chunk_id: int,
-    curve: CurvePointSet,
-    compiled: CompiledExperimentPlan,
-    parsed: ParsedSweepResult,
+def build_chunk_dataframe_from_spec(
     *,
+    chunk_id: int,
+    inner_role: str,
+    inner_grid: tuple[float, ...],
+    meas_terms: Sequence[TerminalMapping],
+    timestamps_enabled: bool,
+    outer_coords: dict[str, float],
+    constant_biases: dict[str, float],
+    parsed: ParsedSweepResult,
     monotonic_s: float,
     timestamp_utc: str,
 ) -> pd.DataFrame:
-    """Convert ParsedSweepResult into a scientifically explicit DataFrame.
-
-    Commanded coordinates (`set_<role>_V`) and measured quantities (`meas_<role>_*`)
-    are strictly separate columns; commanded voltages NEVER overwrite measured voltages.
-    """
-    inner_role = compiled.plan.inner_sweep.role
-    inner_grid = compiled.inner_grid_v
-    meas_terms = [t for t in compiled.plan.terminals if t.measure_current or t.measure_voltage]
-    ts_enabled = compiled.plan.acquisition.timestamps_enabled
-
+    """Convert ParsedSweepResult into a scientifically explicit DataFrame."""
     rows: list[dict[str, Any]] = []
     for p in parsed.points:
         cmd_inner_v = p.source_value
@@ -46,9 +42,9 @@ def build_chunk_dataframe(
             "is_chunk_complete": parsed.is_complete and p.is_complete,
             f"set_{inner_role}_V": cmd_inner_v if cmd_inner_v is not None else math.nan,
         }
-        for role, val in curve.outer_coords.items():
+        for role, val in outer_coords.items():
             row[f"set_{role}_V"] = val
-        for role, val in curve.constant_biases.items():
+        for role, val in constant_biases.items():
             row[f"set_{role}_V"] = val
 
         for term in meas_terms:
@@ -68,7 +64,7 @@ def build_chunk_dataframe(
                 row[f"valid_{role}_{suffix}"] = False
                 row[f"comp_{role}_{suffix}"] = False
 
-            if ts_enabled:
+            if timestamps_enabled:
                 t_tok = p.timestamps.get(slot)
                 row[f"meas_{role}_t_s"] = t_tok.numeric_value if t_tok else math.nan
 
@@ -83,8 +79,8 @@ def build_chunk_dataframe(
             "is_chunk_complete",
             f"set_{inner_role}_V",
         ]
-        cols.extend(f"set_{r}_V" for r in curve.outer_coords)
-        cols.extend(f"set_{r}_V" for r in curve.constant_biases)
+        cols.extend(f"set_{r}_V" for r in outer_coords)
+        cols.extend(f"set_{r}_V" for r in constant_biases)
         for term in meas_terms:
             suffix = "V" if term.measure_voltage else "I"
             unit_suffix = "V" if term.measure_voltage else "A"
@@ -96,8 +92,37 @@ def build_chunk_dataframe(
                     f"comp_{term.role}_{suffix}",
                 ]
             )
-            if ts_enabled:
+            if timestamps_enabled:
                 cols.append(f"meas_{term.role}_t_s")
         return pd.DataFrame(columns=cols)
 
     return pd.DataFrame(rows)
+
+
+def build_chunk_dataframe(
+    chunk_id: int,
+    curve: CurvePointSet,
+    compiled: CompiledExperimentPlan,
+    parsed: ParsedSweepResult,
+    *,
+    monotonic_s: float,
+    timestamp_utc: str,
+) -> pd.DataFrame:
+    """Convert ParsedSweepResult into a scientifically explicit DataFrame.
+
+    Commanded coordinates (`set_<role>_V`) and measured quantities (`meas_<role>_*`)
+    are strictly separate columns; commanded voltages NEVER overwrite measured voltages.
+    """
+    meas_terms = [t for t in compiled.plan.terminals if t.measure_current or t.measure_voltage]
+    return build_chunk_dataframe_from_spec(
+        chunk_id=chunk_id,
+        inner_role=compiled.plan.inner_sweep.role,
+        inner_grid=compiled.inner_grid_v,
+        meas_terms=meas_terms,
+        timestamps_enabled=compiled.plan.acquisition.timestamps_enabled,
+        outer_coords=curve.outer_coords,
+        constant_biases=curve.constant_biases,
+        parsed=parsed,
+        monotonic_s=monotonic_s,
+        timestamp_utc=timestamp_utc,
+    )

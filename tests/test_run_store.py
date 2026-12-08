@@ -486,3 +486,80 @@ def test_derivative_csv_rejects_self_overwrite_and_includes_channel_provenance(t
     assert force_ch["programmed_current_range"]["mode"] == "AUTO"
     assert force_ch["actual_current_range"] == "unknown"
     assert force_ch["source_compliance_a"] == pytest.approx(0.01)
+
+
+def test_run_store_raw_rebuild_decoupled_from_plan_compiler_and_preserves_status_dtypes(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend(
+            "MOCK::DECOUPLED_REBUILD",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "decoupled")
+
+    rec_csv = RunStore.recover(res.run_dir)
+    assert rec_csv.is_clean is True
+    assert rec_csv.dataframe["status_Force_I"].iloc[0] == "000"
+    assert isinstance(rec_csv.dataframe["status_Force_I"].iloc[0], str)
+    assert rec_csv.dataframe["status_Sense_V"].iloc[0] == "000"
+
+    # Mutate archived manifest beyond current compiler limits & drop inventory; delete data.csv.
+    manifest_path = res.run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["requested_plan"]["acquisition"]["step_delay_s"] = 5.0
+    manifest["requested_plan"]["future_archived_field"] = "v1"
+    manifest.pop("inventory", None)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (res.run_dir / "data.csv").unlink()
+
+    rec_rebuilt = RunStore.recover(res.run_dir)
+    assert len(rec_rebuilt.dataframe) == 10
+    assert rec_rebuilt.dataframe["status_Force_I"].iloc[0] == "000"
+    assert isinstance(rec_rebuilt.dataframe["status_Force_I"].iloc[0], str)
+    assert not any("failed recompiling" in e for e in rec_rebuilt.integrity_errors)
+
+    exported = export_derivative_csv(res.run_dir, tmp_path / "rebuilt_export.csv")
+    assert ",000," in exported.read_text(encoding="utf-8")
+
+
+def test_run_store_rejects_malformed_journal_field_types_preserving_valid_prefix(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend(
+            "MOCK::BAD_JOURNAL_TYPES",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "bad_journal")
+
+    chunks_path = res.run_dir / "chunks.jsonl"
+    bad_lines = [
+        json.dumps({"chunk_id": True, "raw_file": "raw/chunk_000000.txt", "row_count": 5}),
+        json.dumps({"chunk_id": 2, "raw_file": 123, "row_count": 5}),
+        json.dumps({"chunk_id": 3, "raw_file": "../outside.txt", "row_count": 5}),
+        json.dumps({"chunk_id": 4, "raw_file": "raw/chunk_000000.txt", "row_count": "five"}),
+        json.dumps({"chunk_id": 5, "raw_file": "raw/chunk_000000.txt", "row_count": -1}),
+        json.dumps(
+            {
+                "chunk_id": 6,
+                "raw_file": "raw/chunk_000000.txt",
+                "row_count": 5,
+                "is_complete": "yes",
+            }
+        ),
+    ]
+    with open(chunks_path, "a", encoding="utf-8") as jf:
+        for line in bad_lines:
+            jf.write(line + "\n")
+
+    rec = RunStore.recover(res.run_dir)
+    assert rec.is_clean is False
+    assert len(rec.committed_chunks) == 2
+    assert len(rec.dataframe) == 10
+    assert rec.dataframe["status_Force_I"].iloc[0] == "000"
+    assert len(rec.integrity_errors) >= len(bad_lines)

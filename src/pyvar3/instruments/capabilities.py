@@ -6,10 +6,17 @@ Tables 4-1 through 4-7, and the E5270B Data Sheet (5989-1355EN).
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Any
+
+
+def _strict_bool(value: Any, *, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a bool, got {value!r}")
+    return value
 
 
 class InstrumentFamily(str, Enum):
@@ -147,24 +154,55 @@ class SMUSlotCapability:
     supports_hradc: bool = True
     slot_span: int = 1
 
-    def max_icomp_for_voltage(self, abs_voltage_v: float) -> float:
-        """Return maximum allowed current compliance (A) for a peak voltage magnitude."""
-        if abs_voltage_v < 0:
+    def max_icomp_for_voltage(
+        self,
+        abs_voltage_v: float,
+        *,
+        output_range_v: float | None = None,
+    ) -> float:
+        """Return max allowed current compliance (A) per Keysight Table 4-6.
+
+        - 100 V MPSMU/HRSMU (`E5281B`, `E5287A`, `B1511B`, `B1517A`): derates by actual
+          output voltage (`<=20V -> 100mA`, `<=40V -> 50mA`, `<=100V -> 20mA`) regardless
+          of the selected output range.
+        - 200 V HPSMU (`E5280B`, `B1510A`): derates by the selected output range actually
+          used (`max(abs_voltage_v, output_range_v)`).
+        """
+        if (
+            isinstance(abs_voltage_v, bool)
+            or not isinstance(abs_voltage_v, (int, float))
+            or not math.isfinite(float(abs_voltage_v))
+            or abs_voltage_v < 0
+        ):
             raise ValueError("abs_voltage_v must be non-negative")
         if abs_voltage_v > self.max_voltage_v:
             raise ValueError(
                 f"Voltage {abs_voltage_v} V exceeds {self.module_type.value} limit "
                 f"{self.max_voltage_v} V"
             )
+        if output_range_v is not None:
+            if (
+                isinstance(output_range_v, bool)
+                or not isinstance(output_range_v, (int, float))
+                or not math.isfinite(float(output_range_v))
+                or output_range_v < 0
+            ):
+                raise ValueError("output_range_v must be non-negative")
+            if output_range_v > self.max_voltage_v:
+                raise ValueError(
+                    f"Output range {output_range_v} V exceeds {self.module_type.value} limit "
+                    f"{self.max_voltage_v} V"
+                )
         if self.module_type in (SMUModuleType.E5280B, SMUModuleType.B1510A):
-            if abs_voltage_v <= 20.0:
+            eff_v = max(float(abs_voltage_v), float(output_range_v or 0.0))
+            if eff_v <= 20.0:
                 return 1.0
-            if abs_voltage_v <= 40.0:
+            if eff_v <= 40.0:
                 return 0.5
-            if abs_voltage_v <= 100.0:
+            if eff_v <= 100.0:
                 return 0.125
             return 0.05
-        # E5281B, E5287A, B1517A, B1511B (Table 4-6)
+        # E5281B, E5287A, B1517A, B1511B (Table 4-6 actual voltage axis)
         if abs_voltage_v <= 20.0:
             return 0.1
         if abs_voltage_v <= 40.0:
@@ -205,6 +243,7 @@ def build_slot_capability(
     has_verified_asu: bool = False,
 ) -> SMUSlotCapability:
     """Construct a validated SMUSlotCapability for a known module type."""
+    has_verified_asu = _strict_bool(has_verified_asu, field_name="has_verified_asu")
     if not (1 <= slot <= 10):
         raise ValueError(f"SMU slot must be between 1 and 10, got {slot}")
 
@@ -313,6 +352,7 @@ def parse_unt_response(
     *,
     mode: int = 1,
     asu_slots: frozenset[int] = frozenset(),
+    expected_slots: int | None = None,
 ) -> tuple[str, dict[int, SMUSlotCapability]]:
     """Parse ``UNT? 0`` or ``UNT? 1`` into ``(control_unit_info, slots)``.
 
@@ -339,6 +379,11 @@ def parse_unt_response(
     else:
         raise ValueError(f"UNT? mode must be 0 or 1, got {mode}")
 
+    if expected_slots is not None and len(slot_entries) != expected_slots:
+        raise ValueError(
+            f"Unexpected slot count ({len(slot_entries)}, expected {expected_slots}) "
+            f"in UNT? response: {raw_unt!r}"
+        )
     if len(slot_entries) > 10:
         raise ValueError(
             f"Unexpected slot count ({len(slot_entries)}) in UNT? response: {raw_unt!r}"
@@ -382,8 +427,15 @@ class MainframeInventory:
     supports_lop_query: bool = True
     supports_wz_query: bool = True
 
-    def format_unt(self, mode: int = 1, max_slots: int = 8) -> str:
+    def format_unt(self, mode: int = 1, max_slots: int | None = None) -> str:
         """Render a canonical ``UNT?`` response string for simulation/export."""
+        if max_slots is None:
+            if self.family == InstrumentFamily.B1500:
+                max_slots = 10
+            elif "E5262" in self.model.upper() or "E5263" in self.model.upper():
+                max_slots = 2
+            else:
+                max_slots = 8
         parts = []
         if mode == 1:
             parts.append(f"{self.model},{self.firmware}")
@@ -410,15 +462,26 @@ class MainframeInventory:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MainframeInventory:
+        if not isinstance(data, dict):
+            raise ValueError(f"Inventory JSON must be an object, got {type(data).__name__}")
+        raw_slots = data.get("slots")
+        if not isinstance(raw_slots, dict):
+            raise ValueError("Inventory JSON 'slots' must be an object")
         family = InstrumentFamily(data["family"])
         slots: dict[int, SMUSlotCapability] = {}
-        for key, item in data["slots"].items():
+        for key, item in raw_slots.items():
+            if not isinstance(item, dict):
+                raise ValueError(f"Inventory slot {key!r} must be an object")
             slot_num = int(key)
+            has_asu = _strict_bool(
+                item.get("has_verified_asu", False),
+                field_name=f"slots[{key!r}].has_verified_asu",
+            )
             slots[slot_num] = build_slot_capability(
                 slot_num,
                 SMUModuleType(item["module_type"]),
                 revision=str(item.get("revision", "")),
-                has_verified_asu=bool(item.get("has_verified_asu", False)),
+                has_verified_asu=has_asu,
             )
         return cls(
             family=family,
@@ -427,9 +490,18 @@ class MainframeInventory:
             raw_idn=str(data.get("raw_idn", "")),
             raw_unt=str(data.get("raw_unt", "")),
             slots=slots,
-            verified_via_discovery=bool(data.get("verified_via_discovery", False)),
-            supports_lop_query=bool(data.get("supports_lop_query", True)),
-            supports_wz_query=bool(data.get("supports_wz_query", True)),
+            verified_via_discovery=_strict_bool(
+                data.get("verified_via_discovery", False),
+                field_name="verified_via_discovery",
+            ),
+            supports_lop_query=_strict_bool(
+                data.get("supports_lop_query", True),
+                field_name="supports_lop_query",
+            ),
+            supports_wz_query=_strict_bool(
+                data.get("supports_wz_query", True),
+                field_name="supports_wz_query",
+            ),
         )
 
 

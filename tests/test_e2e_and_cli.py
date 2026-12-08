@@ -1393,3 +1393,156 @@ def test_capture_golden_preserves_wire_crlf_and_leaves_unowned_backups_untouched
 
     raw_bytes = (gold_dest / "normal_linear_fmt21.raw.txt").read_bytes()
     assert raw_bytes.endswith(b"\r\n")
+
+
+def test_golden_capture_serializes_concurrent_publish_and_validation(tmp_path, monkeypatch):
+    import threading
+
+    from pyvar3.exceptions import ResourceBusyError
+    from pyvar3.hil import bringup as bringup_mod
+
+    gold_dest = tmp_path / "gold_race"
+    gold_dest.mkdir()
+    dest_abs = gold_dest.resolve()
+
+    in_rmdir = threading.Event()
+    release_rmdir = threading.Event()
+    real_rmdir = bringup_mod.os.rmdir
+
+    def _paused_backup_rmdir(path):
+        if ".backup-" in str(path):
+            in_rmdir.set()
+            assert release_rmdir.wait(timeout=5.0)
+        return real_rmdir(path)
+
+    monkeypatch.setattr(bringup_mod.os, "rmdir", _paused_backup_rmdir)
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    pub_errors: list[BaseException] = []
+
+    def _publisher() -> None:
+        try:
+            run_capture_golden(
+                "MOCK::GOLD_SERIAL_PUB",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=gold_dest,
+                expected_ohms=1000.0,
+                max_v=0.1,
+                icomp_a=1e-3,
+                confirm_sacrificial_load=True,
+                transport_factory=_clean_factory,
+            )
+        except BaseException as exc:
+            pub_errors.append(exc)
+
+    pub_thread = threading.Thread(target=_publisher)
+    pub_thread.start()
+    try:
+        assert in_rmdir.wait(timeout=5.0)
+        # While Publisher A is mid-publish with receipt & backup_dir live on disk, concurrent
+        # validation/capture on the same destination MUST be blocked cleanly (never rmdir backup!).
+        with pytest.raises(ResourceBusyError, match="locked"):
+            bringup_mod._validate_golden_destination(dest_abs, gold_dest)
+        with pytest.raises(ResourceBusyError, match="locked"):
+            run_capture_golden(
+                "MOCK::GOLD_SERIAL_CONCURRENT",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=gold_dest,
+                expected_ohms=1000.0,
+                max_v=0.1,
+                icomp_a=1e-3,
+                confirm_sacrificial_load=True,
+                transport_factory=_clean_factory,
+            )
+        assert any(p.name.startswith(".gold_race.backup-") for p in tmp_path.iterdir())
+        assert any(p.name.startswith(".gold_race.pyvar3-backup-") for p in tmp_path.iterdir())
+    finally:
+        release_rmdir.set()
+        pub_thread.join(timeout=5.0)
+
+    assert pub_errors == []
+    assert (gold_dest / "golden_index.json").is_file()
+    assert [
+        p for p in tmp_path.iterdir() if ".backup-" in p.name or ".pyvar3-backup-" in p.name
+    ] == []
+
+
+def test_hil_and_capture_golden_require_strict_bool_confirmation_and_nonempty_fixture(tmp_path):
+    for bad_confirm in ("false", 1, 0):
+        with pytest.raises(ValueError, match="confirm_sacrificial_load=True"):
+            run_resistor_hil(
+                "sim://e5270b-resistor",
+                force_slot=4,
+                sense_slot=5,
+                expected_ohms=1000.0,
+                confirm_sacrificial_load=bad_confirm,  # type: ignore[arg-type]
+                out_dir=tmp_path / f"bad_hil_{bad_confirm}",
+            )
+        with pytest.raises(ValueError, match="confirm_sacrificial_load=True"):
+            run_capture_golden(
+                "sim://e5270b-resistor",
+                force_slot=4,
+                sense_slot=5,
+                out_dir=tmp_path / f"bad_gold_{bad_confirm}",
+                confirm_sacrificial_load=bad_confirm,  # type: ignore[arg-type]
+            )
+
+    # Empty compliance_auto_abort fixture (NUB?=0 + error 227) MUST be rejected by capture-golden.
+    call_idx = {"n": 0}
+
+    def _empty_abort_7th_factory(_res, _to):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 6:
+            orig_query = tr.query
+            state = {"after_xe": False}
+            orig_write = tr.write
+
+            def _watch_xe(cmd: str) -> None:
+                orig_write(cmd)
+                if cmd.strip().upper() == "XE":
+                    state["after_xe"] = True
+
+            def _empty_227_query(cmd: str) -> str:
+                if state["after_xe"] and cmd.strip().upper().startswith("ERR?"):
+                    state["after_xe"] = False
+                    return "227,0,0,0\r\n"
+                if cmd.strip().upper() == "NUB?":
+                    return "0\r\n"
+                return orig_query(cmd)
+
+            tr.write = _watch_xe  # type: ignore[method-assign]
+            tr.query = _empty_227_query  # type: ignore[method-assign]
+        return tr
+
+    empty_dest = tmp_path / "gold_empty_abort"
+    with pytest.raises(ProtocolError, match="produced empty raw fixture or zero rows"):
+        run_capture_golden(
+            "MOCK::GOLD_EMPTY_ABORT",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=empty_dest,
+            expected_ohms=1000.0,
+            max_v=0.1,
+            icomp_a=1e-3,
+            confirm_sacrificial_load=True,
+            transport_factory=_empty_abort_7th_factory,
+        )
+    assert not empty_dest.exists()

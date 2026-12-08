@@ -13,7 +13,6 @@ from pyvar3.exceptions import (
     InstrumentError,
     InstrumentTimeoutError,
     ProtocolError,
-    TransportError,
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
@@ -233,6 +232,7 @@ class SMUInstrumentBackend(ABC):
         *,
         asu_slots: frozenset[int] = frozenset(),
         manual_slots: dict[int, SMUSlotCapability] | None = None,
+        expected_slots: int | None = None,
     ) -> tuple[str, dict[int, SMUSlotCapability], bool]:
         """Query live `UNT? 1` first; reject manual_slots conflict and fallback only on failure."""
         raw_unt = ""
@@ -246,7 +246,9 @@ class SMUInstrumentBackend(ABC):
                     f"{self.family.value} reported errors during inventory query: {codes}",
                     error_codes=tuple(codes),
                 )
-            _, parsed_slots = parse_unt_response(raw_unt, mode=1, asu_slots=asu_slots)
+            _, parsed_slots = parse_unt_response(
+                raw_unt, mode=1, asu_slots=asu_slots, expected_slots=expected_slots
+            )
             if not parsed_slots:
                 raise ProtocolError(
                     f"No SMU modules detected in {self.family.value} UNT? 1 response: {raw_unt!r}"
@@ -338,63 +340,103 @@ class SMUInstrumentBackend(ABC):
 
         _configure_init_state()
 
-    def configure_sweep(self, setup: SweepExecutionConfig) -> None:
+    def configure_sweep(
+        self,
+        setup: SweepExecutionConfig,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> None:
         """Configure ADC, filters, ranges, timing, channels, and primary WV sweep."""
+
+        def _cancelled() -> bool:
+            return cancel_token is not None and cancel_token.is_cancelled
+
+        def _write_if_active(cmd: str) -> bool:
+            if _cancelled():
+                return False
+            self.transport.write(cmd)
+            return True
+
         self.safety_latch.assert_can_energize()
+        if _cancelled():
+            return
         self.session.set_deadline_s(self.timeouts.command_s)
 
         for spec in setup.channel_setups:
-            self.transport.write(fc.cmd_adc_type(spec.slot, spec.adc_type))
-        self.transport.write(fc.cmd_adc_integration(ADCType.HSADC, setup.hsadc_mode, setup.hsadc_n))
-        self.transport.write(fc.cmd_adc_integration(ADCType.HRADC, setup.hradc_mode, setup.hradc_n))
-        self.transport.write(fc.cmd_auto_zero(setup.auto_zero))
-        self.transport.write(
+            if not _write_if_active(fc.cmd_adc_type(spec.slot, spec.adc_type)):
+                return
+        if not _write_if_active(
+            fc.cmd_adc_integration(ADCType.HSADC, setup.hsadc_mode, setup.hsadc_n)
+        ):
+            return
+        if not _write_if_active(
+            fc.cmd_adc_integration(ADCType.HRADC, setup.hradc_mode, setup.hradc_n)
+        ):
+            return
+        if not _write_if_active(fc.cmd_auto_zero(setup.auto_zero)):
+            return
+        if not _write_if_active(
             fc.cmd_wait_time(
                 1, setup.wait_source_coeff, setup.wait_source_offset_s, family=self.family
             )
-        )
-        self.transport.write(
+        ):
+            return
+        if not _write_if_active(
             fc.cmd_wait_time(
                 2, setup.wait_meas_coeff, setup.wait_meas_offset_s, family=self.family
             )
-        )
+        ):
+            return
 
         filter_on_slots = [s.slot for s in setup.channel_setups if s.filter_enabled]
         filter_off_slots = [s.slot for s in setup.channel_setups if not s.filter_enabled]
-        if filter_on_slots:
-            self.transport.write(fc.cmd_filter(True, filter_on_slots))
-        if filter_off_slots:
-            self.transport.write(fc.cmd_filter(False, filter_off_slots))
+        if filter_on_slots and not _write_if_active(fc.cmd_filter(True, filter_on_slots)):
+            return
+        if filter_off_slots and not _write_if_active(fc.cmd_filter(False, filter_off_slots)):
+            return
 
-        self.transport.write(fc.cmd_timestamp_enable(setup.timestamps_enabled))
-        self.transport.write(fc.cmd_measurement_mode(setup.mm_mode, setup.mm_channels))
+        if not _write_if_active(fc.cmd_timestamp_enable(setup.timestamps_enabled)):
+            return
+        if not _write_if_active(fc.cmd_measurement_mode(setup.mm_mode, setup.mm_channels)):
+            return
 
         for spec in setup.channel_setups:
-            self.transport.write(fc.cmd_smu_meas_mode(spec.slot, spec.cmm_mode))
+            if not _write_if_active(fc.cmd_smu_meas_mode(spec.slot, spec.cmm_mode)):
+                return
             if spec.slot in setup.mm_channels:
                 if spec.cmm_mode in (0, 1):
-                    self.transport.write(
+                    if not _write_if_active(
                         fc.cmd_current_meas_range(spec.slot, spec.current_range_code)
-                    )
+                    ):
+                        return
                 if spec.cmm_mode in (2, 3):
-                    self.transport.write(
+                    if not _write_if_active(
                         fc.cmd_voltage_meas_range(spec.slot, spec.voltage_range_code)
-                    )
+                    ):
+                        return
 
-        self.transport.write(
+        if not _write_if_active(
             fc.cmd_sweep_timing(
                 hold=setup.hold_s,
                 delay=setup.delay_s,
                 sdelay=setup.step_delay_s,
             )
-        )
-        self.transport.write(fc.cmd_auto_abort(setup.auto_abort, setup.post_sweep_state))
+        ):
+            return
+        if not _write_if_active(fc.cmd_auto_abort(setup.auto_abort, setup.post_sweep_state)):
+            return
+        if _cancelled():
+            return
         self._raise_if_errors()
+        if _cancelled():
+            return
 
         # Enable channels and program primary staircase sweep source only after pre-setup validates.
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
         self.transport.write(fc.cmd_enable_channels(setup.enabled_slots))
+        if _cancelled():
+            return
         self.transport.write(
             fc.cmd_voltage_sweep(
                 channel=setup.inner_slot,
@@ -408,15 +450,30 @@ class SMUInstrumentBackend(ABC):
                 family=self.family,
             )
         )
+        if _cancelled():
+            return
         self._raise_if_errors()
 
-    def set_constant_biases(self, biases: Sequence[BiasCommandSpec]) -> None:
+    def set_constant_biases(
+        self,
+        biases: Sequence[BiasCommandSpec],
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> None:
         """Apply outer/constant DV voltages and verify ERR? == 0 before triggering XE."""
+
+        def _cancelled() -> bool:
+            return cancel_token is not None and cancel_token.is_cancelled
+
         self.safety_latch.assert_can_energize()
+        if _cancelled():
+            return
         self.session.set_deadline_s(self.timeouts.command_s)
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
         for bias in biases:
+            if _cancelled():
+                return
             self.transport.write(
                 fc.cmd_force_voltage(
                     channel=bias.slot,
@@ -427,6 +484,8 @@ class SMUInstrumentBackend(ABC):
                     i_range=bias.i_comp_range,
                 )
             )
+        if _cancelled():
+            return
         self._raise_if_errors()
 
     def execute_inner_sweep(
@@ -444,7 +503,7 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_command_ack = False
         self._last_abort_dcl_succeeded = False
 
-        if token.is_cancelled:
+        def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
             return SweepExecutionOutcome(
                 parsed=parse_sweep_response("", schema),
                 aborted_by_user=True,
@@ -457,9 +516,15 @@ class SMUInstrumentBackend(ABC):
                 abort_escalated_to_device_clear=False,
             )
 
+        if token.is_cancelled:
+            return _pre_xe_cancel_outcome()
+
         self.session.set_deadline_s(self.timeouts.command_s)
         if schema.timestamps_enabled:
             self.transport.write(fc.cmd_timestamp_reset())
+
+        if token.is_cancelled:
+            return _pre_xe_cancel_outcome()
 
         # CRITICAL (E5260-90010 p. 4-19): Send XE alone; NEVER queue *OPC? behind XE.
         self._acquisition_active = True
@@ -624,7 +689,10 @@ class SMUInstrumentBackend(ABC):
                 "ascii", errors="replace"
             )
         else:
-            raw_data = self.transport.read()
+            if hasattr(self.transport, "read_raw"):
+                raw_data = self.transport.read_raw().decode("ascii", errors="replace")
+            else:
+                raw_data = self.transport.read()
         parsed = parse_sweep_response(raw_data, schema, expected_nub=expected_nub)
         if auto_aborted and parsed.is_complete:
             # Guard: if instrument flagged error 227, chunk cannot be treated complete.
@@ -652,11 +720,16 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_dcl_succeeded = False
 
         try:
-            self.session.set_deadline_s(self.timeouts.abort_s)
+            try:
+                self.session.set_deadline_s(self.timeouts.abort_s)
+            except Exception as exc:
+                logger.warning(
+                    "Failed setting abort deadline (%s); proceeding with AB/DCL", exc
+                )
             try:
                 self.transport.write(fc.cmd_abort())
                 ab_sent = True
-            except TransportError as exc:
+            except Exception as exc:
                 logger.warning("AB command failed (%s); escalating to VISA Device Clear", exc)
                 escalated = True
                 try:
@@ -673,7 +746,7 @@ class SMUInstrumentBackend(ABC):
                         if stb & 16:  # Set Ready
                             ready_confirmed = True
                             break
-                    except TransportError as exc:
+                    except Exception as exc:
                         logger.warning(
                             "read_stb failed while awaiting AB completion (%s); "
                             "escalating to VISA Device Clear",
@@ -810,15 +883,21 @@ class SMUInstrumentBackend(ABC):
         err_resp: str | None = None
 
         if self._acquisition_active:
-            self._interrupt_active_operation()
-            if self._last_abort_escalated:
-                steps.append("DCL" if self._last_abort_dcl_succeeded else "DCL_FAILED")
-                if not self._last_abort_dcl_succeeded:
-                    errors.append("Active sweep interrupt DCL failed")
-            elif self._last_abort_command_ack:
-                steps.append("AB")
+            try:
+                self._interrupt_active_operation()
+            except Exception as exc:
+                self._acquisition_active = False
+                errors.append(f"Active sweep interrupt failed: {exc}")
+                logger.warning("Active sweep interrupt raised unexpected error: %s", exc)
             else:
-                errors.append("Active sweep interrupt failed without confirmation")
+                if self._last_abort_escalated:
+                    steps.append("DCL" if self._last_abort_dcl_succeeded else "DCL_FAILED")
+                    if not self._last_abort_dcl_succeeded:
+                        errors.append("Active sweep interrupt DCL failed")
+                elif self._last_abort_command_ack:
+                    steps.append("AB")
+                else:
+                    errors.append("Active sweep interrupt failed without confirmation")
 
         try:
             self.session.set_deadline_s(self.timeouts.shutdown_s)

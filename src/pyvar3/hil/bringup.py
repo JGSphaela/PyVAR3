@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import shutil
 import tempfile
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, ShutdownError, StorageError
+from pyvar3.exceptions import (
+    MeasurementAbortedError,
+    ProtocolError,
+    ResourceBusyError,
+    ShutdownError,
+    StorageError,
+)
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
     ConstantBias,
@@ -26,8 +35,8 @@ from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken, _fsync_directory
-from pyvar3.instruments.session import TimeoutPolicy
+from pyvar3.instruments.safety import CancellationToken, _fsync_directory, default_state_root
+from pyvar3.instruments.session import CrossProcessResourceLock, TimeoutPolicy
 from pyvar3.storage.run_store import RunStore, _atomic_write_text
 
 
@@ -202,7 +211,7 @@ def run_resistor_hil(
     transport_factory=None,
 ) -> dict[str, Any]:
     """Validate sweep precision, FMT 11/21 parsing, compliance flag, and abort shutdown."""
-    if not confirm_sacrificial_load:
+    if confirm_sacrificial_load is not True:
         raise ValueError(
             "Refusing live HIL stimulus without confirm_sacrificial_load=True. "
             "Connect a known sacrificial resistor before energizing outputs."
@@ -443,6 +452,36 @@ def run_verified_safe_shutdown(
 
 
 _GOLDEN_BACKUP_RECEIPT_OWNER = "pyvar3.hil.bringup"
+_GOLDEN_DEST_LOCK = threading.Lock()
+_ACTIVE_GOLDEN_DESTS: set[str] = set()
+
+
+def _golden_dest_key(dest_abs: Path) -> str:
+    norm = os.path.normcase(str(dest_abs))
+    return f"golden:{hashlib.sha256(norm.encode('utf-8')).hexdigest()}"
+
+
+@contextmanager
+def _golden_destination_lock(dest_abs: Path) -> Iterator[None]:
+    """Serialize golden validation, backup recovery, and publish per destination."""
+    key = _golden_dest_key(dest_abs)
+    with _GOLDEN_DEST_LOCK:
+        if key in _ACTIVE_GOLDEN_DESTS:
+            raise ResourceBusyError(
+                f"Golden capture destination {dest_abs} is already locked by another operation"
+            )
+        _ACTIVE_GOLDEN_DESTS.add(key)
+
+    proc_lock = CrossProcessResourceLock(key, lock_dir=default_state_root() / "golden_locks")
+    try:
+        proc_lock.acquire()
+        yield
+    finally:
+        try:
+            proc_lock.release()
+        finally:
+            with _GOLDEN_DEST_LOCK:
+                _ACTIVE_GOLDEN_DESTS.discard(key)
 
 
 def _find_orphaned_golden_receipts(dest_abs: Path) -> list[Path]:
@@ -544,7 +583,7 @@ def _handle_orphaned_golden_backups(dest_abs: Path) -> None:
     )
 
 
-def _validate_golden_destination(dest_abs: Path, raw_out_dir: str | Path) -> None:
+def _validate_golden_destination_locked(dest_abs: Path, raw_out_dir: str | Path) -> None:
     """Ensure ``dest_abs`` is missing or an empty directory, with no orphaned backups."""
     if dest_abs == dest_abs.parent:
         raise ValueError(f"Refusing root path as golden capture destination: {raw_out_dir!r}")
@@ -566,7 +605,13 @@ def _validate_golden_destination(dest_abs: Path, raw_out_dir: str | Path) -> Non
         )
 
 
-def _publish_staged_directory(
+def _validate_golden_destination(dest_abs: Path, raw_out_dir: str | Path) -> None:
+    """Validate and recover orphaned backups under the per-destination lock."""
+    with _golden_destination_lock(dest_abs):
+        _validate_golden_destination_locked(dest_abs, raw_out_dir)
+
+
+def _publish_staged_directory_locked(
     stage_dir: Path,
     dest_abs: Path,
     raw_out_dir: str | Path | None = None,
@@ -575,7 +620,7 @@ def _publish_staged_directory(
     target_label = dest_abs if raw_out_dir is None else raw_out_dir
     if raw_out_dir is not None and Path(raw_out_dir).is_symlink():
         raise ValueError(f"Refusing symlink as golden capture destination: {raw_out_dir!r}")
-    _validate_golden_destination(dest_abs, target_label)
+    _validate_golden_destination_locked(dest_abs, target_label)
 
     if not dest_abs.exists():
         os.replace(stage_dir, dest_abs)
@@ -630,8 +675,21 @@ def _publish_staged_directory(
                 pass
         raise
     else:
-        os.rmdir(backup_dir)
+        try:
+            os.rmdir(backup_dir)
+        except FileNotFoundError:
+            pass
         _unlink_receipt(receipt_path, dest_abs.parent)
+
+
+def _publish_staged_directory(
+    stage_dir: Path,
+    dest_abs: Path,
+    raw_out_dir: str | Path | None = None,
+) -> None:
+    """Publish staged golden fixtures under the per-destination lock."""
+    with _golden_destination_lock(dest_abs):
+        _publish_staged_directory_locked(stage_dir, dest_abs, raw_out_dir=raw_out_dir)
 
 
 def run_capture_golden(
@@ -648,7 +706,7 @@ def run_capture_golden(
     transport_factory=None,
 ) -> Path:
     """Capture real/emulated responses across modes into golden fixture files."""
-    if not confirm_sacrificial_load:
+    if confirm_sacrificial_load is not True:
         raise ValueError("Refusing live stimulus without confirm_sacrificial_load=True.")
     tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
@@ -656,10 +714,6 @@ def run_capture_golden(
     if dest.is_symlink():
         raise ValueError(f"Refusing symlink as golden capture destination: {out_dir!r}")
     dest_abs = dest.resolve()
-    _validate_golden_destination(dest_abs, out_dir)
-
-    dest_abs.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".{dest_abs.name}.staging-", dir=dest_abs.parent))
 
     scenarios = [
         ("normal_linear_fmt21", 21, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
@@ -701,89 +755,111 @@ def run_capture_golden(
         ),
     ]
 
-    try:
-        runs_dir = stage_dir / "_raw_runs"
-        index: dict[str, Any] = {
-            "captured_utc": datetime.now(timezone.utc).isoformat(),
-            "cases": {},
-        }
-        for label, fmt, v0, v1, steps, icomp, mode, auto_abort, expect_auto_abort in scenarios:
-            backend = _make_backend(resource, family, transport_factory=transport_factory)
-            plan = _resistor_plan(
-                family=family,
-                force_slot=force_slot,
-                sense_slot=sense_slot,
-                start_v=v0,
-                stop_v=v1,
-                steps=steps,
-                icomp_a=icomp,
-                output_format=fmt,
-                sweep_mode=mode,
-                auto_abort=auto_abort,
-                max_abs_v=max_v,
-                max_abs_i=icomp,
-            )
-            aborted = False
-            instrument_errors: tuple[int, ...] = ()
-            run_dir: Path
-            try:
-                res = SweepEngine(backend).run(plan, runs_dir)
-                if not res.shutdown_report.confirmed_safe:
-                    raise ShutdownError(
-                        f"Golden capture scenario {label!r} completed without confirmed safe "
-                        "shutdown",
-                        shutdown_report=res.shutdown_report,
-                    )
-                if expect_auto_abort:
-                    raise ProtocolError(
-                        f"Golden capture scenario {label!r} expected compliance auto-abort, "
-                        "but completed normally without hitting compliance/abort"
-                    )
-                run_dir = res.run_dir
-            except MeasurementAbortedError as exc:
-                if exc.shutdown_report is None or not exc.shutdown_report.confirmed_safe:
-                    raise ShutdownError(
-                        f"Golden capture scenario {label!r} aborted without confirmed safe "
-                        "shutdown",
-                        shutdown_report=exc.shutdown_report,
-                    ) from exc
-                # Require explicit instrument abort evidence (e.g. error 227) rather than an
-                # isolated ADC-overflow sentinel without hardware auto-abort.
-                is_compliance_auto_abort = bool(
-                    exc.auto_aborted_by_instrument or 227 in exc.instrument_errors
-                )
-                if not expect_auto_abort or not is_compliance_auto_abort:
-                    raise
-                if exc.run_dir is None:
-                    raise ProtocolError(
-                        f"Golden capture scenario {label!r} aborted without run_dir"
-                    ) from exc
-                aborted = True
-                instrument_errors = exc.instrument_errors
-                run_dir = Path(exc.run_dir)
-
-            rec = RunStore.recover(run_dir)
-            raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
-            raw_bytes = raw_txt_path.read_bytes() if raw_txt_path.is_file() else b""
-            (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
-            index["cases"][label] = {
-                "fmt": fmt,
-                "sweep_mode": int(mode),
-                "steps": steps,
-                "auto_abort": auto_abort,
-                "aborted": aborted,
-                "instrument_errors": list(instrument_errors),
-                "shutdown_confirmed": True,
-                "rows": len(rec.dataframe),
-                "raw_file": f"{label}.raw.txt",
-            }
-
-        (stage_dir / "golden_index.json").write_text(
-            json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
+    with _golden_destination_lock(dest_abs):
+        _validate_golden_destination_locked(dest_abs, out_dir)
+        dest_abs.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=f".{dest_abs.name}.staging-", dir=dest_abs.parent)
         )
-        _publish_staged_directory(stage_dir, dest_abs, raw_out_dir=out_dir)
-    except BaseException:
-        if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+
+        try:
+            runs_dir = stage_dir / "_raw_runs"
+            index: dict[str, Any] = {
+                "captured_utc": datetime.now(timezone.utc).isoformat(),
+                "cases": {},
+            }
+            for (
+                label,
+                fmt,
+                v0,
+                v1,
+                steps,
+                icomp,
+                mode,
+                auto_abort,
+                expect_auto_abort,
+            ) in scenarios:
+                backend = _make_backend(resource, family, transport_factory=transport_factory)
+                plan = _resistor_plan(
+                    family=family,
+                    force_slot=force_slot,
+                    sense_slot=sense_slot,
+                    start_v=v0,
+                    stop_v=v1,
+                    steps=steps,
+                    icomp_a=icomp,
+                    output_format=fmt,
+                    sweep_mode=mode,
+                    auto_abort=auto_abort,
+                    max_abs_v=max_v,
+                    max_abs_i=icomp,
+                )
+                aborted = False
+                instrument_errors: tuple[int, ...] = ()
+                run_dir: Path
+                try:
+                    res = SweepEngine(backend).run(plan, runs_dir)
+                    if not res.shutdown_report.confirmed_safe:
+                        raise ShutdownError(
+                            f"Golden capture scenario {label!r} completed without confirmed safe "
+                            "shutdown",
+                            shutdown_report=res.shutdown_report,
+                        )
+                    if expect_auto_abort:
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} expected compliance auto-abort, "
+                            "but completed normally without hitting compliance/abort"
+                        )
+                    run_dir = res.run_dir
+                except MeasurementAbortedError as exc:
+                    if exc.shutdown_report is None or not exc.shutdown_report.confirmed_safe:
+                        raise ShutdownError(
+                            f"Golden capture scenario {label!r} aborted without confirmed safe "
+                            "shutdown",
+                            shutdown_report=exc.shutdown_report,
+                        ) from exc
+                    # Require explicit instrument abort evidence (e.g. error 227) rather than an
+                    # isolated ADC-overflow sentinel without hardware auto-abort.
+                    is_compliance_auto_abort = bool(
+                        exc.auto_aborted_by_instrument or 227 in exc.instrument_errors
+                    )
+                    if not expect_auto_abort or not is_compliance_auto_abort:
+                        raise
+                    if exc.run_dir is None:
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} aborted without run_dir"
+                        ) from exc
+                    aborted = True
+                    instrument_errors = exc.instrument_errors
+                    run_dir = Path(exc.run_dir)
+
+                rec = RunStore.recover(run_dir)
+                raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
+                raw_bytes = raw_txt_path.read_bytes() if raw_txt_path.is_file() else b""
+                if not raw_bytes.strip() or len(rec.dataframe) == 0:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} produced empty raw fixture or "
+                        f"zero rows (raw_bytes={len(raw_bytes)}, rows={len(rec.dataframe)})"
+                    )
+                (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
+                index["cases"][label] = {
+                    "fmt": fmt,
+                    "sweep_mode": int(mode),
+                    "steps": steps,
+                    "auto_abort": auto_abort,
+                    "aborted": aborted,
+                    "instrument_errors": list(instrument_errors),
+                    "shutdown_confirmed": True,
+                    "rows": len(rec.dataframe),
+                    "raw_file": f"{label}.raw.txt",
+                }
+
+            (stage_dir / "golden_index.json").write_text(
+                json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            _publish_staged_directory_locked(stage_dir, dest_abs, raw_out_dir=out_dir)
+        except BaseException:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
     return dest

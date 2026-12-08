@@ -447,6 +447,7 @@ def test_compiler_rejects_non_bool_protection_flags_and_timing_upper_bounds():
 
 
 def test_compiler_enforces_source_range_floor_and_pcomp_icomp_rules(tmp_path):
+    from pyvar3.instruments.capabilities import SMUModuleType, build_slot_capability
     from pyvar3.sim.dut_models import ResistorDUT
 
     inv = default_lab_e5270b_inventory()
@@ -457,15 +458,17 @@ def test_compiler_enforces_source_range_floor_and_pcomp_icomp_rules(tmp_path):
         src_rng: int,
         icomp_a: float,
         pcomp_w: float | None = None,
+        const_slot: int = 2,
         const_rng: int = 0,
         const_icomp_a: float = 0.01,
+        max_abs_i: float = 1.0,
     ) -> ExperimentPlan:
         return ExperimentPlan(
             name="source_range_pcomp_check",
             instrument_family=InstrumentFamily.E5270B,
             terminals=(
                 TerminalMapping(role="Force", slot=4, measure_current=True),
-                TerminalMapping(role="Return", slot=2, measure_current=True),
+                TerminalMapping(role="Return", slot=const_slot, measure_current=True),
             ),
             inner_sweep=InnerSweepAxis(
                 role="Force",
@@ -486,29 +489,71 @@ def test_compiler_enforces_source_range_floor_and_pcomp_icomp_rules(tmp_path):
             ),
             protection=ProtectionPolicy(
                 max_abs_voltage_by_role={"Force": 60.0, "Return": 1.0},
-                max_abs_current_by_role={"Force": 0.1, "Return": 0.1},
+                max_abs_current_by_role={"Force": max_abs_i, "Return": max_abs_i},
                 allow_high_voltage_above_42v=True,
             ),
             acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
         )
 
-    # Limited-auto 100 V floor (code 14) derates max Icomp to 20 mA even on a 1 V sweep.
-    with pytest.raises(SafetyViolationError, match="limited-auto range floor 100.0 V"):
-        PlanCompiler.compile(_pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.05), inv)
+    # Keysight Table 4-6: 100 V E5287A/E5281B max Icomp depends on ACTUAL voltage (not range):
+    # at 1.0 V (or 0.0 V), 50 mA and 100 mA MUST succeed even on the 100 V limited-auto range!
+    PlanCompiler.compile(_pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.05), inv)
+    PlanCompiler.compile(
+        _pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.1, const_rng=14, const_icomp_a=0.1),
+        inv,
+    )
+    with pytest.raises(SafetyViolationError, match="max 0.1 A at 1.0 V"):
+        PlanCompiler.compile(_pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.101), inv)
 
-    # Same limited-auto 100 V floor enforcement applies to ConstantBias DV channels.
+    # 200 V HPSMU (E5280B) max Icomp DOES depend on output range actually used (Table 4-6):
+    # 100 V range (code 14) caps at 125 mA; 200 V range (code 15) caps at 50 mA even at 1 V.
+    inv_hpsmu = default_lab_e5270b_inventory()
+    hpsmu_slots = dict(inv_hpsmu.slots)
+    hpsmu_slots[4] = build_slot_capability(4, SMUModuleType.E5280B, revision="1")
+    hpsmu_slots[6] = build_slot_capability(6, SMUModuleType.E5280B, revision="1")
+    from dataclasses import replace
+
+    inv_hpsmu = replace(inv_hpsmu, slots=hpsmu_slots, raw_unt=inv_hpsmu.format_unt(mode=1))
+    PlanCompiler.compile(
+        _pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.125, const_slot=6, const_rng=14),
+        inv_hpsmu,
+    )
     with pytest.raises(SafetyViolationError, match="limited-auto range floor 100.0 V"):
         PlanCompiler.compile(
-            _pcomp_plan(stop_v=1.0, src_rng=0, icomp_a=0.01, const_rng=14, const_icomp_a=0.05),
-            inv,
+            _pcomp_plan(stop_v=1.0, src_rng=14, icomp_a=0.2, const_slot=6),
+            inv_hpsmu,
+        )
+    PlanCompiler.compile(
+        _pcomp_plan(stop_v=1.0, src_rng=15, icomp_a=0.05, const_slot=6, const_rng=15),
+        inv_hpsmu,
+    )
+    with pytest.raises(SafetyViolationError, match="limited-auto range floor 200.0 V"):
+        PlanCompiler.compile(
+            _pcomp_plan(stop_v=1.0, src_rng=15, icomp_a=0.1, const_slot=6),
+            inv_hpsmu,
+        )
+    with pytest.raises(SafetyViolationError, match="limited-auto range floor 100.0 V"):
+        PlanCompiler.compile(
+            _pcomp_plan(
+                stop_v=1.0,
+                src_rng=0,
+                icomp_a=0.01,
+                const_slot=6,
+                const_rng=14,
+                const_icomp_a=0.2,
+            ),
+            inv_hpsmu,
         )
 
     # At 50 V without Pcomp, 50 mA violates the 20 mA high-voltage ceiling; WITH Pcomp=2 W,
     # E5260-90010 p. 4-148 allows max module Icomp across ranges in both PlanCompiler & emulator.
     with pytest.raises(SafetyViolationError, match="max 0.02 A at 50.0 V"):
-        PlanCompiler.compile(_pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=None), inv)
+        PlanCompiler.compile(
+            _pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=None, max_abs_i=0.1),
+            inv,
+        )
 
-    valid_pcomp = _pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=2.0)
+    valid_pcomp = _pcomp_plan(stop_v=50.0, src_rng=0, icomp_a=0.05, pcomp_w=2.0, max_abs_i=0.1)
     compiled = PlanCompiler.compile(valid_pcomp, inv)
     assert any(cmd.startswith("WV 4,1,0,0.0,50.0,3,0.05,2.0") for cmd in compiled.preview_commands)
 

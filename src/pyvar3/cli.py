@@ -28,7 +28,7 @@ from pyvar3.instruments.capabilities import (
 )
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.resource_id import resolve_visa_identity
-from pyvar3.instruments.safety import CancellationToken, SafetyLatch
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState
 from pyvar3.instruments.session import exclusive_resource_guard
 from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
@@ -219,7 +219,8 @@ def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
     family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
     report = run_verified_safe_shutdown(args.resource, family=family)
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0 if report["confirmed_safe"] else 2
+    ok = bool(report["confirmed_safe"] and report["latch_state"] == SafetyState.SAFE.value)
+    return 0 if ok else 2
 
 
 def build_parser() -> argparse.ArgumentParser:

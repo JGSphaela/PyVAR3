@@ -34,6 +34,21 @@ def _prepare_rname_input(stripped: str) -> str:
     return "::".join(parts)
 
 
+def is_concrete_visa_resource(resource: str) -> bool:
+    """Return True if ``resource`` is a concrete VISA resource address or ``sim://`` URI."""
+    stripped = resource.strip()
+    if not stripped:
+        return False
+    if stripped.lower().startswith("sim://"):
+        return True
+    prepared = _prepare_rname_input(stripped)
+    try:
+        rname.to_canonical_name(prepared)
+        return True
+    except rname.InvalidResourceName:
+        return False
+
+
 def canonicalize_resource_name(resource: str) -> str:
     """Return a canonical uppercase VISA identity (preserving lowercase ``sim://`` URIs)."""
     stripped = resource.strip()

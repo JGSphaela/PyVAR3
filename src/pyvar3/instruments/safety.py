@@ -16,6 +16,7 @@ from typing import Any
 from pyvar3.exceptions import SafetyLatchError
 from pyvar3.instruments.resource_id import (
     canonicalize_resource_name,
+    is_concrete_visa_resource,
     raw_legacy_resource_key,
     resource_digest,
 )
@@ -137,6 +138,39 @@ def _normalize_latch_resource(resource: str) -> str:
     return canonicalize_resource_name(resource.strip() or "default")
 
 
+def _extract_marker_identity(raw: dict[str, Any]) -> tuple[tuple[str, ...], set[str]]:
+    """Extract authoritative concrete VISA address(es) and non-concrete aliases from marker JSON."""
+    concrete_values: list[str] = []
+    nonconcrete: set[str] = set()
+    for key_field in ("normalized_resource", "resource"):
+        val = raw.get(key_field)
+        if isinstance(val, str) and val.strip():
+            if is_concrete_visa_resource(val):
+                canon = canonicalize_resource_name(val)
+                if canon not in concrete_values:
+                    concrete_values.append(canon)
+            else:
+                nonconcrete.add(raw_legacy_resource_key(val))
+    raw_aliases = raw.get("aliases")
+    if isinstance(raw_aliases, list):
+        for entry in raw_aliases:
+            if isinstance(entry, str) and entry.strip() and not is_concrete_visa_resource(entry):
+                nonconcrete.add(raw_legacy_resource_key(entry))
+    return tuple(concrete_values), nonconcrete
+
+
+def _describe_marker(path: Path, raw: dict[str, Any] | None) -> str:
+    """Return human-readable description of a persisted latch marker file."""
+    if raw is None:
+        return f"{path.name} (unreadable)"
+    concrete_values, _ = _extract_marker_identity(raw)
+    if concrete_values:
+        label = ", ".join(concrete_values)
+    else:
+        label = str(raw.get("normalized_resource") or raw.get("resource") or path.name)
+    return f"{label} ({path.name})"
+
+
 def default_state_root() -> Path:
     """Return base directory for persisted PyVAR3 safety latches and resource locks."""
     override = os.environ.get("PYVAR3_STATE_DIR", "").strip()
@@ -197,6 +231,35 @@ class SafetyLatch:
         self._audit_log: list[str] = []
         self._sync_from_disk_locked()
 
+    @property
+    def normalized_resource(self) -> str:
+        with self._lock:
+            return self._normalized_resource
+
+    @property
+    def has_concrete_identity(self) -> bool:
+        with self._lock:
+            return is_concrete_visa_resource(self._normalized_resource)
+
+    def _self_concrete_locked(self) -> str | None:
+        if is_concrete_visa_resource(self._normalized_resource):
+            return self._normalized_resource
+        return None
+
+    def _self_nonconcrete_aliases_locked(self) -> set[str]:
+        return {
+            k
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+            if k and not is_concrete_visa_resource(k)
+        }
+
+    def _known_digests_locked(self) -> set[str]:
+        return {
+            f"{resource_digest(k)}.json"
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+            if k
+        }
+
     def bind_canonical_resource(
         self,
         canonical_resource: str,
@@ -206,41 +269,125 @@ class SafetyLatch:
         """Bind latch to resolved canonical resource identity (e.g. after VISA alias lookup)."""
         with self._lock:
             canon = canonicalize_resource_name(canonical_resource)
-            merged = set(self._aliases) | set(aliases)
+            canon_is_concrete = is_concrete_visa_resource(canon)
+            raw_candidates = set(self._aliases) | set(aliases)
+            if self._normalized_resource != canon and not is_concrete_visa_resource(
+                self._normalized_resource
+            ):
+                raw_candidates.add(self._normalized_resource)
+
+            # Never retain a conflicting concrete VISA address inside self._aliases.
+            filtered: set[str] = set()
+            for entry in raw_candidates:
+                stripped_entry = entry.strip()
+                if not stripped_entry:
+                    continue
+                if not is_concrete_visa_resource(stripped_entry):
+                    filtered.add(raw_legacy_resource_key(stripped_entry))
+                elif canon_is_concrete and canonicalize_resource_name(stripped_entry) == canon:
+                    legacy_key = raw_legacy_resource_key(stripped_entry)
+                    if legacy_key != canon:
+                        filtered.add(legacy_key)
+            filtered.discard(canon)
+
             if self._normalized_resource != canon:
-                merged.add(self._normalized_resource)
-            merged.discard(canon)
+                self._last_report = None
             self._normalized_resource = canon
-            self._aliases = frozenset(merged)
+            self._aliases = frozenset(filtered)
             if self._persist and self._latch_root is not None:
                 self._latch_file = self._latch_root / f"{resource_digest(canon)}.json"
             self._sync_from_disk_locked()
 
-    def _matches_marker_json(self, raw: dict[str, Any]) -> bool:
-        known = {self._normalized_resource, self._legacy_raw_key, *self._aliases}
-        candidates: set[str] = set()
-        for key_field in ("resource", "normalized_resource"):
-            val = raw.get(key_field)
-            if isinstance(val, str) and val.strip():
-                candidates.add(raw_legacy_resource_key(val))
-                candidates.add(canonicalize_resource_name(val))
-        raw_aliases = raw.get("aliases")
-        if isinstance(raw_aliases, list):
-            for entry in raw_aliases:
-                if isinstance(entry, str) and entry.strip():
-                    candidates.add(raw_legacy_resource_key(entry))
-                    candidates.add(canonicalize_resource_name(entry))
-        return not known.isdisjoint(candidates)
+    def _matches_for_blocking_locked(
+        self,
+        path: Path,
+        raw: dict[str, Any] | None,
+        parse_err: str | None,
+    ) -> bool:
+        """Return True if a persisted marker should block energization for this latch."""
+        if parse_err is not None or raw is None:
+            return path == self._latch_file or path.name in self._known_digests_locked()
+
+        concrete_values, marker_nonconcrete = _extract_marker_identity(raw)
+        self_concrete = self._self_concrete_locked()
+        self_nonconcrete = self._self_nonconcrete_aliases_locked()
+
+        if len(concrete_values) > 1:
+            return (
+                path == self._latch_file
+                or (self_concrete is not None and self_concrete in concrete_values)
+                or bool(self_nonconcrete & marker_nonconcrete)
+            )
+
+        marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
+        if self_concrete is not None and marker_concrete is not None:
+            return marker_concrete == self_concrete or path == self._latch_file
+
+        return path == self._latch_file or bool(self_nonconcrete & marker_nonconcrete)
+
+    def _can_clear_marker_locked(
+        self,
+        path: Path,
+        raw: dict[str, Any] | None,
+        parse_err: str | None,
+        *,
+        explicit_offline: bool,
+    ) -> bool:
+        """Return True only when recovery is unambiguously scoped to clear this marker."""
+        self_concrete = self._self_concrete_locked()
+        explicit_raw_key = self._legacy_raw_key
+        explicit_raw_is_concrete = is_concrete_visa_resource(explicit_raw_key)
+        concrete_spelling_digests = {
+            f"{resource_digest(k)}.json"
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+            if (
+                self_concrete is not None
+                and is_concrete_visa_resource(k)
+                and canonicalize_resource_name(k) == self_concrete
+            )
+        }
+
+        if parse_err is not None or raw is None:
+            if path == self._latch_file or path.name in concrete_spelling_digests:
+                return True
+            return explicit_offline and path.name == f"{resource_digest(explicit_raw_key)}.json"
+
+        concrete_values, marker_nonconcrete = _extract_marker_identity(raw)
+        if len(concrete_values) > 1:
+            return bool(explicit_offline and path == self._latch_file)
+
+        marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
+
+        # Cases 1 & 2: both sides carry concrete VISA addresses -> must match identically.
+        if self_concrete is not None and marker_concrete is not None:
+            return marker_concrete == self_concrete
+
+        # Case 3: concrete latch vs unresolved alias marker -> preserve during live shutdown;
+        # clear offline only if caller explicitly named that unresolved non-concrete alias.
+        if self_concrete is not None and marker_concrete is None:
+            if not explicit_offline:
+                return False
+            return (not explicit_raw_is_concrete) and (explicit_raw_key in marker_nonconcrete)
+
+        # Case 4: unresolved latch vs concrete marker -> never clear a concrete instrument's
+        # marker from an unresolved alias.
+        if self_concrete is None and marker_concrete is not None:
+            return False
+
+        # Case 5: neither side has a concrete VISA address.
+        if path == self._latch_file:
+            return True
+        return (
+            explicit_offline
+            and (not explicit_raw_is_concrete)
+            and (explicit_raw_key in marker_nonconcrete)
+        )
 
     def _matching_disk_markers_locked(
         self,
     ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
         if not self._persist or self._latch_file is None or self._latch_root is None:
             return []
-        known_digests = {
-            f"{resource_digest(k)}.json"
-            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
-        }
         candidates: list[Path] = []
         if self._latch_file.is_file():
             candidates.append(self._latch_file)
@@ -251,15 +398,18 @@ class SafetyLatch:
 
         matched: list[tuple[Path, dict[str, Any] | None, str | None]] = []
         for path in candidates:
+            raw: dict[str, Any] | None = None
+            parse_err: str | None = None
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
                     raise ValueError("Latch file JSON root is not an object")
-                if path == self._latch_file or self._matches_marker_json(raw):
-                    matched.append((path, raw, None))
+                raw = loaded
             except Exception as exc:
-                if path == self._latch_file or path.name in known_digests:
-                    matched.append((path, None, str(exc)))
+                parse_err = str(exc)
+
+            if self._matches_for_blocking_locked(path, raw, parse_err):
+                matched.append((path, raw, parse_err))
         return matched
 
     def _sync_from_disk_locked(self) -> None:
@@ -277,6 +427,14 @@ class SafetyLatch:
             if parse_err is not None or raw is None:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = f"Corrupt safety latch file {path}: {parse_err}"
+                return
+            concrete_values, _ = _extract_marker_identity(raw)
+            if len(concrete_values) > 1:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = (
+                    f"Corrupt safety latch file {path}: conflicting concrete addresses "
+                    f"{', '.join(concrete_values)}"
+                )
                 return
             disk_state = str(raw.get("state") or "")
             disk_owner = raw.get("owner_id")
@@ -319,6 +477,7 @@ class SafetyLatch:
             payload = {
                 "resource": self.resource,
                 "normalized_resource": self._normalized_resource,
+                "canonical_resolved": is_concrete_visa_resource(self._normalized_resource),
                 "aliases": sorted(self._aliases),
                 "state": state.value,
                 "owner_id": self._owner_id,
@@ -344,13 +503,28 @@ class SafetyLatch:
                 f"Failed persisting safety marker ({state.value}) for {self.resource!r}: {exc}"
             ) from exc
 
-    def _clear_persisted_fault_locked(self) -> None:
+    def _clear_persisted_fault_locked(
+        self,
+        *,
+        explicit_offline: bool = False,
+    ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
         if not self._persist or self._latch_file is None:
-            return
-        to_remove = [path for path, _, _ in self._matching_disk_markers_locked()]
-        if self._latch_file.exists() and self._latch_file not in to_remove:
-            to_remove.append(self._latch_file)
-        for path in to_remove:
+            return []
+        markers = self._matching_disk_markers_locked()
+        clearable: list[Path] = []
+        preserved: list[tuple[Path, dict[str, Any] | None, str | None]] = []
+        for path, raw, parse_err in markers:
+            if self._can_clear_marker_locked(
+                path, raw, parse_err, explicit_offline=explicit_offline
+            ):
+                clearable.append(path)
+            else:
+                preserved.append((path, raw, parse_err))
+
+        if not markers and self._latch_file.exists():
+            clearable.append(self._latch_file)
+
+        for path in clearable:
             try:
                 if path.exists():
                     path.unlink()
@@ -358,6 +532,7 @@ class SafetyLatch:
                 raise SafetyLatchError(
                     f"Failed clearing safety latch file {path}: {exc}"
                 ) from exc
+        return preserved
 
     @property
     def state(self) -> SafetyState:
@@ -409,10 +584,25 @@ class SafetyLatch:
         with self._lock:
             self._last_report = report
             if report.confirmed_safe:
-                self._clear_persisted_fault_locked()
-                self._state = SafetyState.SAFE
-                self._fault_reason = None
-                self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
+                preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                self._sync_from_disk_locked()
+                if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                    preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
+                    target = preserved_desc or self._latch_file
+                    detail = (
+                        f"Shutdown verified for {self._normalized_resource}, but preserved "
+                        f"ambiguous/unresolved safety marker(s): {target}"
+                    )
+                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                    self._fault_reason = detail
+                    self._audit_log.append(
+                        f"PRESERVED AMBIGUOUS LATCH ({detail}) @ {report.timestamp_utc}"
+                    )
+                    logger.warning("SafetyLatch for %s: %s", self.resource, detail)
+                else:
+                    self._state = SafetyState.SAFE
+                    self._fault_reason = None
+                    self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
             else:
                 self._fault_reason = (
                     "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
@@ -433,7 +623,18 @@ class SafetyLatch:
         if not note:
             raise ValueError("Operator recovery note must be non-empty")
         with self._lock:
-            self._clear_persisted_fault_locked()
+            preserved = self._clear_persisted_fault_locked(explicit_offline=True)
+            self._sync_from_disk_locked()
+            if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
+                detail = (
+                    f"Cannot auto-clear preserved safety marker(s) for {self.resource!r}: "
+                    f"{preserved_desc or self._latch_file}. Target the concrete canonical VISA "
+                    "address or explicit alias directly to acknowledge recovery."
+                )
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = detail
+                raise SafetyLatchError(detail)
             self._state = SafetyState.SAFE
             self._fault_reason = None
             ts = datetime.now(timezone.utc).isoformat()

@@ -388,8 +388,11 @@ def run_verified_safe_shutdown(
         report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
         out = report.to_dict()
         out["resource"] = resource
+        out["canonical_resource"] = backend.session.normalized_resource
         out["family"] = family.value
         out["latch_state"] = backend.safety_latch.state.value
+        if backend.safety_latch.fault_reason:
+            out["latch_fault_reason"] = backend.safety_latch.fault_reason
         return out
     finally:
         backend.close()

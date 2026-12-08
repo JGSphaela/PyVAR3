@@ -29,6 +29,7 @@ from pyvar3.instruments.flex_parser import (
     ParsedSweepResult,
     parse_sweep_response,
 )
+from pyvar3.instruments.resource_id import is_concrete_visa_resource, resolve_visa_identity
 from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState, ShutdownReport
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.transport import VisaTransport
@@ -153,6 +154,15 @@ class SMUInstrumentBackend(ABC):
             transport_factory=transport_factory,
             resource_manager=resource_manager,
         )
+        if resource_manager is not None or (
+            transport_factory is None and not is_concrete_visa_resource(resource)
+        ):
+            canon, aliases = resolve_visa_identity(
+                resource,
+                resource_manager=resource_manager,
+                allow_open_rm=(resource_manager is None and transport_factory is None),
+            )
+            self.safety_latch.bind_canonical_resource(canon, aliases=aliases)
         self._last_abort_escalated: bool = False
         self._last_abort_latency_s: float | None = None
         self._last_abort_command_ack: bool = False

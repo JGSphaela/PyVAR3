@@ -273,6 +273,7 @@ def test_emulator_table_4_6_dv_wv_icomp_range_distinction():
     # E5280B at 1 V on 100 V range (code 14) caps at 125 mA per Table 4-6.
     inv_hpsmu = default_lab_e5270b_inventory()
     slots = dict(inv_hpsmu.slots)
+    slots.pop(3, None)
     slots[4] = build_slot_capability(4, SMUModuleType.E5280B, revision="1")
     inv_hpsmu = replace(inv_hpsmu, slots=slots, raw_unt=inv_hpsmu.format_unt(mode=1))
     emu_hpsmu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=inv_hpsmu)

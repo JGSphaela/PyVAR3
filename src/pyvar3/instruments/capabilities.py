@@ -154,6 +154,19 @@ class SMUSlotCapability:
     supports_hradc: bool = True
     slot_span: int = 1
 
+    @property
+    def occupied_slots(self) -> tuple[int, ...]:
+        """Return physical slots claimed by this module (including dual-slot HPSMUs)."""
+        if self.slot_span == 1:
+            return (self.slot,)
+        if self.module_type == SMUModuleType.E5280B:
+            # Keysight E5260/E5270 User's Guide (9018-01855 p. 36): higher slot is channel number.
+            return (self.slot - 1, self.slot)
+        if self.module_type == SMUModuleType.B1510A:
+            # Keysight B1500 Programming Guide (9018-01851): lower slot is channel number.
+            return (self.slot, self.slot + 1)
+        return tuple(range(self.slot, self.slot + self.slot_span))
+
     def max_icomp_for_voltage(
         self,
         abs_voltage_v: float,
@@ -319,6 +332,8 @@ def build_slot_capability(
             has_verified_asu=has_verified_asu,
         )
     if module_type == SMUModuleType.B1510A:
+        if not (1 <= slot <= 9):
+            raise ValueError(f"B1510A occupies 2 slots and cannot use primary channel {slot}")
         return SMUSlotCapability(
             slot=slot,
             module_type=module_type,
@@ -384,6 +399,40 @@ def expected_slots_for_mainframe(family: InstrumentFamily, model: str = "") -> i
     return 8
 
 
+def validate_slot_footprints(
+    slots: dict[int, SMUSlotCapability],
+    *,
+    family: InstrumentFamily,
+    max_slots: int,
+    unsupported_slots: dict[int, str] | None = None,
+) -> None:
+    """Validate that no two installed modules overlap on physical mainframe slots."""
+    claimed_by: dict[int, tuple[int, str]] = {}
+    for slot_num, cap in sorted(slots.items()):
+        for phys_slot in cap.occupied_slots:
+            if not (1 <= phys_slot <= max_slots):
+                raise ValueError(
+                    f"{cap.module_type.value} in channel {slot_num} occupies physical slot "
+                    f"{phys_slot}, outside {family.value} frame range 1..{max_slots}"
+                )
+            if phys_slot in claimed_by:
+                prev_slot, prev_label = claimed_by[phys_slot]
+                raise ValueError(
+                    f"Physical slot {phys_slot} overlap: {prev_label} (channel {prev_slot}) "
+                    f"conflicts with {cap.module_type.value} (channel {slot_num})"
+                )
+            claimed_by[phys_slot] = (slot_num, cap.module_type.value)
+
+    if unsupported_slots:
+        for u_slot, u_name in sorted(unsupported_slots.items()):
+            if u_slot in claimed_by:
+                prev_slot, prev_label = claimed_by[u_slot]
+                raise ValueError(
+                    f"Physical slot {u_slot} overlap: {prev_label} (channel {prev_slot}) "
+                    f"conflicts with {u_name} (slot {u_slot})"
+                )
+
+
 def validate_manual_slots(
     manual_slots: dict[int, SMUSlotCapability],
     *,
@@ -441,6 +490,7 @@ def validate_manual_slots(
                 revision=cap.revision,
                 has_verified_asu=True,
             )
+    validate_slot_footprints(resolved_manual, family=family, max_slots=max_slots)
     return resolved_manual
 
 
@@ -533,6 +583,23 @@ def parse_unt_inventory(
             )
         if slot_num not in supported_slots:
             raise ValueError(f"ASU cannot be attached to empty or missing slot {slot_num}")
+
+    if supported_slots:
+        if family is not None:
+            footprint_family = family
+        elif any(
+            cap.module_type in FAMILY_COMPATIBLE_MODULE_TYPES[InstrumentFamily.B1500]
+            for cap in supported_slots.values()
+        ):
+            footprint_family = InstrumentFamily.B1500
+        else:
+            footprint_family = InstrumentFamily.E5270B
+        validate_slot_footprints(
+            supported_slots,
+            family=footprint_family,
+            max_slots=len(slot_entries),
+            unsupported_slots=unsupported_slots,
+        )
 
     return ParsedUntInventory(
         control_info=control_info,
@@ -651,6 +718,7 @@ class MainframeInventory:
                 revision=str(item.get("revision", "")),
                 has_verified_asu=has_asu,
             )
+        validate_slot_footprints(slots, family=family, max_slots=max_slots)
         return cls(
             family=family,
             model=model,

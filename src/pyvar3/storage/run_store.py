@@ -33,6 +33,7 @@ from pyvar3.instruments.capabilities import MainframeInventory, SweepMode
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
     ParsedSweepResult,
+    default_source_grid_tolerance_v,
     parse_sweep_response,
 )
 from pyvar3.instruments.safety import ShutdownReport, _fsync_directory
@@ -479,6 +480,14 @@ def _build_recovery_spec(
     if isinstance(fmt_mode, bool) or not isinstance(fmt_mode, int):
         fmt_mode = 1
 
+    src_rng_raw = inner.get("source_range_code", 0)
+    src_rng = (
+        src_rng_raw
+        if not isinstance(src_rng_raw, bool) and isinstance(src_rng_raw, int)
+        else 0
+    )
+    inner_tol = default_source_grid_tolerance_v(inner_grid, source_range_code=src_rng)
+
     meas_terms = [t for t in terminals if t.measure_current or t.measure_voltage]
     if not meas_terms:
         raise ValueError("requested_plan has no measured terminals")
@@ -498,6 +507,8 @@ def _build_recovery_spec(
         sweep_mode=mode,
         steps=steps,
         timestamps_enabled=timestamps_enabled,
+        expected_source_values=inner_grid,
+        source_value_tolerance=inner_tol,
     )
     fallback_curves = _build_fallback_curves(req_plan)
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
@@ -580,14 +591,18 @@ def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str
     return list(empty_df.columns)
 
 
-def _canonical_header_for_record(rec: dict[str, Any], spec: RecoverySpec | None) -> bytes | None:
-    """Return serialized canonical CSV header bytes derived from manifest metadata, if valid."""
+def _candidate_column_lists(rec: dict[str, Any], spec: RecoverySpec | None) -> list[list[str]]:
+    """Return canonical column schema list plus legacy v2 schema (without ``reported_*``)."""
     if spec is None:
-        return None
+        return []
     cols = _expected_chunk_columns(rec, spec)
     if cols is None:
-        return None
-    return _csv_row_line(cols)
+        return []
+    candidates = [cols]
+    rep_col = f"reported_{spec[0]}_V"
+    if rep_col in cols:
+        candidates.append([c for c in cols if c != rep_col])
+    return candidates
 
 
 def _candidate_headers_for_rec(
@@ -596,9 +611,10 @@ def _candidate_headers_for_rec(
     spec: RecoverySpec | None,
 ) -> list[bytes]:
     headers = list(base_headers)
-    canon_hdr = _canonical_header_for_record(rec, spec)
-    if canon_hdr is not None and canon_hdr not in headers:
-        headers.append(canon_hdr)
+    for cols in _candidate_column_lists(rec, spec):
+        canon_hdr = _csv_row_line(cols)
+        if canon_hdr not in headers:
+            headers.append(canon_hdr)
     return headers
 
 
@@ -855,14 +871,15 @@ def _parse_csv_chunk_slice(
         use_header_bytes = raw_header_bytes
         use_cols = raw_header_cols
     elif spec is not None:
-        expected_cols = _expected_chunk_columns(rec, spec)
-        if expected_cols is not None and len(first_fields) == len(expected_cols):
-            if raw_header_bytes is not None and raw_header_cols == expected_cols:
-                use_header_bytes = raw_header_bytes
-                use_cols = raw_header_cols
-            else:
-                use_header_bytes = _csv_row_line(expected_cols)
-                use_cols = expected_cols
+        for cand_cols in _candidate_column_lists(rec, spec):
+            if len(first_fields) == len(cand_cols):
+                if raw_header_bytes is not None and raw_header_cols == cand_cols:
+                    use_header_bytes = raw_header_bytes
+                    use_cols = raw_header_cols
+                else:
+                    use_header_bytes = _csv_row_line(cand_cols)
+                    use_cols = cand_cols
+                break
 
     if use_header_bytes is None:
         return None, [
@@ -1608,14 +1625,23 @@ class RunStore:
                             offset += rec_rows
                         if not id_mismatch:
                             if spec is not None:
-                                fallback_curves = spec[4]
+                                inner_role, inner_grid, _, schema, fallback_curves = spec
+                                inner_tol = (
+                                    schema.source_value_tolerance
+                                    if schema.source_value_tolerance is not None
+                                    else default_source_grid_tolerance_v(inner_grid)
+                                )
                                 row_offset = 0
                                 for rec in committed_records:
                                     cid = int(rec["chunk_id"])
                                     rec_rows = int(rec.get("row_count", 0))
+                                    sub = (
+                                        prefix_df.iloc[row_offset : row_offset + rec_rows]
+                                        if rec_rows > 0
+                                        else prefix_df.iloc[0:0]
+                                    )
                                     if cid in fallback_curves and rec_rows > 0:
                                         exp_outer, exp_const = fallback_curves[cid]
-                                        sub = prefix_df.iloc[row_offset : row_offset + rec_rows]
                                         for role, exp_val in (
                                             list(exp_outer.items()) + list(exp_const.items())
                                         ):
@@ -1640,6 +1666,39 @@ class RunStore:
                                                         f"({exp_val})"
                                                     )
                                                     break
+                                    if (
+                                        rec.get("is_complete") is True
+                                        and rec_rows == len(inner_grid)
+                                        and rec_rows > 0
+                                    ):
+                                        inner_set_col = f"set_{inner_role}_V"
+                                        if inner_set_col in sub.columns:
+                                            vals = sub[inner_set_col].tolist()
+                                            if any(
+                                                isinstance(v, bool)
+                                                or not isinstance(v, (int, float))
+                                                or not math.isfinite(float(v))
+                                                or abs(float(v) - exp_v) > inner_tol
+                                                for v, exp_v in zip(vals, inner_grid)
+                                            ):
+                                                integrity_errors.append(
+                                                    f"CSV {inner_set_col} values for chunk {cid} "
+                                                    "disagree with compiled inner sweep grid"
+                                                )
+                                        inner_rep_col = f"reported_{inner_role}_V"
+                                        if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
+                                            vals = sub[inner_rep_col].tolist()
+                                            if any(
+                                                isinstance(v, bool)
+                                                or not isinstance(v, (int, float))
+                                                or not math.isfinite(float(v))
+                                                or abs(float(v) - exp_v) > inner_tol
+                                                for v, exp_v in zip(vals, inner_grid)
+                                            ):
+                                                integrity_errors.append(
+                                                    f"CSV {inner_rep_col} values for chunk {cid} "
+                                                    "disagree with compiled inner sweep grid"
+                                                )
                                     row_offset += rec_rows
                             df = prefix_df
                             csv_prefix_ok = True

@@ -423,7 +423,8 @@ def test_malformed_or_sentinel_source_tokens_fail_completion_and_bit2_is_ambiguo
     df_s = build_chunk_dataframe(
         0, compiled.curves[0], compiled, res_sentinel, monotonic_s=0.1, timestamp_utc="now"
     )
-    assert math.isnan(df_s["set_Force_V"].iloc[0])
+    assert df_s["set_Force_V"].iloc[0] == pytest.approx(0.0)
+    assert math.isnan(df_s["reported_Force_V"].iloc[0])
 
     # 4. End-to-end 11-point E5270B runs with tampered first source token MUST NOT finish CLEAN!
     for case_name, bad_first_src in (
@@ -447,3 +448,130 @@ def test_malformed_or_sentinel_source_tokens_fail_completion_and_bit2_is_ambiguo
         rec = RunStore.recover(exc_info.value.run_dir)
         assert rec.is_clean is False
         assert rec.status["state"] == "ABORTED"
+
+
+def test_ordinary_sweep_rejects_well_formed_wrong_source_grid_and_preserves_distinct_coords(
+    tmp_path,
+):
+    import json
+    import re
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    plan_21 = ExperimentPlan(
+        name="ordinary_21pt_grid_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=21, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 1. Tamper ONLY returned source coordinates to +0.05 V while keeping W/E, count, & meas valid.
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    orig_read = tr.read
+
+    def _constant_005_src_read() -> str:
+        payload = orig_read()
+        return re.sub(
+            r"  ([WE])Dv[+-]\d+\.\d+E[+-]\d+",
+            lambda m: f"  {m.group(1)}Dv+5.000000E-02",
+            payload,
+        )
+
+    tr.read = _constant_005_src_read  # type: ignore[method-assign]
+    backend = E5270BBackend("MOCK::ORDINARY_BAD_GRID", transport_factory=lambda _r, _t: tr)
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        SweepEngine(backend).run(plan_21, tmp_path / "wrong_grid")
+
+    assert exc_info.value.mode == "source_grid_mismatch"
+    assert exc_info.value.shutdown_report.confirmed_safe is True
+    assert emu.enabled_channels == set()
+
+    run_dir = exc_info.value.run_dir
+    assert run_dir is not None
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "ABORTED"
+
+    rec = RunStore.recover(run_dir)
+    assert rec.is_clean is False
+    assert len(rec.dataframe) == 21
+    assert any("disagrees with expected" in e for e in rec.integrity_errors) or any(
+        "incomplete" in e.lower() for e in rec.integrity_errors
+    )
+    # Commanded set_Force_V (0..0.5 V) and returned reported_Force_V (0.05 V) stay distinct!
+    assert rec.dataframe["set_Force_V"].tolist() == pytest.approx(
+        [0.5 * i / 20 for i in range(21)]
+    )
+    assert rec.dataframe["reported_Force_V"].tolist() == pytest.approx([0.05] * 21)
+
+    # Deleting data.csv STILL rebuilds all 21 rows from raw with distinct commanded vs reported V.
+    (run_dir / "data.csv").unlink()
+    rec_raw = RunStore.recover(run_dir)
+    assert rec_raw.is_clean is False
+    assert len(rec_raw.dataframe) == 21
+    assert rec_raw.dataframe["set_Force_V"].tolist() == pytest.approx(
+        [0.5 * i / 20 for i in range(21)]
+    )
+    assert rec_raw.dataframe["reported_Force_V"].tolist() == pytest.approx([0.05] * 21)
+
+    # 2. Positive control: normal DAC-resolution rounding (+12 uV vs 50 uV tol on 0-0.5 V) passes!
+    emu_ok = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_ok = MockVisaTransport(emu_ok)
+    orig_read_ok = tr_ok.read
+
+    def _dac_rounded_read() -> str:
+        payload = orig_read_ok()
+
+        def _nudge(m: re.Match[str]) -> str:
+            val = float(m.group(2)) + 1.2e-5
+            mant, exp = f"{val:+.6E}".split("E")
+            return f"  {m.group(1)}Dv{mant}E{exp[0]}{int(exp[1:]):02d}"
+
+        return re.sub(r"  ([WE])Dv([+-]\d+\.\d+E[+-]\d+)", _nudge, payload)
+
+    tr_ok.read = _dac_rounded_read  # type: ignore[method-assign]
+    res_ok = SweepEngine(
+        E5270BBackend("MOCK::ORDINARY_DAC_TOL", transport_factory=lambda _r, _t: tr_ok)
+    ).run(plan_21, tmp_path / "dac_tol_ok")
+    assert res_ok.final_state == "COMPLETED"
+    rec_ok = RunStore.recover(res_ok.run_dir)
+    assert rec_ok.is_clean is True
+    assert len(rec_ok.dataframe) == 21
+    assert rec_ok.dataframe["set_Force_V"].tolist() == pytest.approx(
+        [0.5 * i / 20 for i in range(21)]
+    )
+    assert rec_ok.dataframe["reported_Force_V"].tolist() == pytest.approx(
+        [0.5 * i / 20 + 1.2e-5 for i in range(21)], abs=1e-6
+    )

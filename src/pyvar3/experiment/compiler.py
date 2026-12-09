@@ -22,8 +22,12 @@ from pyvar3.instruments.capabilities import (
     SMUSlotCapability,
     expected_slots_for_mainframe,
     max_sweep_steps_for_family,
+    validate_slot_footprints,
 )
-from pyvar3.instruments.flex_parser import ExpectedSweepSchema
+from pyvar3.instruments.flex_parser import (
+    ExpectedSweepSchema,
+    default_source_grid_tolerance_v,
+)
 
 _MAX_BUFFER_ITEMS_E5270B = 34034  # E5260-90010 Error 260 limit
 _DEFAULT_UNSPECIFIED_ICOMP_A = 1e-4  # Fallback current compliance when explicitly permitted
@@ -281,6 +285,14 @@ class PlanCompiler:
                     f"Inventory slot {inv_slot} module {inv_cap.module_type.value} is "
                     f"incompatible with {inventory.family.value}"
                 )
+        try:
+            validate_slot_footprints(
+                inventory.slots,
+                family=inventory.family,
+                max_slots=max_slots,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
 
         # 1. Terminal uniqueness & slot existence checks.
         role_to_term = {}
@@ -792,6 +804,10 @@ class PlanCompiler:
             sweep_mode=inner.mode,
             steps=inner.steps,
             timestamps_enabled=acq.timestamps_enabled,
+            expected_source_values=inner_grid,
+            source_value_tolerance=default_source_grid_tolerance_v(
+                inner_grid, source_range_code=inner.source_range_code
+            ),
         )
 
         exec_cfg = SweepExecutionConfig(

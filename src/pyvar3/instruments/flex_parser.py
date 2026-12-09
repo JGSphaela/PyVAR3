@@ -10,10 +10,14 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag
-from typing import Literal
+from typing import Literal, Sequence
 
 from pyvar3.exceptions import ProtocolError
-from pyvar3.instruments.capabilities import SweepMode
+from pyvar3.instruments.capabilities import (
+    VOLTAGE_RANGE_FULLSCALE_V,
+    VOLTAGE_RESOLUTION_BY_FULLSCALE_V,
+    SweepMode,
+)
 
 
 class StatusFlag(IntFlag):
@@ -172,6 +176,27 @@ class ParsedToken:
         return describe_status_flags(self.status_flags, status_code=self.status_code)
 
 
+def default_source_grid_tolerance_v(
+    expected_values: Sequence[float],
+    *,
+    source_range_code: int = 0,
+) -> float:
+    """Return physical source-coordinate tolerance from Keysight Table 4-6 DAC resolution."""
+    max_abs_v = max((abs(float(v)) for v in expected_values), default=0.0)
+    range_floor_v = (
+        VOLTAGE_RANGE_FULLSCALE_V.get(source_range_code, 0.0)
+        if source_range_code > 0
+        else 0.0
+    )
+    eff_fs = max(max_abs_v, range_floor_v)
+    dac_res_v = VOLTAGE_RESOLUTION_BY_FULLSCALE_V[-1][1]
+    for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
+        if eff_fs <= full_scale:
+            dac_res_v = res
+            break
+    return max(2.0 * dac_res_v, 1e-4 * max_abs_v)
+
+
 @dataclass(frozen=True)
 class ExpectedSweepSchema:
     """Expected response structure derived from the compiled measurement setup."""
@@ -185,6 +210,8 @@ class ExpectedSweepSchema:
     sweep_mode: SweepMode
     steps: int
     timestamps_enabled: bool = False
+    expected_source_values: tuple[float, ...] | None = None
+    source_value_tolerance: float | None = None
 
     def __post_init__(self) -> None:
         if self.fmt not in (1, 5, 11, 15, 21, 25):
@@ -200,6 +227,32 @@ class ExpectedSweepSchema:
                 raise ValueError(f"Missing measured_types entry for channel {ch}")
         if self.fmt_mode == 1 and self.source_channel is None:
             raise ValueError("source_channel is required when fmt_mode == 1")
+        if self.expected_source_values is not None:
+            if len(self.expected_source_values) != self.expected_points:
+                raise ValueError(
+                    f"expected_source_values length ({len(self.expected_source_values)}) "
+                    f"must equal expected_points ({self.expected_points})"
+                )
+            for val in self.expected_source_values:
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(float(val))
+                ):
+                    raise ValueError(
+                        f"expected_source_values entries must be finite, got {val!r}"
+                    )
+        if self.source_value_tolerance is not None:
+            if (
+                isinstance(self.source_value_tolerance, bool)
+                or not isinstance(self.source_value_tolerance, (int, float))
+                or not math.isfinite(float(self.source_value_tolerance))
+                or float(self.source_value_tolerance) < 0.0
+            ):
+                raise ValueError(
+                    f"source_value_tolerance must be finite >= 0, "
+                    f"got {self.source_value_tolerance!r}"
+                )
 
     @property
     def expected_points(self) -> int:
@@ -227,6 +280,7 @@ class ParsedPointRecord:
     measurements: dict[int, ParsedToken]
     timestamps: dict[int, ParsedToken]
     is_complete: bool
+    source_matches_expected: bool = True
 
 
 @dataclass(frozen=True)
@@ -394,8 +448,10 @@ def parse_sweep_response(
             raw_tokens=(),
         )
 
+    other_anomalies_seen = False
     if any(seg == "" for seg in raw_segments):
         anomalies.append("Empty comma-separated token detected (possible truncated framing)")
+        other_anomalies_seen = True
 
     decoded_tokens: list[ParsedToken] = []
     for idx, seg in enumerate(raw_segments):
@@ -405,6 +461,7 @@ def parse_sweep_response(
             decoded_tokens.append(decode_token(seg, fmt=schema.fmt))
         except ProtocolError as exc:
             anomalies.append(f"Token {idx}: {exc}")
+            other_anomalies_seen = True
             # Stop consuming after malformed payload to avoid desynced point boundaries.
             break
 
@@ -413,12 +470,25 @@ def parse_sweep_response(
             f"NUB? count mismatch: instrument reported {expected_nub} tokens, "
             f"received {len(raw_segments)}"
         )
+        other_anomalies_seen = True
 
     points: list[ParsedPointRecord] = []
     cursor = 0
     n_toks = len(decoded_tokens)
     sentinel_abort_seen = False
     final_marker_seen = False
+    source_grid_mismatch_seen = False
+    source_grid_mismatch_count = 0
+    expected_source_vals = schema.expected_source_values
+    source_grid_tol = (
+        schema.source_value_tolerance
+        if schema.source_value_tolerance is not None
+        else (
+            default_source_grid_tolerance_v(expected_source_vals)
+            if expected_source_vals is not None
+            else 0.0
+        )
+    )
 
     point_idx = 0
     while cursor < n_toks:
@@ -434,6 +504,7 @@ def parse_sweep_response(
             if schema.timestamps_enabled:
                 if cursor >= n_toks:
                     point_ok = False
+                    other_anomalies_seen = True
                     anomalies.append(
                         f"Point {point_idx}: truncated before timestamp for channel {ch}"
                     )
@@ -442,6 +513,7 @@ def parse_sweep_response(
                 cursor += 1
                 if t_tok.data_type != "T" or t_tok.slot != ch:
                     point_ok = False
+                    other_anomalies_seen = True
                     anomalies.append(
                         f"Point {point_idx}: expected timestamp T on slot {ch}, "
                         f"got {t_tok.raw_token!r}"
@@ -449,12 +521,14 @@ def parse_sweep_response(
                     break
                 if ch in timestamps:
                     point_ok = False
+                    other_anomalies_seen = True
                     anomalies.append(f"Point {point_idx}: duplicate timestamp for slot {ch}")
                     break
                 timestamps[ch] = t_tok
 
             if cursor >= n_toks:
                 point_ok = False
+                other_anomalies_seen = True
                 anomalies.append(f"Point {point_idx}: missing measurement for channel {ch}")
                 break
             m_tok = decoded_tokens[cursor]
@@ -465,6 +539,7 @@ def parse_sweep_response(
 
             if m_tok.slot != ch and m_tok.slot != -1:
                 point_ok = False
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: expected slot {ch} ({expected_dtype}), "
                     f"got slot {m_tok.slot} in {m_tok.raw_token!r}"
@@ -472,6 +547,7 @@ def parse_sweep_response(
                 break
             if m_tok.is_source_setup or m_tok.step_boundary != StepBoundary.NONE:
                 point_ok = False
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: unexpected source setup token {m_tok.raw_token!r} "
                     f"where measurement for slot {ch} was expected"
@@ -479,6 +555,7 @@ def parse_sweep_response(
                 break
             if m_tok.data_type != expected_dtype and m_tok.data_type != "Z":
                 point_ok = False
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: expected dtype {expected_dtype} on slot {ch}, "
                     f"got {m_tok.data_type} in {m_tok.raw_token!r}"
@@ -486,6 +563,7 @@ def parse_sweep_response(
                 break
             if ch in measurements:
                 point_ok = False
+                other_anomalies_seen = True
                 anomalies.append(f"Point {point_idx}: duplicate measurement for slot {ch}")
                 break
             measurements[ch] = m_tok
@@ -509,6 +587,7 @@ def parse_sweep_response(
         # Expect sweep source token if fmt_mode == 1.
         if schema.fmt_mode == 1:
             if cursor >= n_toks:
+                other_anomalies_seen = True
                 anomalies.append(f"Point {point_idx}: missing sweep source token")
                 points.append(
                     ParsedPointRecord(
@@ -530,6 +609,7 @@ def parse_sweep_response(
                 StepBoundary.INTERMEDIATE,
                 StepBoundary.FINAL,
             ):
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: expected source token with W/E boundary marker, "
                     f"got {s_tok.raw_token!r}"
@@ -548,6 +628,7 @@ def parse_sweep_response(
                 )
                 break
             if s_tok.slot != schema.source_channel:
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: source token slot {s_tok.slot} != expected "
                     f"source_channel {schema.source_channel}"
@@ -566,6 +647,7 @@ def parse_sweep_response(
                 )
                 break
             if s_tok.data_type != schema.source_type:
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Point {point_idx}: source token dtype {s_tok.data_type} != "
                     f"{schema.source_type}"
@@ -600,10 +682,35 @@ def parse_sweep_response(
         if source_tok is not None and not source_valid:
             if source_tok.is_sentinel_overflow:
                 sentinel_abort_seen = True
+            other_anomalies_seen = True
             anomalies.append(
                 f"Point {point_idx}: invalid or non-finite sweep source coordinate "
                 f"in {source_tok.raw_token!r}"
             )
+
+        source_matches_expected = True
+        if source_tok is not None and source_valid and expected_source_vals is not None:
+            if point_idx < len(expected_source_vals):
+                exp_val = expected_source_vals[point_idx]
+                if abs(source_tok.numeric_value - exp_val) > source_grid_tol:
+                    source_matches_expected = False
+                    source_grid_mismatch_seen = True
+                    source_grid_mismatch_count += 1
+                    if source_grid_mismatch_count <= 10:
+                        anomalies.append(
+                            f"Point {point_idx}: returned source coordinate "
+                            f"{source_tok.numeric_value:g} disagrees with expected "
+                            f"{exp_val:g} (tol={source_grid_tol:g})"
+                        )
+            else:
+                source_matches_expected = False
+                source_grid_mismatch_seen = True
+                source_grid_mismatch_count += 1
+                if source_grid_mismatch_count <= 10:
+                    anomalies.append(
+                        f"Point {point_idx}: returned source coordinate beyond expected "
+                        f"grid length {len(expected_source_vals)}"
+                    )
 
         points.append(
             ParsedPointRecord(
@@ -618,33 +725,46 @@ def parse_sweep_response(
                 source_token=source_tok,
                 measurements=measurements,
                 timestamps=timestamps,
-                is_complete=source_valid,
+                is_complete=(source_valid and source_matches_expected),
+                source_matches_expected=source_matches_expected,
             )
         )
         point_idx += 1
 
         if final_marker_seen:
             if cursor < n_toks:
+                other_anomalies_seen = True
                 anomalies.append(
                     f"Unexpected trailing tokens after final E marker ({n_toks - cursor} extra)"
                 )
             break
+
+    if source_grid_mismatch_count > 10:
+        anomalies.append(
+            f"... ({source_grid_mismatch_count} total source coordinate mismatches)"
+        )
 
     # Verify point count and marker completeness.
     incomplete_reason: str | None = None
     if sentinel_abort_seen:
         incomplete_reason = "auto_aborted_sentinel"
         anomalies.append("Sentinel overflow/auto-abort reading (199.999E+99) encountered")
-    elif anomalies:
+    elif other_anomalies_seen:
         incomplete_reason = "protocol_anomaly"
     elif len(points) != schema.expected_points:
-        incomplete_reason = "point_count_mismatch"
+        incomplete_reason = (
+            "source_grid_mismatch" if source_grid_mismatch_seen else "point_count_mismatch"
+        )
         anomalies.append(
             f"Expected {schema.expected_points} sweep points, parsed {len(points)}"
         )
     elif schema.fmt_mode == 1 and not final_marker_seen:
         incomplete_reason = "missing_final_marker"
         anomalies.append("Sweep ended without final 'E' source boundary marker")
+    elif source_grid_mismatch_seen:
+        incomplete_reason = "source_grid_mismatch"
+    elif anomalies:
+        incomplete_reason = "protocol_anomaly"
     elif not all(p.is_complete for p in points):
         incomplete_reason = "truncated_point"
 

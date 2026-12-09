@@ -208,19 +208,19 @@ def test_b1511b_asu_requires_explicit_verification_and_unlocks_pa_ranges():
 
 
 def test_parse_unt_inventory_preserves_known_empty_and_unsupported_slots():
-    raw_unt = "B1500A,A.01.00;0,0;B1510A,1;B1520A,2;B1511B,3;" + ";".join(["0,0"] * 6)
+    raw_unt = "B1500A,A.01.00;0,0;B1510A,1;0,0;B1520A,2;B1511B,3;" + ";".join(["0,0"] * 5)
     parsed = parse_unt_inventory(raw_unt, mode=1, expected_slots=10)
     assert isinstance(parsed, ParsedUntInventory)
     assert parsed.control_info == "B1500A,A.01.00"
-    assert sorted(parsed.supported_slots) == [2, 4]
+    assert sorted(parsed.supported_slots) == [2, 5]
     assert parsed.supported_slots[2].module_type == SMUModuleType.B1510A
-    assert parsed.supported_slots[4].module_type == SMUModuleType.B1511B
-    assert parsed.empty_slots == frozenset({1, 5, 6, 7, 8, 9, 10})
-    assert parsed.unsupported_slots == {3: "B1520A"}
+    assert parsed.supported_slots[5].module_type == SMUModuleType.B1511B
+    assert parsed.empty_slots == frozenset({1, 3, 6, 7, 8, 9, 10})
+    assert parsed.unsupported_slots == {4: "B1520A"}
 
     with pytest.raises(ValueError, match="empty or missing slot 1"):
         parse_unt_inventory(raw_unt, mode=1, asu_slots=frozenset({1}), expected_slots=10)
-    with pytest.raises(ValueError, match="unsupported module 'B1520A' in slot 3"):
-        parse_unt_inventory(raw_unt, mode=1, asu_slots=frozenset({3}), expected_slots=10)
-    with pytest.raises(ValueError, match="Unrecognized SMU model 'B1520A' in slot 3"):
+    with pytest.raises(ValueError, match="unsupported module 'B1520A' in slot 4"):
+        parse_unt_inventory(raw_unt, mode=1, asu_slots=frozenset({4}), expected_slots=10)
+    with pytest.raises(ValueError, match="Unrecognized SMU model 'B1520A' in slot 4"):
         parse_unt_response(raw_unt, mode=1, expected_slots=10)

@@ -243,6 +243,7 @@ def run_resistor_hil(
     tolerance_pct: float = 15.0,
     i_noise_floor_a: float = 1e-11,
     voltage_tolerance_v: float | None = None,
+    zero_voltage_current_tolerance_a: float | None = None,
     transport_factory=None,
 ) -> dict[str, Any]:
     """Validate sweep precision, grid coverage, FMT 11/21 parsing, compliance, and abort."""
@@ -276,6 +277,20 @@ def run_resistor_hil(
         grid_tol_v = float(voltage_tolerance_v)
     else:
         grid_tol_v = min(max(1e-4, 1e-3 * max_v), 0.1 * step_v)
+    if zero_voltage_current_tolerance_a is not None:
+        if (
+            isinstance(zero_voltage_current_tolerance_a, bool)
+            or not isinstance(zero_voltage_current_tolerance_a, (int, float))
+            or not math.isfinite(float(zero_voltage_current_tolerance_a))
+            or float(zero_voltage_current_tolerance_a) < 0.0
+        ):
+            raise ValueError(
+                "zero_voltage_current_tolerance_a must be finite >= 0, "
+                f"got {zero_voltage_current_tolerance_a!r}"
+            )
+        zero_i_tol_a = float(zero_voltage_current_tolerance_a)
+    else:
+        zero_i_tol_a = (2.0 * grid_tol_v / expected_ohms) + noise_floor_a
     expected_grid = tuple(max_v * idx / (steps - 1) for idx in range(steps))
 
     out_root = Path(out_dir)
@@ -299,26 +314,54 @@ def run_resistor_hil(
             max_abs_v=max_v,
             max_abs_i=icomp_a,
         )
-        res = engine.run(plan, out_root)
-        rec = RunStore.recover(res.run_dir)
+        abort_mode: str | None = None
+        try:
+            res = engine.run(plan, out_root)
+        except MeasurementAbortedError as abort_exc:
+            if abort_exc.run_dir is None or abort_exc.shutdown_report is None:
+                raise
+            run_dir = abort_exc.run_dir
+            shutdown_confirmed = bool(abort_exc.shutdown_report.confirmed_safe)
+            close_errors = tuple(getattr(abort_exc, "close_errors", ()) or ())
+            abort_mode = abort_exc.mode
+        else:
+            run_dir = res.run_dir
+            shutdown_confirmed = bool(res.shutdown_report.confirmed_safe)
+            close_errors = tuple(res.close_errors)
+
+        rec = RunStore.recover(run_dir)
         df = rec.dataframe
 
         archive_clean = bool(rec.is_clean)
         row_count_ok = len(df) == len(expected_grid)
         order_ok = row_count_ok and df["point_index"].tolist() == list(range(len(expected_grid)))
+        has_reported_v = "reported_Force_V" in df.columns
         if order_ok:
-            returned_v = df["set_Force_V"].tolist()
-            grid_finite = all(
+            cmd_v = df["set_Force_V"].tolist()
+            rep_v = df["reported_Force_V"].tolist() if has_reported_v else cmd_v
+            cmd_finite = all(
                 not isinstance(v, bool)
                 and isinstance(v, (int, float))
                 and math.isfinite(float(v))
-                for v in returned_v
+                for v in cmd_v
             )
-            if grid_finite:
-                max_grid_err_v = max(
-                    abs(float(v) - exp_v) for v, exp_v in zip(returned_v, expected_grid)
+            rep_finite = all(
+                not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+                for v in rep_v
+            )
+            if cmd_finite and rep_finite:
+                max_cmd_err_v = max(
+                    abs(float(v) - exp_v) for v, exp_v in zip(cmd_v, expected_grid)
                 )
-                grid_matched = bool(max_grid_err_v <= grid_tol_v)
+                max_rep_err_v = max(
+                    abs(float(v) - exp_v) for v, exp_v in zip(rep_v, expected_grid)
+                )
+                max_grid_err_v = max_rep_err_v
+                grid_matched = bool(
+                    max_cmd_err_v <= grid_tol_v and max_rep_err_v <= grid_tol_v
+                )
             else:
                 max_grid_err_v = float("nan")
                 grid_matched = False
@@ -326,15 +369,69 @@ def run_resistor_hil(
             max_grid_err_v = float("nan")
             grid_matched = False
 
+        # Explicit zero-voltage current check (tolerance separate from nonzero resistance ratio).
+        zero_rows = (
+            df[df["set_Force_V"].abs() <= 1e-6]
+            if (not df.empty and "set_Force_V" in df.columns)
+            else df.iloc[0:0]
+        )
+        zero_pts = len(zero_rows)
+        max_zero_force_i = float("nan")
+        max_zero_ret_i = float("nan")
+        zero_v_within_tol = False
+        if zero_pts > 0:
+            z_force_finite = [
+                v
+                for v in zero_rows["meas_Force_I_A"].tolist()
+                if not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+            ]
+            z_ret_finite = [
+                v
+                for v in zero_rows["meas_Return_I_A"].tolist()
+                if not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+            ]
+            if len(z_force_finite) == zero_pts:
+                max_zero_force_i = max(abs(float(v)) for v in z_force_finite)
+            if len(z_ret_finite) == zero_pts:
+                max_zero_ret_i = max(abs(float(v)) for v in z_ret_finite)
+            z_force_valid = zero_rows["valid_Force_I"].fillna(False).astype(bool)
+            z_ret_valid = zero_rows["valid_Return_I"].fillna(False).astype(bool)
+            if (
+                bool((z_force_valid & z_ret_valid).all())
+                and math.isfinite(max_zero_force_i)
+                and math.isfinite(max_zero_ret_i)
+            ):
+                zero_v_within_tol = bool(
+                    max_zero_force_i <= zero_i_tol_a and max_zero_ret_i <= zero_i_tol_a
+                )
+
         # Check Ohm's law on nonzero voltages across BOTH Force and Return terminals.
-        nz = df[df["set_Force_V"].abs() > 1e-6]
+        nz = (
+            df[df["set_Force_V"].abs() > 1e-6]
+            if (not df.empty and "set_Force_V" in df.columns)
+            else df.iloc[0:0]
+        )
+        coord_col = "reported_Force_V" if has_reported_v else "set_Force_V"
         if not nz.empty:
+            coord_ok = nz[coord_col].notna() & nz[coord_col].apply(
+                lambda x: (
+                    not isinstance(x, bool)
+                    and isinstance(x, (int, float))
+                    and math.isfinite(float(x))
+                )
+            )
             force_ok = (
-                nz["valid_Force_I"].fillna(False).astype(bool)
+                coord_ok
+                & nz["valid_Force_I"].fillna(False).astype(bool)
                 & (nz["meas_Force_I_A"].abs() > 0.0)
             )
             return_ok = (
-                nz["valid_Return_I"].fillna(False).astype(bool)
+                coord_ok
+                & nz["valid_Return_I"].fillna(False).astype(bool)
                 & (nz["meas_Return_I_A"].abs() > 0.0)
             )
             both_ok = force_ok & return_ok
@@ -346,15 +443,12 @@ def run_resistor_hil(
             valid_return_pts = 0
 
         if not nz.empty and bool(both_ok.all()):
-            measured_r = float(
-                (nz["set_Force_V"] / nz["meas_Force_I_A"]).median()
-            )
-            measured_return_r = float(
-                (nz["set_Force_V"] / (-nz["meas_Return_I_A"])).median()
-            )
+            coord_v = nz[coord_col]
+            measured_r = float((coord_v / nz["meas_Force_I_A"]).median())
+            measured_return_r = float((coord_v / (-nz["meas_Return_I_A"])).median())
             rel_err_pct = abs(measured_r - expected_ohms) / expected_ohms * 100.0
             ret_rel_err_pct = abs(measured_return_r - expected_ohms) / expected_ohms * 100.0
-            i_exp = nz["set_Force_V"] / expected_ohms
+            i_exp = coord_v / expected_ohms
             allowed_i_err = (tolerance_pct / 100.0) * i_exp.abs() + noise_floor_a
             force_pt_ok = (nz["meas_Force_I_A"] - i_exp).abs() <= allowed_i_err
             return_pt_ok = ((-nz["meas_Return_I_A"]) - i_exp).abs() <= allowed_i_err
@@ -362,12 +456,12 @@ def run_resistor_hil(
             pointwise_passed = int(pointwise_ok.sum())
             all_pts_within_tol = bool(pointwise_ok.all())
             force_pt_rel_err = (
-                ((nz["set_Force_V"] / nz["meas_Force_I_A"]) - expected_ohms).abs()
+                ((coord_v / nz["meas_Force_I_A"]) - expected_ohms).abs()
                 / expected_ohms
                 * 100.0
             )
             ret_pt_rel_err = (
-                ((nz["set_Force_V"] / (-nz["meas_Return_I_A"])) - expected_ohms).abs()
+                ((coord_v / (-nz["meas_Return_I_A"])) - expected_ohms).abs()
                 / expected_ohms
                 * 100.0
             )
@@ -376,10 +470,13 @@ def run_resistor_hil(
             within_tol = bool(
                 archive_clean
                 and grid_matched
-                and not res.close_errors
+                and abort_mode is None
+                and not close_errors
+                and shutdown_confirmed
                 and rel_err_pct <= tolerance_pct
                 and ret_rel_err_pct <= tolerance_pct
                 and all_pts_within_tol
+                and zero_v_within_tol
             )
         else:
             measured_r = float("nan")
@@ -393,14 +490,20 @@ def run_resistor_hil(
             within_tol = False
 
         checks[f"fmt_{fmt}_sweep"] = {
-            "run_dir": str(res.run_dir),
+            "run_dir": str(run_dir),
+            "abort_mode": abort_mode,
             "rows": len(df),
             "expected_rows": len(expected_grid),
             "grid_tolerance_v": grid_tol_v,
             "max_grid_error_v": max_grid_err_v,
             "grid_matched": grid_matched,
             "archive_clean": archive_clean,
-            "close_errors": list(res.close_errors),
+            "close_errors": list(close_errors),
+            "zero_voltage_points": zero_pts,
+            "zero_voltage_current_tolerance_a": zero_i_tol_a,
+            "max_zero_voltage_force_current_a": max_zero_force_i,
+            "max_zero_voltage_return_current_a": max_zero_ret_i,
+            "zero_voltage_within_tolerance": zero_v_within_tol,
             "nonzero_points": len(nz),
             "valid_force_points": valid_force_pts,
             "valid_return_points": valid_return_pts,
@@ -417,7 +520,7 @@ def run_resistor_hil(
             "pointwise_passed_points": pointwise_passed,
             "all_nonzero_within_tolerance": all_pts_within_tol,
             "within_tolerance": within_tol,
-            "shutdown_confirmed": res.shutdown_report.confirmed_safe,
+            "shutdown_confirmed": shutdown_confirmed,
         }
 
     # 2. Compliance flag verification (set tight low compliance without auto-abort).

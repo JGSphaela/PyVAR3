@@ -30,14 +30,10 @@ def build_chunk_dataframe_from_spec(
     """Convert ParsedSweepResult into a scientifically explicit DataFrame."""
     rows: list[dict[str, Any]] = []
     for p in parsed.points:
-        cmd_inner_v = p.source_value
-        if (
-            cmd_inner_v is None
-            and p.source_token is None
-            and parsed.schema.fmt_mode == 0
-            and 0 <= p.point_index < len(inner_grid)
-        ):
-            cmd_inner_v = inner_grid[p.point_index]
+        cmd_inner_v = (
+            inner_grid[p.point_index] if 0 <= p.point_index < len(inner_grid) else math.nan
+        )
+        reported_inner_v = p.source_value if p.source_value is not None else math.nan
 
         row: dict[str, Any] = {
             "chunk_id": chunk_id,
@@ -45,7 +41,8 @@ def build_chunk_dataframe_from_spec(
             "timestamp_utc": timestamp_utc,
             "monotonic_s": monotonic_s,
             "is_chunk_complete": parsed.is_complete and p.is_complete,
-            f"set_{inner_role}_V": cmd_inner_v if cmd_inner_v is not None else math.nan,
+            f"set_{inner_role}_V": cmd_inner_v,
+            f"reported_{inner_role}_V": reported_inner_v,
         }
         for role, val in outer_coords.items():
             row[f"set_{role}_V"] = val
@@ -83,6 +80,7 @@ def build_chunk_dataframe_from_spec(
             "monotonic_s",
             "is_chunk_complete",
             f"set_{inner_role}_V",
+            f"reported_{inner_role}_V",
         ]
         cols.extend(f"set_{r}_V" for r in outer_coords)
         cols.extend(f"set_{r}_V" for r in constant_biases)
@@ -115,8 +113,9 @@ def build_chunk_dataframe(
 ) -> pd.DataFrame:
     """Convert ParsedSweepResult into a scientifically explicit DataFrame.
 
-    Commanded coordinates (`set_<role>_V`) and measured quantities (`meas_<role>_*`)
-    are strictly separate columns; commanded voltages NEVER overwrite measured voltages.
+    Commanded coordinates (`set_<role>_V`), instrument-returned source coordinates
+    (`reported_<inner_role>_V`), and measured quantities (`meas_<role>_*`) are strictly
+    separate columns and never overwrite one another.
     """
     meas_terms = [t for t in compiled.plan.terminals if t.measure_current or t.measure_voltage]
     return build_chunk_dataframe_from_spec(

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from pyvar3.exceptions import (
     MeasurementAbortedError,
@@ -77,6 +79,82 @@ def _validate_inventory_match(
         )
 
 
+class _NonTerminalTaskRunner:
+    """Single-worker serial executor keeping the VISA thread responsive to cancellation."""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="pyvar3-nonterminal-worker",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            job = self._queue.get()
+            if job is None:
+                return
+            job()
+
+    def run_cancellable(
+        self,
+        fn: Callable[[], Any],
+        token: CancellationToken,
+        *,
+        on_cancel: Callable[[], None],
+    ) -> Any:
+        """Run ``fn`` on worker while letting the calling VISA thread run ``on_cancel``."""
+        self._ensure_started()
+        wake = threading.Event()
+        done = threading.Event()
+        outcome: list[Any] = [None, None]
+
+        def _job() -> None:
+            try:
+                outcome[0] = fn()
+            except BaseException as exc:
+                outcome[1] = exc
+            finally:
+                done.set()
+                wake.set()
+
+        self._queue.put(_job)
+        unsubscribe = token.add_listener(wake.set)
+        cancel_handled = False
+        try:
+            while True:
+                wake.clear()
+                if not cancel_handled and token.mode != CancelMode.NONE:
+                    cancel_handled = True
+                    try:
+                        on_cancel()
+                    finally:
+                        done.wait()
+                    break
+                if done.is_set():
+                    break
+                wake.wait()
+        finally:
+            unsubscribe()
+
+        if outcome[1] is not None:
+            raise outcome[1]
+        return outcome[0]
+
+    def close(self) -> None:
+        if self._thread is not None:
+            self._queue.put(None)
+            self._thread.join()
+            self._thread = None
+
+
 class SweepEngine:
     """Unified N-dimensional streaming measurement engine over SMUInstrumentBackend."""
 
@@ -144,6 +222,7 @@ class SweepEngine:
             run_t0 = time.monotonic()
             _max_shutdown_attempts = 2
             shutdown_attempts = 0
+            non_terminal_runner = _NonTerminalTaskRunner()
 
             def _attempt_verified_shutdown(
                 sd_reason: str,
@@ -224,241 +303,282 @@ class SweepEngine:
                 return report
 
             try:
-                if token.mode != CancelMode.NONE:
-                    aborted_flag = True
-                    abort_mode = token.mode.value
-                else:
-                    self.backend.initialize_session(
-                        fmt=compiled.execution_config.fmt,
-                        fmt_mode=compiled.execution_config.fmt_mode,
-                        reset_instrument=reset_instrument,
-                        disable_auto_cal=True,
-                    )
+                try:
                     if token.mode != CancelMode.NONE:
                         aborted_flag = True
                         abort_mode = token.mode.value
                     else:
-                        self.backend.configure_sweep(
-                            compiled.execution_config, cancel_token=token
+                        self.backend.initialize_session(
+                            fmt=compiled.execution_config.fmt,
+                            fmt_mode=compiled.execution_config.fmt_mode,
+                            reset_instrument=reset_instrument,
+                            disable_auto_cal=True,
                         )
-
                         if token.mode != CancelMode.NONE:
                             aborted_flag = True
                             abort_mode = token.mode.value
                         else:
-                            total_curves = len(compiled.curves)
-                            for curve_pos, curve in enumerate(compiled.curves):
-                                if token.mode != CancelMode.NONE:
-                                    aborted_flag = True
-                                    abort_mode = token.mode.value
-                                    break
+                            self.backend.configure_sweep(
+                                compiled.execution_config, cancel_token=token
+                            )
 
-                                curve_start_utc = datetime.now(timezone.utc).isoformat()
-                                self.backend.set_constant_biases(
-                                    curve.bias_commands, cancel_token=token
-                                )
-                                if token.mode != CancelMode.NONE:
-                                    aborted_flag = True
-                                    abort_mode = token.mode.value
-                                    break
+                            if token.mode != CancelMode.NONE:
+                                aborted_flag = True
+                                abort_mode = token.mode.value
+                            else:
+                                total_curves = len(compiled.curves)
+                                for curve_pos, curve in enumerate(compiled.curves):
+                                    if token.mode != CancelMode.NONE:
+                                        aborted_flag = True
+                                        abort_mode = token.mode.value
+                                        break
 
-                                outcome = self.backend.execute_inner_sweep(
-                                    compiled.execution_config.expected_schema,
-                                    cancel_token=token,
-                                    on_xe_in_flight=on_xe_in_flight,
-                                )
-                                done_monotonic = time.monotonic() - run_t0
-                                done_utc = datetime.now(timezone.utc).isoformat()
-
-                                is_user_abort = outcome.aborted_by_user
-                                is_auto_or_incomplete = (
-                                    outcome.auto_aborted_by_instrument
-                                    or not outcome.parsed.is_complete
-                                )
-                                is_cancel_pending = token.mode != CancelMode.NONE
-                                is_final_curve = curve_pos == total_curves - 1
-
-                                if is_user_abort:
-                                    aborted_flag = True
-                                    abort_mode = (
-                                        token.mode.value
-                                        if token.mode != CancelMode.NONE
-                                        else CancelMode.ACTIVE_ABORT.value
+                                    curve_start_utc = datetime.now(timezone.utc).isoformat()
+                                    self.backend.set_constant_biases(
+                                        curve.bias_commands, cancel_token=token
                                     )
-                                    last_sweep_interrupted = outcome.sweep_interrupted
-                                    last_salvaged_points = outcome.salvaged_points
-                                    last_expected_points = outcome.expected_points
-                                    last_abort_readback_ok = outcome.abort_readback_ok
-                                    last_abort_readback_error = outcome.abort_readback_error
-                                elif is_auto_or_incomplete:
-                                    aborted_flag = True
-                                    abort_mode = (
-                                        outcome.parsed.incomplete_reason or "INCOMPLETE_CHUNK"
+                                    if token.mode != CancelMode.NONE:
+                                        aborted_flag = True
+                                        abort_mode = token.mode.value
+                                        break
+
+                                    outcome = self.backend.execute_inner_sweep(
+                                        compiled.execution_config.expected_schema,
+                                        cancel_token=token,
+                                        on_xe_in_flight=on_xe_in_flight,
                                     )
-                                    last_auto_aborted_by_instrument = (
+                                    done_monotonic = time.monotonic() - run_t0
+                                    done_utc = datetime.now(timezone.utc).isoformat()
+
+                                    is_user_abort = outcome.aborted_by_user
+                                    is_auto_or_incomplete = (
                                         outcome.auto_aborted_by_instrument
+                                        or not outcome.parsed.is_complete
                                     )
-                                    last_instrument_errors = outcome.instrument_errors
-                                elif is_cancel_pending:
-                                    aborted_flag = True
-                                    abort_mode = token.mode.value
+                                    is_cancel_pending = token.mode != CancelMode.NONE
+                                    is_final_curve = curve_pos == total_curves - 1
 
-                                acquisition_terminal = (
-                                    is_user_abort
-                                    or is_auto_or_incomplete
-                                    or is_cancel_pending
-                                    or is_final_curve
-                                )
+                                    if is_user_abort:
+                                        aborted_flag = True
+                                        abort_mode = (
+                                            token.mode.value
+                                            if token.mode != CancelMode.NONE
+                                            else CancelMode.ACTIVE_ABORT.value
+                                        )
+                                        last_sweep_interrupted = outcome.sweep_interrupted
+                                        last_salvaged_points = outcome.salvaged_points
+                                        last_expected_points = outcome.expected_points
+                                        last_abort_readback_ok = outcome.abort_readback_ok
+                                        last_abort_readback_error = outcome.abort_readback_error
+                                    elif is_auto_or_incomplete:
+                                        aborted_flag = True
+                                        abort_mode = (
+                                            outcome.parsed.incomplete_reason or "INCOMPLETE_CHUNK"
+                                        )
+                                        last_auto_aborted_by_instrument = (
+                                            outcome.auto_aborted_by_instrument
+                                        )
+                                        last_instrument_errors = outcome.instrument_errors
+                                    elif is_cancel_pending:
+                                        aborted_flag = True
+                                        abort_mode = token.mode.value
 
-                                # Safety FIRST on terminal acquisition: de-energize outputs
-                                # BEFORE blocking disk persistence or user observers.
-                                if acquisition_terminal and (
-                                    (
-                                        shutdown_report is None
-                                        and self.backend.outputs_may_be_energized
-                                    )
-                                    or (
-                                        shutdown_report is not None
-                                        and not shutdown_report.confirmed_safe
-                                    )
-                                ):
-                                    shutdown_report = _ensure_verified_shutdown(
-                                        "abort" if aborted_flag else "normal_completion"
+                                    acquisition_terminal = (
+                                        is_user_abort
+                                        or is_auto_or_incomplete
+                                        or is_cancel_pending
+                                        or is_final_curve
                                     )
 
-                                df = build_chunk_dataframe(
-                                    curve.curve_index,
-                                    curve,
-                                    compiled,
-                                    outcome.parsed,
-                                    monotonic_s=done_monotonic,
-                                    timestamp_utc=done_utc,
-                                )
-                                chunk = SweepChunk(
-                                    chunk_id=curve.curve_index,
-                                    outer_coords=dict(curve.outer_coords),
-                                    constant_biases=dict(curve.constant_biases),
-                                    parsed=outcome.parsed,
-                                    dataframe=df,
-                                    started_utc=curve_start_utc,
-                                    completed_utc=done_utc,
-                                    monotonic_s=done_monotonic,
-                                )
+                                    # Safety FIRST on terminal acquisition: de-energize outputs
+                                    # BEFORE blocking disk persistence or user observers.
+                                    if acquisition_terminal and (
+                                        (
+                                            shutdown_report is None
+                                            and self.backend.outputs_may_be_energized
+                                        )
+                                        or (
+                                            shutdown_report is not None
+                                            and not shutdown_report.confirmed_safe
+                                        )
+                                    ):
+                                        shutdown_report = _ensure_verified_shutdown(
+                                            "abort" if aborted_flag else "normal_completion"
+                                        )
 
-                                # Durability BEFORE observers: commit chunk before callbacks.
-                                parsed_ok = outcome.parsed
-                                if parsed_ok.total_tokens_parsed > 0 or parsed_ok.anomalies:
-                                    commit_protected = primary_exc is not None or (
-                                        shutdown_report is not None
-                                        and not shutdown_report.confirmed_safe
+                                    def _handle_mid_step_cancel() -> None:
+                                        nonlocal aborted_flag, abort_mode
+                                        nonlocal acquisition_terminal, shutdown_report
+                                        if (
+                                            not acquisition_terminal
+                                            and token.mode != CancelMode.NONE
+                                        ):
+                                            aborted_flag = True
+                                            abort_mode = token.mode.value
+                                            acquisition_terminal = True
+                                            if self.backend.outputs_may_be_energized or (
+                                                shutdown_report is not None
+                                                and not shutdown_report.confirmed_safe
+                                            ):
+                                                shutdown_report = _ensure_verified_shutdown("abort")
+
+                                    df = build_chunk_dataframe(
+                                        curve.curve_index,
+                                        curve,
+                                        compiled,
+                                        outcome.parsed,
+                                        monotonic_s=done_monotonic,
+                                        timestamp_utc=done_utc,
                                     )
-                                    if not commit_protected:
-                                        receipt = store.commit_chunk(chunk)
-                                        if receipt.is_complete:
-                                            completed_chunks += 1
-                                        else:
-                                            incomplete_chunks += 1
-                                    else:
-                                        try:
-                                            receipt = store.commit_chunk(chunk)
+                                    chunk = SweepChunk(
+                                        chunk_id=curve.curve_index,
+                                        outer_coords=dict(curve.outer_coords),
+                                        constant_biases=dict(curve.constant_biases),
+                                        parsed=outcome.parsed,
+                                        dataframe=df,
+                                        started_utc=curve_start_utc,
+                                        completed_utc=done_utc,
+                                        monotonic_s=done_monotonic,
+                                    )
+
+                                    # Durability BEFORE observers: commit chunk before callbacks.
+                                    parsed_ok = outcome.parsed
+                                    if parsed_ok.total_tokens_parsed > 0 or parsed_ok.anomalies:
+                                        commit_protected = primary_exc is not None or (
+                                            shutdown_report is not None
+                                            and not shutdown_report.confirmed_safe
+                                        )
+                                        if not commit_protected:
+                                            if (
+                                                not acquisition_terminal
+                                                and cancel_token is not None
+                                            ):
+                                                receipt = non_terminal_runner.run_cancellable(
+                                                    lambda ch=chunk: store.commit_chunk(ch),
+                                                    token,
+                                                    on_cancel=_handle_mid_step_cancel,
+                                                )
+                                            else:
+                                                receipt = store.commit_chunk(chunk)
                                             if receipt.is_complete:
                                                 completed_chunks += 1
                                             else:
                                                 incomplete_chunks += 1
-                                        except Exception as commit_exc:
-                                            logger.exception(
-                                                "Failed committing terminal chunk %s after "
-                                                "shutdown failure: %s",
-                                                curve.curve_index,
-                                                commit_exc,
-                                            )
+                                        else:
+                                            try:
+                                                receipt = store.commit_chunk(chunk)
+                                                if receipt.is_complete:
+                                                    completed_chunks += 1
+                                                else:
+                                                    incomplete_chunks += 1
+                                            except Exception as commit_exc:
+                                                logger.exception(
+                                                    "Failed committing terminal chunk %s after "
+                                                    "shutdown failure: %s",
+                                                    curve.curve_index,
+                                                    commit_exc,
+                                                )
 
-                                # Recheck cancellation after commit BEFORE entering user observers.
-                                if not acquisition_terminal and token.mode != CancelMode.NONE:
-                                    aborted_flag = True
-                                    abort_mode = token.mode.value
-                                    acquisition_terminal = True
-                                    if self.backend.outputs_may_be_energized or (
+                                    # Recheck cancellation after commit BEFORE entering observers.
+                                    _handle_mid_step_cancel()
+
+                                    # Never enter user callbacks with unresolved shutdown failure.
+                                    if (
                                         shutdown_report is not None
                                         and not shutdown_report.confirmed_safe
                                     ):
-                                        shutdown_report = _ensure_verified_shutdown("abort")
-
-                                # Never enter user callbacks with an unresolved shutdown failure.
-                                if (
-                                    shutdown_report is not None
-                                    and not shutdown_report.confirmed_safe
-                                ):
-                                    logger.critical(
-                                        "Skipping observer callbacks on chunk %s because hardware "
-                                        "safe shutdown is unconfirmed: %s",
-                                        curve.curve_index,
-                                        "; ".join(shutdown_report.errors)
-                                        or shutdown_report.reason,
-                                    )
-                                    break
-
-                                # Observer errors must never block cleanup or corrupt RunStore.
-                                if on_chunk is not None:
-                                    try:
-                                        on_chunk(chunk)
-                                    except Exception as cb_exc:
-                                        err_msg = (
-                                            f"on_chunk error (chunk {curve.curve_index}): {cb_exc}"
-                                        )
-                                        observer_errors.append(err_msg)
-                                        logger.exception(
-                                            "Observer on_chunk failed on chunk %s",
+                                        logger.critical(
+                                            "Skipping observer callbacks on chunk %s because "
+                                            "hardware safe shutdown is unconfirmed: %s",
                                             curve.curve_index,
+                                            "; ".join(shutdown_report.errors)
+                                            or shutdown_report.reason,
                                         )
+                                        break
 
-                                if (
-                                    not acquisition_terminal
-                                    and token.mode != CancelMode.NONE
-                                ):
-                                    aborted_flag = True
-                                    abort_mode = token.mode.value
-                                    acquisition_terminal = True
-                                    if self.backend.outputs_may_be_energized or (
+                                    # Observer errors must never block cleanup or corrupt RunStore.
+                                    if on_chunk is not None:
+                                        def _invoke_on_chunk(
+                                            ch: SweepChunk = chunk,
+                                            c_idx: int = curve.curve_index,
+                                        ) -> None:
+                                            assert on_chunk is not None
+                                            try:
+                                                on_chunk(ch)
+                                            except Exception as cb_exc:
+                                                err_msg = (
+                                                    f"on_chunk error (chunk {c_idx}): {cb_exc}"
+                                                )
+                                                observer_errors.append(err_msg)
+                                                logger.exception(
+                                                    "Observer on_chunk failed on chunk %s",
+                                                    c_idx,
+                                                )
+
+                                        if not acquisition_terminal and cancel_token is not None:
+                                            non_terminal_runner.run_cancellable(
+                                                _invoke_on_chunk,
+                                                token,
+                                                on_cancel=_handle_mid_step_cancel,
+                                            )
+                                        else:
+                                            _invoke_on_chunk()
+
+                                    _handle_mid_step_cancel()
+
+                                    if (
                                         shutdown_report is not None
                                         and not shutdown_report.confirmed_safe
                                     ):
-                                        shutdown_report = _ensure_verified_shutdown("abort")
-
-                                if (
-                                    shutdown_report is not None
-                                    and not shutdown_report.confirmed_safe
-                                ):
-                                    logger.critical(
-                                        "Skipping progress callback on chunk %s because hardware "
-                                        "safe shutdown is unconfirmed: %s",
-                                        curve.curve_index,
-                                        "; ".join(shutdown_report.errors)
-                                        or shutdown_report.reason,
-                                    )
-                                    break
-
-                                if on_progress is not None:
-                                    try:
-                                        on_progress(
-                                            curve.curve_index + 1,
-                                            compiled.total_curves,
-                                            done_monotonic,
+                                        logger.critical(
+                                            "Skipping progress callback on chunk %s because "
+                                            "hardware safe shutdown is unconfirmed: %s",
+                                            curve.curve_index,
+                                            "; ".join(shutdown_report.errors)
+                                            or shutdown_report.reason,
                                         )
-                                    except Exception as pg_exc:
-                                        observer_errors.append(f"on_progress error: {pg_exc}")
-                                        logger.exception("Observer on_progress failed")
+                                        break
 
-                                if acquisition_terminal or aborted_flag:
-                                    break
+                                    if on_progress is not None:
+                                        def _invoke_on_progress(
+                                            c_done: int = curve.curve_index + 1,
+                                            c_tot: int = compiled.total_curves,
+                                            el_s: float = done_monotonic,
+                                        ) -> None:
+                                            assert on_progress is not None
+                                            try:
+                                                on_progress(c_done, c_tot, el_s)
+                                            except Exception as pg_exc:
+                                                observer_errors.append(
+                                                    f"on_progress error: {pg_exc}"
+                                                )
+                                                logger.exception("Observer on_progress failed")
 
-                        if token.mode != CancelMode.NONE and not aborted_flag:
-                            aborted_flag = True
-                            abort_mode = token.mode.value
+                                        if not acquisition_terminal and cancel_token is not None:
+                                            non_terminal_runner.run_cancellable(
+                                                _invoke_on_progress,
+                                                token,
+                                                on_cancel=_handle_mid_step_cancel,
+                                            )
+                                        else:
+                                            _invoke_on_progress()
 
-            except BaseException as exc:
-                primary_exc = exc
-                logger.error("SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc)
+                                    _handle_mid_step_cancel()
+
+                                    if acquisition_terminal or aborted_flag:
+                                        break
+
+                            if token.mode != CancelMode.NONE and not aborted_flag:
+                                aborted_flag = True
+                                abort_mode = token.mode.value
+
+                except BaseException as exc:
+                    primary_exc = exc
+                    logger.error(
+                        "SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc
+                    )
+            finally:
+                non_terminal_runner.close()
 
             # ALWAYS perform verified safe shutdown when outputs may have been energized,
             # WITHOUT gating on persistent latch disk reads first.

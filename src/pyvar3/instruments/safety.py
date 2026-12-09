@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pyvar3.exceptions import SafetyLatchError
 from pyvar3.instruments.resource_id import (
@@ -52,6 +52,7 @@ class CancellationToken:
         self._event = threading.Event()
         self._mode = CancelMode.NONE
         self._reason: str | None = None
+        self._listeners: list[Callable[[], None]] = []
 
     @property
     def mode(self) -> CancelMode:
@@ -71,18 +72,51 @@ class CancellationToken:
     def is_active_abort(self) -> bool:
         return self.mode == CancelMode.ACTIVE_ABORT
 
+    def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a listener invoked outside internal locks on cancellation transitions."""
+        with self._lock:
+            self._listeners.append(callback)
+            already_cancelled = self._mode != CancelMode.NONE
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(callback)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
+
     def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:
+        listeners: tuple[Callable[[], None], ...] = ()
         with self._lock:
             if self._mode == CancelMode.NONE:
                 self._mode = CancelMode.STOP_AFTER_CURVE
                 self._reason = reason
                 self._event.set()
+                listeners = tuple(self._listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
 
     def request_active_abort(self, reason: str = "Operator requested active abort") -> None:
         with self._lock:
             self._mode = CancelMode.ACTIVE_ABORT
             self._reason = reason
             self._event.set()
+            listeners = tuple(self._listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
 
     def wait(self, timeout_s: float) -> bool:
         return self._event.wait(timeout=timeout_s)

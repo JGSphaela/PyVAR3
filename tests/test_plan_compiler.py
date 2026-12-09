@@ -509,6 +509,8 @@ def test_compiler_enforces_source_range_floor_and_pcomp_icomp_rules(tmp_path):
     # 100 V range (code 14) caps at 125 mA; 200 V range (code 15) caps at 50 mA even at 1 V.
     inv_hpsmu = default_lab_e5270b_inventory()
     hpsmu_slots = dict(inv_hpsmu.slots)
+    hpsmu_slots.pop(3, None)
+    hpsmu_slots.pop(5, None)
     hpsmu_slots[4] = build_slot_capability(4, SMUModuleType.E5280B, revision="1")
     hpsmu_slots[6] = build_slot_capability(6, SMUModuleType.E5280B, revision="1")
     from dataclasses import replace

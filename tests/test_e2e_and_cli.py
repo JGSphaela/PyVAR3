@@ -1753,11 +1753,18 @@ def test_resistor_hil_rejects_wrong_source_grid_and_abort_close_failure(tmp_path
     assert grid_rep["overall_pass"] is False
     for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
         chk = grid_rep["checks"][fmt_key]
+        assert chk["abort_mode"] == "source_grid_mismatch"
+        assert chk["archive_clean"] is False
         assert chk["pointwise_passed_points"] == 10
         assert chk["all_nonzero_within_tolerance"] is True
         assert chk["grid_matched"] is False
         assert chk["max_grid_error_v"] == pytest.approx(0.45, rel=1e-4)
         assert chk["within_tolerance"] is False
+        rec_g = RunStore.recover(chk["run_dir"])
+        assert rec_g.dataframe["set_Force_V"].tolist() == pytest.approx(
+            [0.5 * i / 10 for i in range(11)]
+        )
+        assert rec_g.dataframe["reported_Force_V"].tolist() == pytest.approx([0.0] + [0.05] * 10)
 
     # 2. Close failure injected ONLY on the active-abort subtest surfaces session_released=False
     #    and fails active_abort_check + overall_pass while still confirming electrical safety.
@@ -1790,3 +1797,65 @@ def test_resistor_hil_rejects_wrong_source_grid_and_abort_close_failure(tmp_path
     assert achk["session_released"] is False
     assert achk["close_errors"]
     assert achk["passed"] is False
+
+
+def test_resistor_hil_rejects_gross_zero_voltage_current_and_tolerates_noise_floor(tmp_path):
+    class _ZeroOffsetDUT:
+        def __init__(self, zero_i_a: float) -> None:
+            self.zero_i_a = zero_i_a
+
+        def evaluate(self, voltages: dict[int, float], temperature_k: float = 300.0):
+            del temperature_k
+            v = voltages.get(4, 0.0) - voltages.get(5, 0.0)
+            i = self.zero_i_a if abs(v) <= 1e-9 else v / 1000.0
+            return {4: i, 5: -i}
+
+    # 1. Gross +0.8 mA / -0.8 mA at 0 V MUST fail qualification despite nominal nonzero points.
+    bad_rep = run_resistor_hil(
+        "MOCK::HIL_ZERO_OFFSET_BAD",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "zero_bad",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B, dut=_ZeroOffsetDUT(zero_i_a=0.8e-3)
+            )
+        ),
+    )
+    assert bad_rep["overall_pass"] is False
+    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
+        chk = bad_rep["checks"][fmt_key]
+        assert chk["all_nonzero_within_tolerance"] is True
+        assert chk["grid_matched"] is True
+        assert chk["zero_voltage_points"] == 1
+        assert chk["max_zero_voltage_force_current_a"] == pytest.approx(0.8e-3)
+        assert chk["max_zero_voltage_return_current_a"] == pytest.approx(0.8e-3)
+        assert chk["zero_voltage_within_tolerance"] is False
+        assert chk["within_tolerance"] is False
+
+    # 2. Small +5 nA / -5 nA noise floor at 0 V stays within tolerance and passes cleanly.
+    ok_rep = run_resistor_hil(
+        "MOCK::HIL_ZERO_OFFSET_OK",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "zero_ok",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B, dut=_ZeroOffsetDUT(zero_i_a=5e-9)
+            )
+        ),
+    )
+    assert ok_rep["overall_pass"] is True
+    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
+        chk = ok_rep["checks"][fmt_key]
+        assert chk["zero_voltage_points"] == 1
+        assert chk["max_zero_voltage_force_current_a"] == pytest.approx(5e-9)
+        assert chk["max_zero_voltage_return_current_a"] == pytest.approx(5e-9)
+        assert chk["zero_voltage_within_tolerance"] is True
+        assert chk["within_tolerance"] is True

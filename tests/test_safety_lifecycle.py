@@ -2727,10 +2727,10 @@ def test_live_unt_per_slot_evidence_rejects_stale_manual_on_empty_or_mixed_unsup
     finally:
         b_empty.close()
 
-    # 2. Mixed live UNT? 1 (slot 2 = B1510A, slot 3 = unsupported B1520A) rejects stale
-    #    manual B1511B+ASU while preserving live B1510A + explicit empty slots when consistent.
+    # 2. Mixed live UNT? 1 (slot 2 = B1510A occupying 2-3, slot 4 = unsupported B1520A) rejects
+    #    stale manual B1511B+ASU while keeping live B1510A + explicit empty slots if consistent.
     mixed_unt = (
-        "B1500A,A.01.00;0,0;B1510A,0;B1520A,0;" + ";".join(["0,0"] * 7)
+        "B1500A,A.01.00;0,0;B1510A,0;0,0;B1520A,0;" + ";".join(["0,0"] * 6)
     )
     mixed_inv = MainframeInventory(
         family=InstrumentFamily.B1500,
@@ -2756,7 +2756,7 @@ def test_live_unt_per_slot_evidence_rejects_stale_manual_on_empty_or_mixed_unsup
             b_mixed.discover_inventory(
                 manual_slots={
                     2: build_slot_capability(2, SMUModuleType.B1510A),
-                    3: build_slot_capability(3, SMUModuleType.B1511B),
+                    4: build_slot_capability(4, SMUModuleType.B1511B),
                 }
             )
         inv_ok = b_mixed.discover_inventory()
@@ -2769,8 +2769,8 @@ def test_live_unt_per_slot_evidence_rejects_stale_manual_on_empty_or_mixed_unsup
         assert inv_match.verified_via_discovery is True
         with pytest.raises(ValueError, match="ASU cannot be attached to B1510A"):
             b_mixed.discover_inventory(asu_slots=frozenset({2}))
-        with pytest.raises(ValueError, match="unsupported module 'B1520A' in slot 3"):
-            b_mixed.discover_inventory(asu_slots=frozenset({3}))
+        with pytest.raises(ValueError, match="unsupported module 'B1520A' in slot 4"):
+            b_mixed.discover_inventory(asu_slots=frozenset({4}))
         with pytest.raises(ValueError, match="empty or missing slot 1"):
             b_mixed.discover_inventory(asu_slots=frozenset({1}))
     finally:
@@ -3493,7 +3493,7 @@ def test_rejected_duplicate_connect_preserves_session_unconfirmed_shutdown():
 def test_manual_inventory_fallback_validates_frame_slot_bounds_and_module_family():
     from pyvar3.exceptions import PlanValidationError
     from pyvar3.experiment.compiler import PlanCompiler
-    from pyvar3.instruments.capabilities import MainframeInventory
+    from pyvar3.instruments.capabilities import MainframeInventory, parse_unt_inventory
 
     def _no_unt_backend(family: InstrumentFamily, model: str, res_id: str):
         inv = MainframeInventory(
@@ -3632,3 +3632,281 @@ def test_manual_inventory_fallback_validates_frame_slot_bounds_and_module_family
     )
     with pytest.raises(ValueError, match="incompatible with E5270B"):
         MainframeInventory.from_dict(cross_family_inv.to_dict())
+
+    # 5. Dual-slot HPSMU physical footprint & overlap validation (Keysight 9018-01855 / 9018-01851).
+    # E5280B on channel 4 occupies physical slots 3-4, so channel 3 cannot hold another module.
+    b_ov_5270, tr_ov_5270 = _no_unt_backend(
+        InstrumentFamily.E5270B, "E5270B", "MOCK::MANUAL_5270_OV"
+    )
+    b_ov_5270.connect()
+    try:
+        with pytest.raises(ValueError, match="Physical slot 3 overlap"):
+            b_ov_5270.discover_inventory(
+                manual_slots={
+                    3: build_slot_capability(3, SMUModuleType.E5287A),
+                    4: build_slot_capability(4, SMUModuleType.E5280B),
+                }
+            )
+        with pytest.raises(ValueError, match="Physical slot 3 overlap"):
+            b_ov_5270.discover_inventory(
+                manual_slots={
+                    3: build_slot_capability(3, SMUModuleType.E5280B),
+                    4: build_slot_capability(4, SMUModuleType.E5280B),
+                }
+            )
+        adj_inv = b_ov_5270.discover_inventory(
+            manual_slots={
+                2: build_slot_capability(2, SMUModuleType.E5287A),
+                4: build_slot_capability(4, SMUModuleType.E5280B),
+                5: build_slot_capability(5, SMUModuleType.E5287A),
+            }
+        )
+        assert sorted(adj_inv.slots) == [2, 4, 5]
+        dual_adj = b_ov_5270.discover_inventory(
+            manual_slots={
+                2: build_slot_capability(2, SMUModuleType.E5280B),
+                4: build_slot_capability(4, SMUModuleType.E5280B),
+                6: build_slot_capability(6, SMUModuleType.E5280B),
+            }
+        )
+        assert sorted(dual_adj.slots) == [2, 4, 6]
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE"))
+            for op, cmd in tr_ov_5270.history
+        )
+    finally:
+        b_ov_5270.close()
+
+    overlap_e5270_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots={
+            3: build_slot_capability(3, SMUModuleType.E5287A),
+            4: build_slot_capability(4, SMUModuleType.E5280B),
+        },
+        verified_via_discovery=False,
+    )
+    with pytest.raises(ValueError, match="Physical slot 3 overlap"):
+        MainframeInventory.from_dict(overlap_e5270_inv.to_dict())
+    overlap_plan = ExperimentPlan(
+        name="overlap_slots_4_3",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=3, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-3
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-2, "Return": 1e-2},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(PlanValidationError, match="Physical slot 3 overlap"):
+        PlanCompiler.compile(overlap_plan, overlap_e5270_inv)
+    with pytest.raises(ValueError, match="Physical slot 3 overlap"):
+        parse_unt_inventory(
+            "E5270B,B.01.00;0,0;0,0;E5287A,0;E5280B,0;0,0;0,0;0,0;0,0",
+            mode=1,
+            expected_slots=8,
+            family=InstrumentFamily.E5270B,
+        )
+
+    adj_plan = ExperimentPlan(
+        name="adjacent_e5280b_4_and_5",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-3
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-2, "Return": 1e-2},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    assert PlanCompiler.compile(adj_plan, adj_inv).execution_config.inner_slot == 4
+
+    # B1510A on channel 1 occupies physical slots 1-2, so channel 2 overlaps; slot 10 is invalid.
+    with pytest.raises(ValueError, match="B1510A occupies 2 slots"):
+        build_slot_capability(10, SMUModuleType.B1510A)
+    b_ov_1500, tr_ov_1500 = _no_unt_backend(
+        InstrumentFamily.B1500, "B1500A", "MOCK::MANUAL_B1500_OV"
+    )
+    b_ov_1500.connect()
+    try:
+        with pytest.raises(ValueError, match="Physical slot 2 overlap"):
+            b_ov_1500.discover_inventory(
+                manual_slots={
+                    1: build_slot_capability(1, SMUModuleType.B1510A),
+                    2: build_slot_capability(2, SMUModuleType.B1511B),
+                }
+            )
+        b_adj = b_ov_1500.discover_inventory(
+            manual_slots={
+                1: build_slot_capability(1, SMUModuleType.B1510A),
+                3: build_slot_capability(3, SMUModuleType.B1510A),
+                5: build_slot_capability(5, SMUModuleType.B1511B),
+            }
+        )
+        assert sorted(b_adj.slots) == [1, 3, 5]
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE"))
+            for op, cmd in tr_ov_1500.history
+        )
+    finally:
+        b_ov_1500.close()
+
+
+def test_active_abort_shuts_down_before_blocked_nonterminal_commit_and_observers_release(
+    tmp_path, monkeypatch
+):
+    from pyvar3.storage.run_store import RunStore
+
+    plan_2curve = ExperimentPlan(
+        name="blocked_nonterminal_abort",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    orig_commit = RunStore.commit_chunk
+
+    for surface in ("on_progress", "on_chunk", "commit_chunk"):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        backend = E5270BBackend(
+            f"MOCK::BLOCKED_SURFACE_{surface}",
+            transport_factory=lambda _r, _t, _tr=tr: _tr,
+        )
+        tok = CancellationToken()
+        entered = threading.Event()
+        release = threading.Event()
+        exc_holder: list[BaseException] = []
+        late_observers: list[tuple[str, set[int], str, float]] = []
+
+        def _guarded_commit(self, chunk, _orig=orig_commit):
+            if surface == "commit_chunk" and chunk.chunk_id == 0:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return _orig(self, chunk)
+
+        def _on_chunk(chunk):
+            if surface == "on_chunk" and chunk.chunk_id == 0:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            elif surface == "commit_chunk":
+                late_observers.append(
+                    (
+                        "on_chunk",
+                        set(emu.enabled_channels),
+                        emu.handle_query("LOP?").strip(),
+                        emu.forced_voltages.get(5, 0.0),
+                    )
+                )
+
+        def _on_progress(_cur, _tot, _el):
+            if surface == "on_progress":
+                entered.set()
+                assert release.wait(timeout=5.0)
+            else:
+                late_observers.append(
+                    (
+                        "on_progress",
+                        set(emu.enabled_channels),
+                        emu.handle_query("LOP?").strip(),
+                        emu.forced_voltages.get(5, 0.0),
+                    )
+                )
+
+        def _runner():
+            try:
+                SweepEngine(backend).run(
+                    plan_2curve,
+                    tmp_path / f"blocked_{surface}",
+                    cancel_token=tok,
+                    on_chunk=_on_chunk,
+                    on_progress=_on_progress,
+                )
+            except BaseException as exc:
+                exc_holder.append(exc)
+
+        with monkeypatch.context() as mp:
+            if surface == "commit_chunk":
+                mp.setattr(RunStore, "commit_chunk", _guarded_commit)
+            th = threading.Thread(target=_runner, daemon=True)
+            th.start()
+            try:
+                assert entered.wait(timeout=5.0), f"Never entered {surface}; exc={exc_holder}"
+                assert emu.enabled_channels == {4, 5}
+                assert emu.forced_voltages.get(5) == pytest.approx(0.1)
+
+                tok.request_active_abort(f"Abort while {surface} is blocked")
+
+                # Hardware shutdown MUST complete BEFORE releasing the blocked callback/commit!
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if (
+                        emu.enabled_channels == set()
+                        and emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+                        and emu.forced_voltages.get(5, 0.0) == 0.0
+                        and any(
+                            op == "WRITE" and cmd.strip().upper() == "CL"
+                            for op, cmd in list(tr.history)
+                        )
+                    ):
+                        break
+                    time.sleep(0.01)
+
+                assert release.is_set() is False
+                assert emu.enabled_channels == set()
+                assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+                assert emu.forced_voltages.get(5, 0.0) == 0.0
+                assert any(
+                    op == "WRITE" and cmd.strip().upper() == "CL"
+                    for op, cmd in list(tr.history)
+                )
+            finally:
+                release.set()
+                th.join(timeout=5.0)
+
+        assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)
+        assert exc_holder[0].completed_chunks == 1
+        assert exc_holder[0].shutdown_report.confirmed_safe is True
+        if surface == "on_chunk":
+            assert late_observers == [
+                ("on_progress", set(), "LOP00,00,00,00,00,00,00,00", 0.0)
+            ]
+        elif surface == "commit_chunk":
+            assert late_observers == [
+                ("on_chunk", set(), "LOP00,00,00,00,00,00,00,00", 0.0),
+                ("on_progress", set(), "LOP00,00,00,00,00,00,00,00", 0.0),
+            ]

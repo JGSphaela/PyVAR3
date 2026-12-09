@@ -22,6 +22,7 @@ from pyvar3.exceptions import (
     ResourceBusyError,
     ShutdownError,
     StorageError,
+    TransportError,
 )
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -36,7 +37,12 @@ from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.flex_parser import parse_sweep_response
-from pyvar3.instruments.safety import CancellationToken, _fsync_directory, default_state_root
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    _fsync_directory,
+    attach_exception_note,
+    default_state_root,
+)
 from pyvar3.instruments.session import CrossProcessResourceLock, TimeoutPolicy
 from pyvar3.storage.run_store import RunStore, _atomic_write_text, _build_recovery_spec
 
@@ -80,39 +86,65 @@ def run_read_only_probe(
         resource, family, timeouts=timeouts, transport_factory=transport_factory
     )
     backend.connect()
+    probe_exc: BaseException | None = None
     try:
-        inventory = backend.discover_inventory(asu_slots=asu_slots)
-        lop = backend.transport.query(fc.cmd_query_lop()).strip()
-        wz = backend.transport.query(fc.cmd_query_wz()).strip()
-        err = backend.transport.query(fc.cmd_query_error(0)).strip()
-        stb_ok = False
-        stb_value: int | None = None
-        stb_error: str | None = None
         try:
-            stb_value = backend.transport.read_stb()
-            stb_ok = True
-        except Exception as exc:
-            stb_error = str(exc)
+            inventory = backend.discover_inventory(asu_slots=asu_slots)
+            lop = backend.transport.query(fc.cmd_query_lop()).strip()
+            wz = backend.transport.query(fc.cmd_query_wz()).strip()
+            err = backend.transport.query(fc.cmd_query_error(0)).strip()
+            stb_ok = False
+            stb_value: int | None = None
+            stb_error: str | None = None
+            try:
+                stb_value = backend.transport.read_stb()
+                stb_ok = True
+            except Exception as exc:
+                stb_error = str(exc)
 
-        report: dict[str, Any] = {
-            "probed_utc": datetime.now(timezone.utc).isoformat(),
-            "resource": resource,
-            "read_only_verified": True,
-            "inventory": inventory.to_dict(),
-            "lop": lop,
-            "wz": wz,
-            "err": err,
-            "serial_poll_supported": stb_ok,
-            "serial_poll_value": stb_value,
-            "serial_poll_error": stb_error,
-        }
-        if out_path is not None:
-            dest = Path(out_path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        return report
+            report: dict[str, Any] = {
+                "probed_utc": datetime.now(timezone.utc).isoformat(),
+                "resource": resource,
+                "read_only_verified": True,
+                "inventory": inventory.to_dict(),
+                "lop": lop,
+                "wz": wz,
+                "err": err,
+                "serial_poll_supported": stb_ok,
+                "serial_poll_value": stb_value,
+                "serial_poll_error": stb_error,
+            }
+            if out_path is not None:
+                dest = Path(out_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            return report
+        except BaseException as exc:
+            probe_exc = exc
+            raise
     finally:
-        backend.close()
+        close_errors = tuple(backend.close())
+        if close_errors:
+            if probe_exc is not None:
+                attach_exception_note(
+                    probe_exc,
+                    "VISA session release failed after read-only probe: "
+                    + "; ".join(close_errors),
+                )
+                try:
+                    setattr(probe_exc, "close_errors", close_errors)
+                except Exception:
+                    pass
+            else:
+                close_err = TransportError(
+                    "Read-only probe completed, but releasing the VISA resource failed: "
+                    + "; ".join(close_errors)
+                )
+                try:
+                    setattr(close_err, "close_errors", close_errors)
+                except Exception:
+                    pass
+                raise close_err
 
 
 def _validate_resistor_test_bounds(
@@ -209,6 +241,7 @@ def run_resistor_hil(
     confirm_sacrificial_load: bool = False,
     out_dir: str | Path = "hil_runs",
     tolerance_pct: float = 15.0,
+    i_noise_floor_a: float = 1e-11,
     transport_factory=None,
 ) -> dict[str, Any]:
     """Validate sweep precision, FMT 11/21 parsing, compliance flag, and abort shutdown."""
@@ -217,6 +250,14 @@ def run_resistor_hil(
             "Refusing live HIL stimulus without confirm_sacrificial_load=True. "
             "Connect a known sacrificial resistor before energizing outputs."
         )
+    if (
+        isinstance(i_noise_floor_a, bool)
+        or not isinstance(i_noise_floor_a, (int, float))
+        or not math.isfinite(float(i_noise_floor_a))
+        or float(i_noise_floor_a) < 0.0
+    ):
+        raise ValueError(f"i_noise_floor_a must be finite >= 0, got {i_noise_floor_a!r}")
+    noise_floor_a = float(i_noise_floor_a)
     tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
 
     out_root = Path(out_dir)
@@ -271,14 +312,39 @@ def run_resistor_hil(
             )
             rel_err_pct = abs(measured_r - expected_ohms) / expected_ohms * 100.0
             ret_rel_err_pct = abs(measured_return_r - expected_ohms) / expected_ohms * 100.0
+            i_exp = nz["set_Force_V"] / expected_ohms
+            allowed_i_err = (tolerance_pct / 100.0) * i_exp.abs() + noise_floor_a
+            force_pt_ok = (nz["meas_Force_I_A"] - i_exp).abs() <= allowed_i_err
+            return_pt_ok = ((-nz["meas_Return_I_A"]) - i_exp).abs() <= allowed_i_err
+            pointwise_ok = force_pt_ok & return_pt_ok
+            pointwise_passed = int(pointwise_ok.sum())
+            all_pts_within_tol = bool(pointwise_ok.all())
+            force_pt_rel_err = (
+                ((nz["set_Force_V"] / nz["meas_Force_I_A"]) - expected_ohms).abs()
+                / expected_ohms
+                * 100.0
+            )
+            ret_pt_rel_err = (
+                ((nz["set_Force_V"] / (-nz["meas_Return_I_A"])) - expected_ohms).abs()
+                / expected_ohms
+                * 100.0
+            )
+            max_pt_rel_err_pct = float(force_pt_rel_err.max())
+            max_ret_pt_rel_err_pct = float(ret_pt_rel_err.max())
             within_tol = bool(
-                rel_err_pct <= tolerance_pct and ret_rel_err_pct <= tolerance_pct
+                rel_err_pct <= tolerance_pct
+                and ret_rel_err_pct <= tolerance_pct
+                and all_pts_within_tol
             )
         else:
             measured_r = float("nan")
             measured_return_r = float("nan")
             rel_err_pct = 100.0
             ret_rel_err_pct = 100.0
+            pointwise_passed = 0
+            all_pts_within_tol = False
+            max_pt_rel_err_pct = 100.0
+            max_ret_pt_rel_err_pct = 100.0
             within_tol = False
 
         checks[f"fmt_{fmt}_sweep"] = {
@@ -294,6 +360,11 @@ def run_resistor_hil(
             "relative_error_pct": float(rel_err_pct),
             "measured_return_ohms_median": measured_return_r,
             "return_relative_error_pct": float(ret_rel_err_pct),
+            "pointwise_noise_floor_a": noise_floor_a,
+            "max_point_relative_error_pct": max_pt_rel_err_pct,
+            "max_return_point_relative_error_pct": max_ret_pt_rel_err_pct,
+            "pointwise_passed_points": pointwise_passed,
+            "all_nonzero_within_tolerance": all_pts_within_tol,
             "within_tolerance": within_tol,
             "shutdown_confirmed": res.shutdown_report.confirmed_safe,
         }
@@ -438,18 +509,49 @@ def run_verified_safe_shutdown(
         resource_manager=resource_manager,
     )
     backend.connect()
+    sd_exc: BaseException | None = None
+    report = None
+    out: dict[str, Any] = {}
     try:
-        report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
-        out = report.to_dict()
-        out["resource"] = resource
-        out["canonical_resource"] = backend.session.normalized_resource
-        out["family"] = family.value
-        out["latch_state"] = backend.safety_latch.state.value
-        if backend.safety_latch.fault_reason:
-            out["latch_fault_reason"] = backend.safety_latch.fault_reason
-        return out
+        try:
+            report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
+            out = report.to_dict()
+            out["resource"] = resource
+            out["canonical_resource"] = backend.session.normalized_resource
+            out["family"] = family.value
+            out["latch_state"] = backend.safety_latch.state.value
+            if backend.safety_latch.fault_reason:
+                out["latch_fault_reason"] = backend.safety_latch.fault_reason
+        except BaseException as exc:
+            sd_exc = exc
+            raise
     finally:
-        backend.close()
+        close_errors = tuple(backend.close())
+        if close_errors:
+            if sd_exc is not None:
+                attach_exception_note(
+                    sd_exc,
+                    "VISA session release failed after safe shutdown: "
+                    + "; ".join(close_errors),
+                )
+                try:
+                    setattr(sd_exc, "close_errors", close_errors)
+                except Exception:
+                    pass
+            elif report is not None and not report.confirmed_safe:
+                out["close_errors"] = list(close_errors)
+            else:
+                close_err = TransportError(
+                    "Hardware safe shutdown verified, but releasing the VISA resource failed: "
+                    + "; ".join(close_errors)
+                )
+                try:
+                    setattr(close_err, "shutdown_report", report)
+                    setattr(close_err, "close_errors", close_errors)
+                except Exception:
+                    pass
+                raise close_err
+    return out
 
 
 _GOLDEN_BACKUP_RECEIPT_OWNER = "pyvar3.hil.bringup"

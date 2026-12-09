@@ -206,3 +206,122 @@ def test_strict_flex_numeric_sign_and_fixed_width():
     for bad_tok, fmt in bad_cases:
         with pytest.raises(ProtocolError, match="Malformed FLEX token"):
             decode_token(bad_tok, fmt=fmt)
+
+
+def test_b1500_channels_i_j_and_force_saturation_status_f(tmp_path):
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.b1500 import B1500Backend
+    from pyvar3.instruments.capabilities import (
+        InstrumentFamily,
+        MainframeInventory,
+        SMUModuleType,
+        build_slot_capability,
+    )
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    # 1. Replay 1-point FMT 11 replies for slots 8 (H), 9 (I), and 10 (J).
+    for ch_char, slot in (("H", 8), ("I", 9), ("J", 10)):
+        schema_slot = ExpectedSweepSchema(
+            fmt=11,
+            fmt_mode=1,
+            measured_channels=(slot,),
+            measured_types={slot: "I"},
+            source_channel=slot,
+            source_type="V",
+            sweep_mode=SweepMode.LINEAR_SINGLE,
+            steps=1,
+        )
+        raw_11 = f"N{ch_char}I+1.234567E-04,E{ch_char}V+0.500000E+00"
+        res_11 = parse_sweep_response(raw_11, schema_slot, expected_nub=2)
+        assert res_11.is_complete is True
+        assert res_11.points[0].measurements[slot].numeric_value == pytest.approx(1.234567e-4)
+
+        schema_21 = ExpectedSweepSchema(
+            fmt=21,
+            fmt_mode=1,
+            measured_channels=(slot,),
+            measured_types={slot: "I"},
+            source_channel=slot,
+            source_type="V",
+            sweep_mode=SweepMode.LINEAR_SINGLE,
+            steps=1,
+        )
+        raw_21 = f"000{ch_char}I+1.234567E-04,  E{ch_char}v+0.500000E+00"
+        res_21 = parse_sweep_response(raw_21, schema_21, expected_nub=2)
+        assert res_21.is_complete is True
+        assert res_21.points[0].measurements[slot].slot == slot
+
+    # 2. Force saturation 'F' in point 0 flags is_valid=False without breaking alignment of point 1.
+    raw_f = (
+        "FAI+1.000000E-03,FDI+0.000000E+00,WDV+0.000000E+00,"
+        "NAI+2.000000E-03,NDI+0.000000E+00,EDV+0.500000E+00"
+    )
+    res_f = parse_sweep_response(raw_f, _schema(fmt=11, steps=2), expected_nub=6)
+    assert res_f.is_complete is True
+    assert len(res_f.points) == 2
+    assert res_f.points[0].measurements[1].status_code == "F"
+    assert res_f.points[0].measurements[1].status_flags == StatusFlag.FORCE_SATURATION
+    assert res_f.points[0].measurements[1].is_valid is False
+    assert res_f.points[0].measurements[1].numeric_value == pytest.approx(1e-3)
+    assert res_f.points[1].measurements[1].status_code == "N"
+    assert res_f.points[1].measurements[1].is_valid is True
+    assert res_f.points[1].measurements[1].numeric_value == pytest.approx(2e-3)
+
+    # 3. End-to-end B1500 simulator sweep using slots 9 (I) and 10 (J) + emulator F encoding.
+    b1500_unt = "B1500A,A.01.00;" + ";".join(["0,0"] * 8) + ";B1517A,0;B1511B,0"
+    inv_9_10 = MainframeInventory(
+        family=InstrumentFamily.B1500,
+        model="B1500A",
+        firmware="A.01.00",
+        raw_idn="Keysight Technologies,B1500A,MY00000001,A.01.00",
+        raw_unt=b1500_unt,
+        slots={
+            9: build_slot_capability(9, SMUModuleType.B1517A),
+            10: build_slot_capability(10, SMUModuleType.B1511B),
+        },
+        verified_via_discovery=True,
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.B1500,
+        inventory=inv_9_10,
+        dut=ResistorDUT(slot_a=9, slot_b=10, resistance_ohm=1000.0),
+    )
+    emu.fmt = 11
+    assert emu._encode_meas_token(9, "I", 1e-3, StatusFlag.FORCE_SATURATION).startswith("FI")
+    emu.fmt = 21
+    assert emu._encode_meas_token(10, "I", 1e-3, StatusFlag.FORCE_SATURATION).startswith("002JI")
+
+    plan = ExperimentPlan(
+        name="b1500_slots_9_10",
+        instrument_family=InstrumentFamily.B1500,
+        terminals=(
+            TerminalMapping(role="Force", slot=9, measure_current=True),
+            TerminalMapping(role="Return", slot=10, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=6, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=11),
+    )
+    backend = B1500Backend(
+        "MOCK::B1500_IJ",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    run_res = SweepEngine(backend).run(plan, tmp_path / "b1500_ij")
+    assert run_res.final_state == "COMPLETED"
+    assert run_res.completed_chunks == 1

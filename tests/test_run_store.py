@@ -930,3 +930,139 @@ def test_run_store_recovers_stray_quote_unmatched_quote_missing_first_journal_an
         clean_d.dataframe["meas_Force_I_A"].tolist()
     )
     assert any("Failed parsing data.csv header:" in e for e in rec_d.integrity_errors)
+
+
+def test_run_store_recovers_chunk0_via_canonical_manifest_header_and_quarantines_raw_io_error(
+    tmp_path, monkeypatch
+):
+    import errno
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    # 1. Corrupt CSV header + unavailable raw chunk 0 -> recovers all 10/10 rows via canonical
+    #    manifest header matching chunk 0's exact csv_sha256; also handles deleted header line.
+    res1 = SweepEngine(
+        E5270BBackend("MOCK::CANON_HDR", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "canon_hdr")
+    clean1 = RunStore.recover(res1.run_dir)
+    (res1.run_dir / "raw" / "chunk_000000.txt").unlink()
+    csv_lines = (res1.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+
+    mutated_csv = [csv_lines[0].replace(b"meas_Force_I_A", b"meas_CORRUPT_A", 1), *csv_lines[1:]]
+    (res1.run_dir / "data.csv").write_bytes(b"".join(mutated_csv))
+    rec1 = RunStore.recover(res1.run_dir)
+    assert rec1.is_clean is False
+    assert len(rec1.dataframe) == 10
+    assert "meas_Force_I_A" in rec1.dataframe.columns
+    assert "meas_CORRUPT_A" not in rec1.dataframe.columns
+    assert rec1.dataframe["meas_Force_I_A"].tolist() == clean1.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+
+    # Deleted header line with raw chunk 0 missing -> still recovers 10/10 rows!
+    (res1.run_dir / "data.csv").write_bytes(b"".join(csv_lines[1:]))
+    rec1_no_hdr = RunStore.recover(res1.run_dir)
+    assert rec1_no_hdr.is_clean is False
+    assert len(rec1_no_hdr.dataframe) == 10
+    assert rec1_no_hdr.dataframe["meas_Force_I_A"].tolist() == clean1.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+
+    # Removing requested_plan from manifest refuses unverified CSV schema as before.
+    m1 = json.loads((res1.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    m1.pop("requested_plan", None)
+    (res1.run_dir / "manifest.json").write_text(json.dumps(m1, indent=2), encoding="utf-8")
+    rec1_nom = RunStore.recover(res1.run_dir)
+    assert len(rec1_nom.dataframe) == 0
+    assert any("column schema cannot be verified" in e for e in rec1_nom.integrity_errors)
+
+    # 2. Unreadable raw chunk (OSError EIO) quarantines raw failure per chunk & uses intact CSV.
+    res2 = SweepEngine(
+        E5270BBackend("MOCK::RAW_EIO", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "raw_eio")
+    raw0_path = res2.run_dir / "raw" / "chunk_000000.txt"
+    orig_read_bytes = Path.read_bytes
+
+    def _eio_read_bytes(self: Path) -> bytes:
+        if self == raw0_path:
+            raise OSError(errno.EIO, "Simulated raw chunk I/O error")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _eio_read_bytes)
+    rec2 = RunStore.recover(res2.run_dir)
+    monkeypatch.undo()
+    assert rec2.is_clean is False
+    assert len(rec2.dataframe) == 10
+    assert any(
+        "Failed reading raw chunk file raw/chunk_000000.txt" in e
+        for e in rec2.integrity_errors
+    )
+
+
+def test_run_store_rejects_damaged_journal_row_count_and_outer_coordinates(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    # 1. Damaged journal row_count (5 -> 4): intact CSV recovers 10/10 rows with explicit error.
+    res_rc = SweepEngine(
+        E5270BBackend("MOCK::DAMAGED_RC", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "damaged_rc")
+    clean_rc = RunStore.recover(res_rc.run_dir)
+    j_rc = [
+        json.loads(line)
+        for line in (res_rc.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    j_rc[0]["row_count"] = 4
+    (res_rc.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in j_rc) + "\n", encoding="utf-8"
+    )
+
+    rec_rc_csv = RunStore.recover(res_rc.run_dir)
+    assert rec_rc_csv.is_clean is False
+    assert len(rec_rc_csv.dataframe) == 10
+    assert rec_rc_csv.dataframe["meas_Force_I_A"].tolist() == clean_rc.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+    assert any("row_count" in e for e in rec_rc_csv.integrity_errors)
+
+    # Deleting CSV and rebuilding from raw ALSO recovers all 10/10 rows (no silent truncation!).
+    (res_rc.run_dir / "data.csv").unlink()
+    rec_rc_raw = RunStore.recover(res_rc.run_dir)
+    assert rec_rc_raw.is_clean is False
+    assert len(rec_rc_raw.dataframe) == 10
+    assert any("contradicting journal row_count=4" in e for e in rec_rc_raw.integrity_errors)
+
+    # 2. Damaged journal outer_coords (0.1 V -> 0.9 V): surfaces disagreement and uses manifest
+    #    compiled coordinates during raw fallback instead of silently labeling 0.9 V!
+    res_oc = SweepEngine(
+        E5270BBackend(
+            "MOCK::DAMAGED_COORD", transport_factory=lambda _r, _t: MockVisaTransport(emu)
+        )
+    ).run(_plan_2d(), tmp_path / "damaged_coord")
+    j_oc = [
+        json.loads(line)
+        for line in (res_oc.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    j_oc[1]["outer_coords"] = {"Sense": 0.9}
+    (res_oc.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in j_oc) + "\n", encoding="utf-8"
+    )
+
+    rec_oc_csv = RunStore.recover(res_oc.run_dir)
+    assert rec_oc_csv.is_clean is False
+    assert any("Journal outer_coords for chunk 1" in e for e in rec_oc_csv.integrity_errors)
+    chunk1_csv = rec_oc_csv.dataframe[rec_oc_csv.dataframe["chunk_id"] == 1]
+    assert chunk1_csv["set_Sense_V"].unique().tolist() == [pytest.approx(0.1)]
+
+    (res_oc.run_dir / "data.csv").unlink()
+    rec_oc_raw = RunStore.recover(res_oc.run_dir)
+    assert rec_oc_raw.is_clean is False
+    assert len(rec_oc_raw.dataframe) == 10
+    assert any("Journal outer_coords for chunk 1" in e for e in rec_oc_raw.integrity_errors)
+    chunk1_raw = rec_oc_raw.dataframe[rec_oc_raw.dataframe["chunk_id"] == 1]
+    assert chunk1_raw["set_Sense_V"].unique().tolist() == [pytest.approx(0.1)]

@@ -16,6 +16,7 @@ import pytest
 from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
+    CommunicationLostError,
     InstrumentError,
     InstrumentTimeoutError,
     MeasurementAbortedError,
@@ -2359,12 +2360,19 @@ def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_error
         return orig_scandir(path)
 
     monkeypatch.setattr(safety_mod.os, "scandir", _eio_scandir)
+    orig_write1 = tr1.write
+
+    def _arm_eio_on_shutdown(cmd: str) -> None:
+        if cmd.strip().upper() == "IN":
+            state["inject_eio"] = True
+        orig_write1(cmd)
+
+    tr1.write = _arm_eio_on_shutdown  # type: ignore[method-assign]
 
     with pytest.raises(SafetyLatchError, match="Simulated latch storage I/O error"):
         SweepEngine(b1).run(
             _resistor_plan(),
             tmp_path / "eio_engine",
-            on_chunk=lambda _c: state.__setitem__("inject_eio", True),
         )
 
     assert emu1.enabled_channels == set()
@@ -2767,3 +2775,468 @@ def test_live_unt_per_slot_evidence_rejects_stale_manual_on_empty_or_mixed_unsup
             b_mixed.discover_inventory(asu_slots=frozenset({1}))
     finally:
         b_mixed.close()
+
+
+def test_backend_context_manager_retries_or_surfaces_current_session_unconfirmed_shutdown():
+    from pyvar3.experiment.compiler import PlanCompiler
+
+    inv = default_lab_e5270b_inventory(verified_via_discovery=True)
+    compiled = PlanCompiler.compile(_resistor_plan(), inv)
+
+    # 1. Explicit verified_safe_shutdown() fails transiently (CL disconnect), fault removed before
+    #    context exit -> __exit__() retries CL and disconnects slots 4 & 5.
+    res1 = "MOCK::CTX_UNCONFIRMED_TRANSIENT"
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults1 = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    b1 = E5270BBackend(
+        res1, transport_factory=lambda _r, _t: MockVisaTransport(emu1, faults=faults1)
+    )
+    try:
+        with b1:
+            b1.initialize_session()
+            b1.configure_sweep(compiled.execution_config)
+            assert emu1.enabled_channels == {4, 5}
+            rep1 = b1.verified_safe_shutdown("explicit unconfirmed test")
+            assert rep1.confirmed_safe is False
+            assert b1.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+            faults1.fail_shutdown_cmd_prefix = None
+        assert emu1.enabled_channels == set()
+        assert emu1.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert b1.safety_latch.state == SafetyState.SAFE
+    finally:
+        SafetyLatch(res1).acknowledge_recovery("Test cleanup 1")
+
+    # 2. Persistent CL failure after explicit verified_safe_shutdown() -> __exit__ raises
+    #    ShutdownError (never closes cleanly while outputs may still be connected).
+    res2 = "MOCK::CTX_UNCONFIRMED_PERSIST"
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults2 = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    b2 = E5270BBackend(
+        res2, transport_factory=lambda _r, _t: MockVisaTransport(emu2, faults=faults2)
+    )
+    try:
+        with pytest.raises(ShutdownError, match="CL failed"):
+            with b2:
+                b2.initialize_session()
+                b2.configure_sweep(compiled.execution_config)
+                rep2 = b2.verified_safe_shutdown("explicit persistent failure")
+                assert rep2.confirmed_safe is False
+    finally:
+        SafetyLatch(res2).acknowledge_recovery("Test cleanup 2")
+
+    # 3. Transient failure during initialize_session(reset_instrument=True) cleanup: when *RST
+    #    fails transiently while channels are energized and CL fails during internal cleanup,
+    #    catching the init error and clearing the CL fault still lets __exit__() disconnect them.
+    res3 = "MOCK::CTX_INIT_UNCONFIRMED"
+    emu3 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults3 = FaultInjectionConfig(timeout_on_cmd_prefix="*RST", fail_shutdown_cmd_prefix="CL")
+    b3 = E5270BBackend(
+        res3, transport_factory=lambda _r, _t: MockVisaTransport(emu3, faults=faults3)
+    )
+    try:
+        with b3:
+            b3.transport.write("CN 4,5")
+            with pytest.raises(InstrumentTimeoutError, match=r"\*RST"):
+                b3.initialize_session(reset_instrument=True)
+            assert 4 in emu3.enabled_channels and 5 in emu3.enabled_channels
+            assert b3.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+            faults3.fail_shutdown_cmd_prefix = None
+        assert emu3.enabled_channels == set()
+        assert emu3.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert b3.safety_latch.state == SafetyState.SAFE
+    finally:
+        SafetyLatch(res3).acknowledge_recovery("Test cleanup 3")
+
+    # 4. Pre-existing UNKNOWN_OUTPUT_STATE marker on read-only `with backend:` exits cleanly.
+    res4 = "MOCK::CTX_READONLY_PREEXISTING"
+    pre_latch = SafetyLatch(res4)
+    pre_latch.record_shutdown(ShutdownReport(confirmed_safe=False, reason="prior crash"))
+    try:
+        emu4 = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+        b4 = E5270BBackend(res4, transport_factory=lambda _r, _t: MockVisaTransport(emu4))
+        with b4:
+            inv4 = b4.discover_inventory()
+            assert inv4.verified_via_discovery is True
+        assert b4.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    finally:
+        pre_latch.acknowledge_recovery("Test cleanup 4")
+
+
+def test_terminal_acquisition_shuts_down_before_blocked_observers_and_commit(tmp_path, monkeypatch):
+    from pyvar3.storage.run_store import RunStore
+
+    orig_commit = RunStore.commit_chunk
+
+    # 1. Active cancel during XE: blocked on_chunk/on_progress observes outputs ALREADY OFF.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    b1 = E5270BBackend(
+        "MOCK::ORDER_ABORT", transport_factory=lambda _r, _t: MockVisaTransport(emu1)
+    )
+    tok1 = CancellationToken()
+    snapshots1: list[tuple[str, set[int], str]] = []
+    chunk_entered = threading.Event()
+    release_cb = threading.Event()
+
+    def _recording_commit(self, chunk):
+        snapshots1.append(
+            ("commit", set(emu1.enabled_channels), emu1.handle_query("LOP?").strip())
+        )
+        return orig_commit(self, chunk)
+
+    monkeypatch.setattr(RunStore, "commit_chunk", _recording_commit)
+
+    def _blocking_on_chunk1(_chunk):
+        snapshots1.append(
+            ("on_chunk", set(emu1.enabled_channels), emu1.handle_query("LOP?").strip())
+        )
+        chunk_entered.set()
+        assert release_cb.wait(timeout=3.0)
+
+    def _on_progress1(_cur, _tot, _el):
+        snapshots1.append(
+            ("on_progress", set(emu1.enabled_channels), emu1.handle_query("LOP?").strip())
+        )
+
+    exc_holder: list[BaseException] = []
+
+    def _runner():
+        try:
+            SweepEngine(b1).run(
+                ExperimentPlan(
+                    name="abort_order",
+                    instrument_family=InstrumentFamily.E5270B,
+                    terminals=(
+                        TerminalMapping(role="Force", slot=4, measure_current=True),
+                        TerminalMapping(role="Return", slot=5, measure_current=True),
+                    ),
+                    inner_sweep=InnerSweepAxis(
+                        role="Force", start_v=0.0, stop_v=0.5, steps=51, current_compliance_a=0.01
+                    ),
+                    constant_biases=(
+                        ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+                    ),
+                    protection=ProtectionPolicy(
+                        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+                    ),
+                    acquisition=AcquisitionSettings(output_format=21),
+                ),
+                tmp_path / "order_abort",
+                cancel_token=tok1,
+                on_chunk=_blocking_on_chunk1,
+                on_progress=_on_progress1,
+                on_xe_in_flight=lambda: tok1.request_active_abort("Active abort while stalled"),
+            )
+        except BaseException as exc:
+            exc_holder.append(exc)
+
+    th = threading.Thread(target=_runner)
+    th.start()
+    assert chunk_entered.wait(timeout=3.0)
+    # While observer is still blocked, outputs MUST already be disconnected!
+    assert emu1.enabled_channels == set()
+    assert emu1.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+    release_cb.set()
+    th.join(timeout=3.0)
+    monkeypatch.undo()
+
+    assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)
+    assert exc_holder[0].shutdown_report.confirmed_safe is True
+    assert [tag for tag, _ch, _lop in snapshots1] == ["commit", "on_chunk", "on_progress"]
+    assert all(
+        ch == set() and lop == "LOP00,00,00,00,00,00,00,00" for _tag, ch, lop in snapshots1
+    )
+
+    # 2. Stop-after-curve requested before final XE returns & on normal final curve ->
+    #    outputs are ALREADY OFF inside both commit_chunk, on_chunk, and on_progress.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.02,
+    )
+    b2 = E5270BBackend("MOCK::ORDER_STOP", transport_factory=lambda _r, _t: MockVisaTransport(emu2))
+    tok2 = CancellationToken()
+    stop_obs: list[tuple[str, int, set[int]]] = []
+    with pytest.raises(MeasurementAbortedError):
+        SweepEngine(b2).run(
+            _resistor_plan(outer=True),
+            tmp_path / "order_stop",
+            cancel_token=tok2,
+            on_xe_in_flight=lambda: tok2.request_stop_after_curve("Stop after curve 0"),
+            on_chunk=lambda c: stop_obs.append(
+                ("on_chunk", c.chunk_id, set(emu2.enabled_channels))
+            ),
+            on_progress=lambda cur, _tot, _el: stop_obs.append(
+                ("on_progress", cur, set(emu2.enabled_channels))
+            ),
+        )
+    assert stop_obs == [("on_chunk", 0, set()), ("on_progress", 1, set())]
+
+    emu3 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b3 = E5270BBackend(
+        "MOCK::ORDER_NORMAL", transport_factory=lambda _r, _t: MockVisaTransport(emu3)
+    )
+    norm_obs: list[tuple[str, int, set[int]]] = []
+    res3 = SweepEngine(b3).run(
+        _resistor_plan(outer=True),
+        tmp_path / "order_normal",
+        on_chunk=lambda c: norm_obs.append(("on_chunk", c.chunk_id, set(emu3.enabled_channels))),
+        on_progress=lambda cur, _tot, _el: norm_obs.append(
+            ("on_progress", cur, set(emu3.enabled_channels))
+        ),
+    )
+    assert res3.final_state == "COMPLETED"
+    # Curves 0 & 1 keep bias enabled; final curve (chunk 2) shuts down before observers!
+    assert norm_obs == [
+        ("on_chunk", 0, {4, 5}),
+        ("on_progress", 1, {4, 5}),
+        ("on_chunk", 1, {4, 5}),
+        ("on_progress", 2, {4, 5}),
+        ("on_chunk", 2, set()),
+        ("on_progress", 3, set()),
+    ]
+
+
+def test_reused_backend_unknown_latch_never_reuses_prior_safe_shutdown_report(
+    tmp_path, monkeypatch
+):
+    from pyvar3.instruments import safety as safety_mod
+
+    res = "MOCK::REUSED_STALE_REPORT"
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend = E5270BBackend(res, transport_factory=lambda _r, _t: MockVisaTransport(emu))
+
+    # Run 1 succeeds cleanly -> _last_report holds Run 1's SAFE report.
+    res1 = SweepEngine(backend).run(_resistor_plan(), tmp_path / "run1")
+    ts1 = res1.shutdown_report.timestamp_utc
+    assert res1.shutdown_report.confirmed_safe is True
+
+    # Run 2 hits PermissionError during pre-energize latch read inside initialize_session.
+    latch_file = backend.safety_latch._latch_file
+    assert latch_file is not None
+    orig_scandir = safety_mod.os.scandir
+    inject = {"perm": False}
+
+    def _perm_scandir(path="."):
+        if inject["perm"] and Path(path) == latch_file.parent:
+            raise PermissionError(errno.EACCES, "Simulated EACCES on latch dir")
+        return orig_scandir(path)
+
+    monkeypatch.setattr(safety_mod.os, "scandir", _perm_scandir)
+    orig_init = backend.initialize_session
+
+    def _init_with_perm(**kwargs):
+        inject["perm"] = True
+        return orig_init(**kwargs)
+
+    monkeypatch.setattr(backend, "initialize_session", _init_with_perm)
+
+    with pytest.raises(SafetyLatchError, match="Simulated EACCES"):
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "run2")
+
+    inject["perm"] = False
+    monkeypatch.undo()
+    run2_dir = next((tmp_path / "run2").iterdir())
+    status2 = json.loads((run2_dir / "status.json").read_text(encoding="utf-8"))
+    assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
+    sd2 = status2["shutdown_report"]
+    assert sd2["confirmed_safe"] is False
+    assert sd2["timestamp_utc"] != ts1
+    assert any("Simulated EACCES" in err for err in sd2["errors"])
+
+    # Also test real POSIX chmod 0o111 when running non-root.
+    if os.name == "posix" and os.geteuid() != 0:
+        latch_dir = latch_file.parent
+        latch_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            def _chmod_init(**kwargs):
+                os.chmod(latch_dir, 0o111)
+                return orig_init(**kwargs)
+
+            monkeypatch.setattr(backend, "initialize_session", _chmod_init)
+            with pytest.raises(SafetyLatchError):
+                SweepEngine(backend).run(_resistor_plan(), tmp_path / "run3_posix")
+        finally:
+            os.chmod(latch_dir, 0o755)
+            monkeypatch.undo()
+        run3_dir = next((tmp_path / "run3_posix").iterdir())
+        status3 = json.loads((run3_dir / "status.json").read_text(encoding="utf-8"))
+        assert status3["state"] == "UNKNOWN_OUTPUT_STATE"
+        assert status3["shutdown_report"]["confirmed_safe"] is False
+        assert status3["shutdown_report"]["timestamp_utc"] != ts1
+
+
+def test_live_unt_with_err_query_failure_fails_closed_without_manual_fallback():
+    live_unt = "B1500A,A.01.00;0,0;B1510A,0;" + ";".join(["0,0"] * 8)
+    stale_manual = {
+        2: build_slot_capability(2, SMUModuleType.B1511B, has_verified_asu=True),
+    }
+
+    for err_mode, expect_exc in (
+        ("code", InstrumentError),
+        ("malformed", ProtocolError),
+        ("timeout", InstrumentTimeoutError),
+    ):
+        emu = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+        tr = MockVisaTransport(emu)
+        orig_query = tr.query
+
+        def _query(cmd: str, _mode: str = err_mode, _orig=orig_query) -> str:
+            u = cmd.strip().upper()
+            if u.startswith("UNT?"):
+                return live_unt
+            if u.startswith("ERR?"):
+                if _mode == "code":
+                    return "302,0,0,0\r\n"
+                if _mode == "malformed":
+                    return "0\r\n"
+                raise InstrumentTimeoutError("Injected timeout on ERR?")
+            return _orig(cmd)
+
+        tr.query = _query  # type: ignore[method-assign]
+        b = B1500Backend(f"MOCK::UNT_ERR_{err_mode}", transport_factory=lambda _r, _t: tr)
+        b.connect()
+        try:
+            with pytest.raises(expect_exc):
+                b.discover_inventory(asu_slots=frozenset({2}), manual_slots=stale_manual)
+            assert not any(
+                op == "WRITE" and cmd.strip().upper().startswith(("CN", "DV", "WV", "XE"))
+                for op, cmd in tr.history
+            )
+        finally:
+            b.close()
+
+
+def test_initialize_session_cleanup_latch_write_failure_preserves_original_setup_error(
+    tmp_path, monkeypatch
+):
+    res = "MOCK::SETUP_BC_CL_ENOSPC"
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults = FaultInjectionConfig(disconnect_on_cmd_prefix="BC", fail_shutdown_cmd_prefix="CL")
+    backend = E5270BBackend(
+        res, transport_factory=lambda _r, _t: MockVisaTransport(emu, faults=faults)
+    )
+
+    orig_persist = backend.safety_latch._persist_state_locked
+    persist_calls = {"n": 0}
+
+    def _enospc_on_second_persist(state, reason):
+        persist_calls["n"] += 1
+        if state == SafetyState.UNKNOWN_OUTPUT_STATE:
+            raise SafetyLatchError(
+                f"Failed persisting safety marker ({state.value}) for {res!r}: "
+                "[Errno 28] No space left on device"
+            )
+        return orig_persist(state, reason)
+
+    monkeypatch.setattr(backend.safety_latch, "_persist_state_locked", _enospc_on_second_persist)
+
+    with pytest.raises(CommunicationLostError, match="BC") as exc_info:
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "setup_enospc")
+
+    notes = " | ".join(str(n) for n in getattr(exc_info.value, "__notes__", ()))
+    assert "No space left on device" in notes
+    assert "CL failed" in notes
+    run_dir = next((tmp_path / "setup_enospc").iterdir())
+    status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert "BC" in status["error"]
+    sd_errs = " | ".join(status["shutdown_report"]["errors"])
+    assert "CL failed" in sd_errs
+    assert "No space left on device" in sd_errs
+
+    monkeypatch.undo()
+    SafetyLatch(res).acknowledge_recovery("Test cleanup after setup enospc")
+
+
+def test_visa_close_failure_surfaced_separately_from_electrical_safety(tmp_path):
+    # 1. SweepEngine with ONLY fail_close=True: electrical safety confirmed SAFE,
+    #    SafetyLatch remains SAFE, status.json is FAILED (not COMPLETED), and TransportError raised.
+    res1 = "MOCK::CLOSE_FAIL_ENGINE"
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b1 = E5270BBackend(
+        res1,
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            emu1, faults=FaultInjectionConfig(fail_close=True)
+        ),
+    )
+    with pytest.raises(TransportError, match="releasing the VISA resource failed") as exc1:
+        SweepEngine(b1).run(_resistor_plan(), tmp_path / "close_only")
+
+    assert emu1.enabled_channels == set()
+    assert b1.safety_latch.state == SafetyState.SAFE
+    assert getattr(exc1.value, "close_errors", ())
+    run_dir1 = Path(getattr(exc1.value, "run_dir"))
+    status1 = json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))
+    assert status1["state"] == "FAILED"
+    assert status1["shutdown_report"]["confirmed_safe"] is True
+    assert status1["close_errors"]
+
+    # 2. Backend context manager surfaces fail_close on clean exit without masking body errors.
+    b2 = E5270BBackend(
+        "MOCK::CLOSE_FAIL_CTX_CLEAN",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(family=InstrumentFamily.E5270B),
+            faults=FaultInjectionConfig(fail_close=True),
+        ),
+    )
+    with pytest.raises(TransportError, match="releasing the VISA resource failed"):
+        with b2:
+            b2.discover_inventory()
+
+    b3 = E5270BBackend(
+        "MOCK::CLOSE_FAIL_CTX_BODY",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(family=InstrumentFamily.E5270B),
+            faults=FaultInjectionConfig(fail_close=True),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="body boom") as exc3:
+        with b3:
+            raise RuntimeError("body boom")
+    assert getattr(exc3.value, "close_errors", ())
+    notes3 = getattr(exc3.value, "__notes__", ())
+    assert any("VISA session release failed" in str(n) for n in notes3)
+
+    # 3. SweepEngine with BOTH primary failure (XE timeout) and fail_close=True preserves primary.
+    emu4 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    b4 = E5270BBackend(
+        "MOCK::CLOSE_FAIL_PRIMARY",
+        timeouts=TimeoutPolicy(command_s=0.5, poll_interval_s=0.01, sweep_s=0.05, abort_s=0.05),
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            emu4, faults=FaultInjectionConfig(hang_xe_forever=True, fail_close=True)
+        ),
+    )
+    with pytest.raises(InstrumentTimeoutError) as exc4:
+        SweepEngine(b4).run(_resistor_plan(), tmp_path / "close_with_primary")
+    assert getattr(exc4.value, "close_errors", ())
+    assert emu4.enabled_channels == set()

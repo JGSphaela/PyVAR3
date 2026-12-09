@@ -1668,3 +1668,35 @@ def test_capture_golden_requires_compliance_evidence_in_compliance_no_abort(tmp_
         hashlib.sha256((pos_dest / comp_entry["raw_file"]).read_bytes()).hexdigest()
         == comp_entry["raw_sha256"]
     )
+
+
+def test_hil_resistor_rejects_piecewise_ten_x_outlier_despite_valid_median(tmp_path):
+    class _PiecewiseOutlierDUT:
+        def evaluate(self, voltages: dict[int, float], temperature_k: float = 300.0):
+            del temperature_k
+            v = voltages.get(4, 0.0) - voltages.get(5, 0.0)
+            r = 1000.0 if abs(v) <= 0.30 + 1e-9 else 10_000.0
+            i = v / r
+            return {4: i, 5: -i}
+
+    rep = run_resistor_hil(
+        "MOCK::HIL_OUTLIER",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_outlier",
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(family=InstrumentFamily.E5270B, dut=_PiecewiseOutlierDUT())
+        ),
+    )
+    assert rep["overall_pass"] is False
+    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
+        chk = rep["checks"][fmt_key]
+        assert chk["measured_ohms_median"] == pytest.approx(1000.0, rel=1e-3)
+        assert chk["all_nonzero_valid"] is True
+        assert chk["pointwise_passed_points"] == 6
+        assert chk["max_point_relative_error_pct"] == pytest.approx(900.0, rel=1e-3)
+        assert chk["all_nonzero_within_tolerance"] is False
+        assert chk["within_tolerance"] is False

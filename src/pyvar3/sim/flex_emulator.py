@@ -705,7 +705,10 @@ class FlexInstrumentEmulator:
     ) -> str:
         ch_char = SLOT_TO_CHANNEL_CHAR[slot]
         if self.fmt in (21, 25):
-            eee = f"{int(flags):03d}"
+            wire_flags = flags & ~StatusFlag.FORCE_SATURATION
+            if flags & StatusFlag.FORCE_SATURATION:
+                wire_flags |= StatusFlag.OSCILLATING
+            eee = f"{int(wire_flags):03d}"
             num = "+199.9999E+99" if is_sentinel else self._format_num(value, digits=13)
             return f"{eee}{ch_char}{dtype}{num}"
         digits = 12 if self.fmt in (1, 5) else 13
@@ -714,6 +717,9 @@ class FlexInstrumentEmulator:
             num = "+199.999E+99" if digits == 12 else "+199.9999E+99"
         elif flags & StatusFlag.OSCILLATING:
             a = "X"
+            num = self._format_num(value, digits=digits)
+        elif flags & StatusFlag.FORCE_SATURATION:
+            a = "F"
             num = self._format_num(value, digits=digits)
         elif flags & StatusFlag.THIS_COMPLIANCE:
             a = "C"

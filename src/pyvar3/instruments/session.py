@@ -538,8 +538,26 @@ class VisaSessionOwner:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         errors = self.close()
-        if errors and exc_type is None:
-            raise TransportError("; ".join(errors))
+        if errors:
+            close_tuple = tuple(errors)
+            if exc_type is None:
+                err = TransportError("; ".join(close_tuple))
+                try:
+                    setattr(err, "close_errors", close_tuple)
+                except Exception:
+                    pass
+                raise err
+            if exc_val is not None:
+                from pyvar3.instruments.safety import attach_exception_note
+
+                attach_exception_note(
+                    exc_val,
+                    f"VISA session release failed: {'; '.join(close_tuple)}",
+                )
+                try:
+                    setattr(exc_val, "close_errors", close_tuple)
+                except Exception:
+                    pass
 
 
 def _atexit_close_shared_rm() -> None:

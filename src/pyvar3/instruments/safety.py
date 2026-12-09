@@ -10,7 +10,7 @@ import os
 import stat
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -506,6 +506,7 @@ class SafetyLatch:
             markers = self._matching_disk_markers_locked()
         except OSError as exc:
             self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            self._last_report = None
             self._fault_reason = (
                 f"Failed reading safety latch state for {self.resource!r} "
                 f"({self._latch_root}): {exc}"
@@ -525,11 +526,13 @@ class SafetyLatch:
         for path, raw, parse_err in markers:
             if parse_err is not None or raw is None:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._last_report = None
                 self._fault_reason = f"Corrupt safety latch file {path}: {parse_err}"
                 return
             concrete_values, _ = _extract_marker_identity(raw)
             if len(concrete_values) > 1:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._last_report = None
                 self._fault_reason = (
                     f"Corrupt safety latch file {path}: conflicting concrete addresses "
                     f"{', '.join(concrete_values)}"
@@ -553,6 +556,7 @@ class SafetyLatch:
                         raw.get("normalized_resource") or raw.get("resource") or path.name
                     )
                     orig_reason = str(raw.get("fault_reason") or "Unverified previous shutdown")
+                    self._last_report = None
                     self._fault_reason = (
                         f"Unresolved safety latch marker {alias_label} ({path.name}): "
                         f"{orig_reason}. Verify hardware is OFF and reconcile via "
@@ -576,9 +580,12 @@ class SafetyLatch:
                     try:
                         self._last_report = ShutdownReport.from_dict(raw["last_report"])
                     except Exception as exc:
+                        self._last_report = None
                         self._fault_reason = (
                             f"Corrupt safety latch file {path} (invalid last_report): {exc}"
                         )
+                else:
+                    self._last_report = None
                 return
 
         if active_owner_only:
@@ -834,7 +841,18 @@ class SafetyLatch:
                     self.resource,
                     reason,
                 )
-                self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+                try:
+                    self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+                except SafetyLatchError as exc:
+                    merged_errors = tuple(dict.fromkeys((*report.errors, str(exc))))
+                    self._last_report = replace(report, errors=merged_errors)
+                    combined_reason = "; ".join(merged_errors)
+                    self._fault_reason = combined_reason
+                    self._unpersisted_fault_reason = combined_reason
+                    self._audit_log.append(
+                        f"LATCH_PERSIST_ERROR: {exc} @ {report.timestamp_utc}"
+                    )
+                    raise
                 self._unpersisted_fault_reason = None
 
     def acknowledge_recovery(self, operator_note: str) -> None:

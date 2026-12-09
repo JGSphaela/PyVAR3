@@ -405,28 +405,48 @@ RecoverySpec = tuple[
 ]
 
 
-def _resolve_chunk_coords(
+def _float_dicts_close(
+    actual: dict[str, float] | None,
+    expected: dict[str, float],
+) -> bool:
+    if actual is None or set(actual.keys()) != set(expected.keys()):
+        return False
+    return all(
+        math.isclose(actual[k], expected[k], rel_tol=1e-9, abs_tol=1e-12)
+        for k in expected
+    )
+
+
+def _validate_and_resolve_chunk_coords(
     rec: dict[str, Any],
     fallback_curves: dict[int, tuple[dict[str, float], dict[str, float]]],
-) -> tuple[dict[str, float], dict[str, float]] | None:
+) -> tuple[tuple[dict[str, float], dict[str, float]] | None, list[str]]:
     cid = int(rec["chunk_id"])
     outer_coords = _extract_float_dict(rec.get("outer_coords"))
     constant_biases = _extract_float_dict(rec.get("constant_biases"))
-    if outer_coords is None or constant_biases is None:
-        fb = fallback_curves.get(cid)
-        if fb is None:
-            return None
-        if outer_coords is None:
-            outer_coords = fb[0]
-        if constant_biases is None:
-            constant_biases = fb[1]
-    return outer_coords, constant_biases
+    if cid in fallback_curves:
+        exp_outer, exp_const = fallback_curves[cid]
+        errors: list[str] = []
+        if not _float_dicts_close(outer_coords, exp_outer):
+            errors.append(
+                f"Journal outer_coords for chunk {cid} ({rec.get('outer_coords')!r}) "
+                f"disagrees with compiled manifest plan ({exp_outer!r})"
+            )
+        if not _float_dicts_close(constant_biases, exp_const):
+            errors.append(
+                f"Journal constant_biases for chunk {cid} ({rec.get('constant_biases')!r}) "
+                f"disagrees with compiled manifest plan ({exp_const!r})"
+            )
+        return (exp_outer, exp_const), errors
+    if outer_coords is not None and constant_biases is not None:
+        return (outer_coords, constant_biases), []
+    return None, [f"Missing curve coordinates for committed chunk {cid}"]
 
 
 def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str] | None:
     """Return canonical CSV column order for a committed chunk record."""
     inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
-    coords = _resolve_chunk_coords(rec, fallback_curves)
+    coords, _ = _validate_and_resolve_chunk_coords(rec, fallback_curves)
     if coords is None:
         return None
     outer_coords, constant_biases = coords
@@ -453,26 +473,71 @@ def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str
     return list(empty_df.columns)
 
 
+def _canonical_header_for_record(rec: dict[str, Any], spec: RecoverySpec | None) -> bytes | None:
+    """Return serialized canonical CSV header bytes derived from manifest metadata, if valid."""
+    if spec is None:
+        return None
+    cols = _expected_chunk_columns(rec, spec)
+    if cols is None:
+        return None
+    return _csv_row_line(cols)
+
+
+def _candidate_headers_for_rec(
+    rec: dict[str, Any],
+    base_headers: Sequence[bytes],
+    spec: RecoverySpec | None,
+) -> list[bytes]:
+    headers = list(base_headers)
+    canon_hdr = _canonical_header_for_record(rec, spec)
+    if canon_hdr is not None and canon_hdr not in headers:
+        headers.append(canon_hdr)
+    return headers
+
+
+def _candidate_span_lengths(
+    rec: dict[str, Any],
+    run_len: int,
+    spec: RecoverySpec | None,
+    max_avail: int,
+) -> list[int]:
+    cands: list[int] = []
+    raw_cands: list[Any] = [
+        rec.get("row_count", 0),
+        run_len,
+        rec.get("expected_points"),
+        spec[3].expected_points if spec is not None else None,
+    ]
+    for val in raw_cands:
+        if not isinstance(val, bool) and isinstance(val, int) and 0 < val <= max_avail:
+            if val not in cands:
+                cands.append(val)
+    return cands
+
+
 def _rebuild_single_chunk_from_raw(
     rec: dict[str, Any],
     raw_file: Path,
     spec: RecoverySpec,
+    *,
+    emit_coord_errors: bool = True,
 ) -> tuple[pd.DataFrame | None, list[str]]:
     """Reconstruct one committed chunk DataFrame directly from its verified raw payload."""
     inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
     cid = int(rec["chunk_id"])
-    coords = _resolve_chunk_coords(rec, fallback_curves)
+    coords, coord_errors = _validate_and_resolve_chunk_coords(rec, fallback_curves)
     if coords is None:
-        return None, [f"Missing curve coordinates for committed chunk {cid}"]
+        return None, coord_errors
     outer_coords, constant_biases = coords
 
+    chunk_errors: list[str] = list(coord_errors) if emit_coord_errors else []
     try:
         raw_text = raw_file.read_text(encoding="utf-8")
     except Exception as exc:
-        return None, [f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}"]
+        chunk_errors.append(f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}")
+        return None, chunk_errors
 
     parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
-    chunk_errors: list[str] = []
 
     journal_complete = rec.get("is_complete")
     if journal_complete is False and parsed.is_complete:
@@ -512,14 +577,11 @@ def _rebuild_single_chunk_from_raw(
         timestamp_utc=str(rec.get("completed_utc") or ""),
     )
     row_cap = rec.get("row_count")
-    if not isinstance(row_cap, bool) and isinstance(row_cap, int):
-        if len(df_chunk) > row_cap:
-            df_chunk = df_chunk.iloc[:row_cap].copy()
-        elif len(df_chunk) != row_cap:
-            chunk_errors.append(
-                f"Rebuilt chunk {cid} yielded {len(df_chunk)} row(s), "
-                f"expected {row_cap} per journal"
-            )
+    if not isinstance(row_cap, bool) and isinstance(row_cap, int) and len(df_chunk) != row_cap:
+        chunk_errors.append(
+            f"Rebuilt chunk {cid} yielded {len(df_chunk)} row(s), "
+            f"contradicting journal row_count={row_cap}"
+        )
 
     if isinstance(journal_complete, bool) and not df_chunk.empty:
         if journal_complete is False:
@@ -663,10 +725,11 @@ def _parse_csv_chunk_slice(
     raw_header_cols: list[str],
     chunk0_csv_verified: bool,
     spec: RecoverySpec | None,
+    expected_rows: int | None = None,
 ) -> tuple[pd.DataFrame | None, list[str]]:
     """Parse one committed chunk's CSV data slice using an authenticated header."""
     cid = int(rec["chunk_id"])
-    rec_rows = int(rec.get("row_count", 0))
+    rec_rows = expected_rows if expected_rows is not None else int(rec.get("row_count", 0))
     data_records = _split_csv_record_bytes(data_slice)
     if len(data_records) != rec_rows or rec_rows <= 0:
         return None, [f"CSV slice row count mismatch for chunk {cid}"]
@@ -797,6 +860,7 @@ class RunStore:
         state: str,
         shutdown_report: ShutdownReport | None,
         error: str | None,
+        close_errors: Sequence[str] = (),
     ) -> None:
         payload = {
             "run_id": self.run_dir.name,
@@ -807,6 +871,7 @@ class RunStore:
             "incomplete_chunks": self._incomplete_chunks,
             "last_chunk_id": self._last_chunk_id,
             "error": error,
+            "close_errors": list(close_errors),
             "shutdown_report": shutdown_report.to_dict() if shutdown_report else None,
         }
         _atomic_write_text(self.status_path, json.dumps(payload, indent=2, ensure_ascii=False))
@@ -919,6 +984,7 @@ class RunStore:
         *,
         shutdown_report: ShutdownReport,
         error: str | None = None,
+        close_errors: Sequence[str] = (),
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
         if not shutdown_report.confirmed_safe:
@@ -931,7 +997,7 @@ class RunStore:
             or requested_state == "ABORTED"
         ):
             final_state = "ABORTED"
-        elif error is not None:
+        elif error is not None or close_errors:
             final_state = "FAILED"
         elif requested_state == "COMPLETED":
             final_state = "COMPLETED"
@@ -942,6 +1008,7 @@ class RunStore:
             state=final_state,
             shutdown_report=shutdown_report,
             error=error,
+            close_errors=close_errors,
         )
         self._finalized = True
         return final_state
@@ -1047,12 +1114,19 @@ class RunStore:
                     )
                     continue
                 raw_file = rdir / raw_rel
-                raw_resolved = raw_file.resolve()
-                if rdir_resolved not in raw_resolved.parents:
-                    integrity_errors.append(
-                        f"raw_file escapes RunStore directory in JSONL line {idx + 1}: {raw_rel!r}"
-                    )
-                    continue
+                raw_path_ok = True
+                try:
+                    raw_resolved = raw_file.resolve()
+                except OSError as exc:
+                    integrity_errors.append(f"Failed resolving raw chunk file {raw_rel}: {exc}")
+                    raw_path_ok = False
+                else:
+                    if rdir_resolved not in raw_resolved.parents:
+                        integrity_errors.append(
+                            f"raw_file escapes RunStore directory in JSONL line {idx + 1}: "
+                            f"{raw_rel!r}"
+                        )
+                        continue
 
                 row_count = rec.get("row_count", 0)
                 if (
@@ -1096,18 +1170,24 @@ class RunStore:
                     raw_file_matches_cid = False
 
                 raw_verified = False
-                if not raw_file.is_file():
-                    integrity_errors.append(f"Missing raw chunk file {raw_rel}")
-                else:
-                    actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
-                    expected_sha = rec.get("raw_sha256")
-                    if actual_sha != expected_sha:
+                if raw_path_ok:
+                    try:
+                        if not raw_file.is_file():
+                            integrity_errors.append(f"Missing raw chunk file {raw_rel}")
+                        else:
+                            actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                            expected_sha = rec.get("raw_sha256")
+                            if actual_sha != expected_sha:
+                                integrity_errors.append(
+                                    f"Raw SHA-256 mismatch for chunk {cid}: "
+                                    f"expected {expected_sha}, got {actual_sha}"
+                                )
+                            elif cid_in_domain and raw_file_matches_cid:
+                                raw_verified = True
+                    except OSError as exc:
                         integrity_errors.append(
-                            f"Raw SHA-256 mismatch for chunk {cid}: "
-                            f"expected {expected_sha}, got {actual_sha}"
+                            f"Failed reading raw chunk file {raw_rel}: {exc}"
                         )
-                    elif cid_in_domain and raw_file_matches_cid:
-                        raw_verified = True
 
                 if not is_complete:
                     integrity_errors.append(
@@ -1121,6 +1201,24 @@ class RunStore:
         else:
             integrity_errors.append("Missing chunks.jsonl")
 
+        spec: RecoverySpec | None = None
+        spec_error: str | None = None
+        try:
+            spec = _build_recovery_spec(manifest)
+        except Exception as exc:
+            spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
+
+        coord_errors_recorded: set[int] = set()
+        if spec is not None:
+            for rec in committed_records:
+                cid = int(rec["chunk_id"])
+                if cid not in valid_domain_cids:
+                    continue
+                _, c_errs = _validate_and_resolve_chunk_coords(rec, spec[4])
+                if c_errs:
+                    integrity_errors.extend(c_errs)
+                coord_errors_recorded.add(cid)
+
         df = pd.DataFrame()
         csv_prefix_ok = False
         raw_csv_bytes = b""
@@ -1129,6 +1227,7 @@ class RunStore:
         header_cols: list[str] = []
         header_parse_ok = False
         verified_csv_slices: dict[int, bytes] = {}
+        verified_csv_row_counts: dict[int, int] = {}
         csv_header_verified = False
 
         csv_has_bytes = False
@@ -1195,6 +1294,7 @@ class RunStore:
                         csv_checksums_ok = False
                     elif cid in valid_domain_cids:
                         verified_csv_slices[cid] = data_only_slice
+                        verified_csv_row_counts[cid] = rec_rows
                         if idx == 0 and header_parse_ok:
                             csv_header_verified = True
 
@@ -1202,33 +1302,61 @@ class RunStore:
             candidate_headers = (
                 [header_bytes] if (header_parse_ok and header_bytes is not None) else []
             )
-            if not csv_checksums_ok and len(raw_csv_records) >= 2:
-                data_records = raw_csv_records[1:]
-                first_cols = [_csv_first_field(rec_b) for rec_b in data_records]
+            if not csv_checksums_ok and raw_csv_records:
+                first_cols = [_csv_first_field(rec_b) for rec_b in raw_csv_records]
                 for rec in committed_records:
                     cid = int(rec["chunk_id"])
                     if cid not in valid_domain_cids or cid in verified_csv_slices:
                         continue
                     rec_rows = int(rec.get("row_count", 0))
                     expected_csv_sha = rec.get("csv_sha256")
-                    if (
-                        rec_rows <= 0
-                        or not isinstance(expected_csv_sha, str)
-                        or not expected_csv_sha
-                    ):
+                    if not isinstance(expected_csv_sha, str) or not expected_csv_sha:
                         continue
+                    rec_headers = _candidate_headers_for_rec(rec, candidate_headers, spec)
                     cid_str = str(cid)
-                    for pos in range(0, len(data_records) - rec_rows + 1):
-                        if not all(first_cols[j] == cid_str for j in range(pos, pos + rec_rows)):
+                    for pos, first_val in enumerate(first_cols):
+                        if first_val != cid_str:
                             continue
-                        span_bytes = b"".join(data_records[pos : pos + rec_rows])
-                        matched_hdr = _verify_csv_span_hash(
-                            span_bytes, expected_csv_sha, candidate_headers
-                        )
-                        if matched_hdr is not None:
-                            verified_csv_slices[cid] = span_bytes
+                        run_len = 0
+                        while (
+                            pos + run_len < len(raw_csv_records)
+                            and first_cols[pos + run_len] == cid_str
+                        ):
+                            run_len += 1
+                        matched_span: bytes | None = None
+                        matched_hdr: bytes | None = None
+                        matched_len = 0
+                        for cand_len in _candidate_span_lengths(
+                            rec, run_len, spec, len(raw_csv_records) - pos
+                        ):
+                            if cand_len > run_len:
+                                continue
+                            cand_span = b"".join(raw_csv_records[pos : pos + cand_len])
+                            cand_hdr = _verify_csv_span_hash(
+                                cand_span, expected_csv_sha, rec_headers
+                            )
+                            if cand_hdr is not None:
+                                matched_span = cand_span
+                                matched_hdr = cand_hdr
+                                matched_len = cand_len
+                                break
+                        if matched_hdr is not None and matched_span is not None:
+                            verified_csv_slices[cid] = matched_span
+                            verified_csv_row_counts[cid] = matched_len
+                            if matched_len != rec_rows:
+                                integrity_errors.append(
+                                    f"Journal row_count ({rec_rows}) for chunk {cid} disagrees "
+                                    f"with SHA-256-verified CSV slice ({matched_len})"
+                                )
                             if matched_hdr:
-                                csv_header_verified = True
+                                parsed_hdr, hdr_err = _safe_csv_parse_row(matched_hdr)
+                                if hdr_err is None and parsed_hdr is not None:
+                                    header_bytes = matched_hdr
+                                    header_cols = parsed_hdr
+                                    header_parse_ok = True
+                                    csv_header_verified = True
+                                    if matched_hdr not in candidate_headers:
+                                        candidate_headers.append(matched_hdr)
                             break
 
             # Physical-line resync fallback when an unmatched quote swallowed later records.
@@ -1239,7 +1367,6 @@ class RunStore:
                     if (
                         int(rec["chunk_id"]) in valid_domain_cids
                         and int(rec["chunk_id"]) not in verified_csv_slices
-                        and int(rec.get("row_count", 0)) > 0
                         and isinstance(rec.get("csv_sha256"), str)
                         and bool(rec.get("csv_sha256"))
                     )
@@ -1251,13 +1378,14 @@ class RunStore:
                     for pline in phys_lines:
                         phys_offsets.append(off)
                         off += len(pline)
-                    resync_headers: list[bytes] = list(candidate_headers)
-                    if phys_lines and phys_lines[0] not in resync_headers:
-                        resync_headers.append(phys_lines[0])
+                    resync_base_headers: list[bytes] = list(candidate_headers)
+                    if phys_lines and phys_lines[0] not in resync_base_headers:
+                        resync_base_headers.append(phys_lines[0])
                     for rec in need_resync:
                         cid = int(rec["chunk_id"])
                         rec_rows = int(rec.get("row_count", 0))
                         expected_csv_sha = str(rec["csv_sha256"])
+                        rec_headers = _candidate_headers_for_rec(rec, resync_base_headers, spec)
                         cid_b = str(cid).encode("ascii")
                         prefix_match = [
                             line.startswith(cid_b + b",") or line.startswith(b'"' + cid_b + b'",')
@@ -1266,32 +1394,51 @@ class RunStore:
                         for pos, is_start in enumerate(prefix_match):
                             if not is_start:
                                 continue
-                            span_bytes = b""
-                            matched_hdr: bytes | None = None
-                            if (
-                                pos + rec_rows <= len(phys_lines)
-                                and all(prefix_match[pos : pos + rec_rows])
+                            run_len = 0
+                            while (
+                                pos + run_len < len(phys_lines)
+                                and prefix_match[pos + run_len]
                             ):
-                                span_bytes = b"".join(phys_lines[pos : pos + rec_rows])
-                                matched_hdr = _verify_csv_span_hash(
-                                    span_bytes, expected_csv_sha, resync_headers
-                                )
-                            if matched_hdr is None:
+                                run_len += 1
+                            span_bytes = b""
+                            matched_hdr = None
+                            matched_len = 0
+                            for cand_len in _candidate_span_lengths(
+                                rec, run_len, spec, len(phys_lines) - pos
+                            ):
+                                phys_cand = b""
+                                if cand_len <= run_len:
+                                    phys_cand = b"".join(phys_lines[pos : pos + cand_len])
+                                    matched_hdr = _verify_csv_span_hash(
+                                        phys_cand, expected_csv_sha, rec_headers
+                                    )
+                                    if matched_hdr is not None:
+                                        span_bytes = phys_cand
+                                        matched_len = cand_len
+                                        break
                                 rec_list = _split_csv_record_bytes(
                                     raw_csv_bytes,
                                     start=phys_offsets[pos],
-                                    max_records=rec_rows,
+                                    max_records=cand_len,
                                 )
-                                if len(rec_list) == rec_rows:
+                                if len(rec_list) == cand_len:
                                     cand_span = b"".join(rec_list)
-                                    if cand_span != span_bytes:
+                                    if cand_span != phys_cand:
                                         matched_hdr = _verify_csv_span_hash(
-                                            cand_span, expected_csv_sha, resync_headers
+                                            cand_span, expected_csv_sha, rec_headers
                                         )
                                         if matched_hdr is not None:
                                             span_bytes = cand_span
+                                            matched_len = cand_len
+                                            break
                             if matched_hdr is not None:
                                 verified_csv_slices[cid] = span_bytes
+                                verified_csv_row_counts[cid] = matched_len
+                                if matched_len != rec_rows:
+                                    integrity_errors.append(
+                                        f"Journal row_count ({rec_rows}) for chunk {cid} disagrees "
+                                        f"with SHA-256-verified CSV slice ({matched_len})"
+                                    )
                                 if matched_hdr:
                                     parsed_hdr, hdr_err = _safe_csv_parse_row(matched_hdr)
                                     if hdr_err is None and parsed_hdr is not None:
@@ -1346,6 +1493,40 @@ class RunStore:
                                         verified_csv_slices.pop(cid, None)
                             offset += rec_rows
                         if not id_mismatch:
+                            if spec is not None:
+                                fallback_curves = spec[4]
+                                row_offset = 0
+                                for rec in committed_records:
+                                    cid = int(rec["chunk_id"])
+                                    rec_rows = int(rec.get("row_count", 0))
+                                    if cid in fallback_curves and rec_rows > 0:
+                                        exp_outer, exp_const = fallback_curves[cid]
+                                        sub = prefix_df.iloc[row_offset : row_offset + rec_rows]
+                                        for role, exp_val in (
+                                            list(exp_outer.items()) + list(exp_const.items())
+                                        ):
+                                            col = f"set_{role}_V"
+                                            if col in sub.columns:
+                                                vals = sub[col].tolist()
+                                                if any(
+                                                    isinstance(v, bool)
+                                                    or not isinstance(v, (int, float))
+                                                    or not math.isfinite(float(v))
+                                                    or not math.isclose(
+                                                        float(v),
+                                                        exp_val,
+                                                        rel_tol=1e-9,
+                                                        abs_tol=1e-12,
+                                                    )
+                                                    for v in vals
+                                                ):
+                                                    integrity_errors.append(
+                                                        f"CSV {col} values for chunk {cid} "
+                                                        "disagree with compiled manifest plan "
+                                                        f"({exp_val})"
+                                                    )
+                                                    break
+                                    row_offset += rec_rows
                             df = prefix_df
                             csv_prefix_ok = True
                     else:
@@ -1365,16 +1546,8 @@ class RunStore:
         elif expected_csv_rows > 0 and not csv_read_error:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
-        if expected_csv_rows > 0 and not csv_prefix_ok and (
-            verified_csv_slices or verified_raw_by_cid
-        ):
+        if not csv_prefix_ok and (verified_csv_slices or verified_raw_by_cid):
             raw_header_bytes = header_bytes if header_parse_ok else None
-            spec: RecoverySpec | None = None
-            spec_error: str | None = None
-            try:
-                spec = _build_recovery_spec(manifest)
-            except Exception as exc:
-                spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
 
             frames: list[pd.DataFrame] = []
             recovered_csv_chunks = 0
@@ -1383,7 +1556,13 @@ class RunStore:
             for rec in committed_records:
                 cid = int(rec["chunk_id"])
                 rec_rows = int(rec.get("row_count", 0))
-                if rec_rows == 0 or cid not in valid_domain_cids:
+                if cid not in valid_domain_cids:
+                    continue
+                if (
+                    rec_rows == 0
+                    and cid not in verified_csv_slices
+                    and cid not in verified_raw_by_cid
+                ):
                     continue
 
                 chunk_df: pd.DataFrame | None = None
@@ -1395,6 +1574,7 @@ class RunStore:
                         raw_header_cols=header_cols,
                         chunk0_csv_verified=csv_header_verified,
                         spec=spec,
+                        expected_rows=verified_csv_row_counts.get(cid),
                     )
                     if chunk_df is not None:
                         frames.append(chunk_df)
@@ -1409,7 +1589,10 @@ class RunStore:
                             spec_error_reported = True
                     else:
                         rebuilt_chunk, raw_errs = _rebuild_single_chunk_from_raw(
-                            rec, verified_raw_by_cid[cid], spec
+                            rec,
+                            verified_raw_by_cid[cid],
+                            spec,
+                            emit_coord_errors=(cid not in coord_errors_recorded),
                         )
                         integrity_errors.extend(raw_errs)
                         if rebuilt_chunk is not None and not rebuilt_chunk.empty:

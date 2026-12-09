@@ -17,7 +17,7 @@ from pyvar3.instruments.capabilities import SweepMode
 
 
 class StatusFlag(IntFlag):
-    """Additive measurement status flags (`E5260-90010` p. 1-27, Table 1-4)."""
+    """Additive measurement status flags (`E5260-90010` Table 1-4; B1500 `F` force sat)."""
 
     NONE = 0
     ADC_OVERFLOW = 1
@@ -28,6 +28,7 @@ class StatusFlag(IntFlag):
     SEARCH_AUTO_STOPPED = 32
     INVALID_DATA = 64
     END_OF_DATA = 128
+    FORCE_SATURATION = 256
 
 
 class StepBoundary(str, Enum):
@@ -47,6 +48,8 @@ CHANNEL_CHAR_TO_SLOT: dict[str, int] = {
     "F": 6,
     "G": 7,
     "H": 8,
+    "I": 9,
+    "J": 10,
     "V": 0,   # GNDU
     "Z": -1,  # Extraneous / invalid channel marker
 }
@@ -87,6 +90,7 @@ _ONE_CHAR_STATUS_TO_FLAGS: dict[str, StatusFlag] = {
     "C": StatusFlag.THIS_COMPLIANCE,
     "V": StatusFlag.ADC_OVERFLOW | StatusFlag.INVALID_DATA,
     "X": StatusFlag.OSCILLATING,
+    "F": StatusFlag.FORCE_SATURATION,
     "G": StatusFlag.SEARCH_NOT_FOUND,
     "S": StatusFlag.SEARCH_AUTO_STOPPED,
 }
@@ -96,13 +100,13 @@ _FLEX_NUM_12 = r"[+-](?:\d\.\d{5}|\d{2}\.\d{4}|\d{3}\.\d{3})E[+-]\d{2}"
 _FLEX_NUM_13 = r"[+-](?:\d\.\d{6}|\d{2}\.\d{5}|\d{3}\.\d{4})E[+-]\d{2}"
 
 _FMT_3CHAR_12_RE = re.compile(
-    rf"^(?P<status>[NTCVXGSWE])(?P<channel>[A-HVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_12})$"
+    rf"^(?P<status>[NTCVXFGSWE])(?P<channel>[A-JVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_12})$"
 )
 _FMT_3CHAR_13_RE = re.compile(
-    rf"^(?P<status>[NTCVXGSWE])(?P<channel>[A-HVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_13})$"
+    rf"^(?P<status>[NTCVXFGSWE])(?P<channel>[A-JVZ])(?P<dtype>[VITZ])(?P<value>{_FLEX_NUM_13})$"
 )
 _FMT_5CHAR_13_RE = re.compile(
-    r"^(?:(?P<bitmask>\d{3})|(?P<src_marker>(?:00)?[WE]))(?P<channel>[A-HVZ])"
+    r"^(?:(?P<bitmask>\d{3})|(?P<src_marker>(?:00)?[WE]))(?P<channel>[A-JVZ])"
     rf"(?P<dtype>[VvIiTZz])(?P<value>{_FLEX_NUM_13})$"
 )
 
@@ -263,8 +267,13 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
     else:
         dtype_norm = "Z"
 
-    # Sentinel / invalid / overflow / oscillating / extraneous channel -> quarantine to NaN.
-    invalid_flags = StatusFlag.INVALID_DATA | StatusFlag.ADC_OVERFLOW | StatusFlag.OSCILLATING
+    # Sentinel / invalid / overflow / oscillating / force saturation / extraneous -> invalid.
+    invalid_flags = (
+        StatusFlag.INVALID_DATA
+        | StatusFlag.ADC_OVERFLOW
+        | StatusFlag.OSCILLATING
+        | StatusFlag.FORCE_SATURATION
+    )
     search_bad = StatusFlag.SEARCH_NOT_FOUND | StatusFlag.SEARCH_AUTO_STOPPED
     is_bad_channel = slot <= 0 or dtype_norm == "Z"
     is_bad_status = bool(status_flags & (invalid_flags | search_bad))

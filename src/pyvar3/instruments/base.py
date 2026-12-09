@@ -14,6 +14,7 @@ from pyvar3.exceptions import (
     InstrumentTimeoutError,
     ProtocolError,
     ShutdownError,
+    TransportError,
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
@@ -203,6 +204,7 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_dcl_succeeded: bool = False
         self._acquisition_active: bool = False
         self._outputs_may_be_energized: bool = False
+        self._session_unconfirmed_shutdown: ShutdownReport | None = None
         self._inventory: MainframeInventory | None = None
 
     @property
@@ -210,10 +212,15 @@ class SMUInstrumentBackend(ABC):
         return self._outputs_may_be_energized
 
     @property
+    def session_unconfirmed_shutdown(self) -> ShutdownReport | None:
+        return self._session_unconfirmed_shutdown
+
+    @property
     def transport(self) -> VisaTransport:
         return self.session.transport
 
     def connect(self) -> None:
+        self._session_unconfirmed_shutdown = None
         self.session.open()
         try:
             self.safety_latch.bind_canonical_resource(
@@ -248,12 +255,6 @@ class SMUInstrumentBackend(ABC):
         unt_unavailable_exc: Exception | None = None
         try:
             raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
-            codes = self._query_errors()
-            if codes:
-                raise InstrumentError(
-                    f"{self.family.value} reported errors during inventory query: {codes}",
-                    error_codes=tuple(codes),
-                )
             if not raw_unt:
                 raise ProtocolError(f"Empty {self.family.value} UNT? 1 response")
         except Exception as exc:
@@ -286,6 +287,14 @@ class SMUInstrumentBackend(ABC):
                         )
                 return raw_unt, resolved_manual, False
             raise unt_unavailable_exc
+
+        # Fail closed on subsequent ERR? errors without discarding valid live UNT? 1 evidence.
+        codes = self._query_errors()
+        if codes:
+            raise InstrumentError(
+                f"{self.family.value} reported errors during inventory query: {codes}",
+                error_codes=tuple(codes),
+            )
 
         # Live UNT? 1 returned a response: NEVER fall back to stale manual_slots once
         # live per-slot hardware evidence is available.
@@ -393,8 +402,49 @@ class SMUInstrumentBackend(ABC):
             try:
                 self.transport.write(fc.cmd_reset())
                 _configure_init_state()
-            except BaseException:
-                self.verified_safe_shutdown("initialize_session_after_reset_failed")
+            except BaseException as init_exc:
+                try:
+                    sd_report = self.verified_safe_shutdown(
+                        "initialize_session_after_reset_failed"
+                    )
+                except Exception as sd_exc:
+                    logger.critical(
+                        "Safe shutdown/latch persistence failed during initialize_session "
+                        "cleanup: %s",
+                        sd_exc,
+                    )
+                    attach_exception_note(
+                        init_exc,
+                        f"Safe shutdown/latch persistence failed during setup cleanup: {sd_exc}",
+                    )
+                    unconfirmed = self._session_unconfirmed_shutdown
+                    if unconfirmed is not None:
+                        if unconfirmed.errors:
+                            attach_exception_note(
+                                init_exc,
+                                "Shutdown diagnostics during setup cleanup: "
+                                + "; ".join(unconfirmed.errors),
+                            )
+                        try:
+                            setattr(init_exc, "shutdown_report", unconfirmed)
+                        except Exception:
+                            pass
+                    try:
+                        setattr(init_exc, "shutdown_error", sd_exc)
+                    except Exception:
+                        pass
+                else:
+                    if not sd_report.confirmed_safe:
+                        detail = "; ".join(sd_report.errors) or sd_report.reason
+                        attach_exception_note(
+                            init_exc,
+                            "Hardware safe shutdown could not be verified during setup cleanup: "
+                            f"{detail}",
+                        )
+                        try:
+                            setattr(init_exc, "shutdown_report", sd_report)
+                        except Exception:
+                            pass
                 raise
             if disable_auto_cal:
                 self.safety_latch.clear_provisional_marker()
@@ -927,7 +977,7 @@ class SMUInstrumentBackend(ABC):
         otherwise latches UNKNOWN_OUTPUT_STATE.
         """
         if not self.session.is_open:
-            if self._outputs_may_be_energized:
+            if self._outputs_may_be_energized or self._session_unconfirmed_shutdown is not None:
                 was_safe = False
             else:
                 try:
@@ -946,7 +996,16 @@ class SMUInstrumentBackend(ABC):
                 abort_escalated_to_device_clear=self._last_abort_escalated,
                 abort_latency_s=self._last_abort_latency_s,
             )
-            self.safety_latch.record_shutdown(report)
+            self._session_unconfirmed_shutdown = None if was_safe else report
+            try:
+                self.safety_latch.record_shutdown(report)
+            except Exception as latch_exc:
+                self._session_unconfirmed_shutdown = replace(
+                    report,
+                    confirmed_safe=False,
+                    errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                )
+                raise
             return report
 
         steps: list[str] = []
@@ -1106,7 +1165,16 @@ class SMUInstrumentBackend(ABC):
             abort_escalated_to_device_clear=self._last_abort_escalated,
             abort_latency_s=self._last_abort_latency_s,
         )
-        self.safety_latch.record_shutdown(report)
+        self._session_unconfirmed_shutdown = None if confirmed else report
+        try:
+            self.safety_latch.record_shutdown(report)
+        except Exception as latch_exc:
+            self._session_unconfirmed_shutdown = replace(
+                report,
+                confirmed_safe=False,
+                errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+            )
+            raise
         return report
 
     def __enter__(self) -> SMUInstrumentBackend:
@@ -1114,69 +1182,103 @@ class SMUInstrumentBackend(ABC):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        active_exc: BaseException | None = exc_val
         try:
-            need_shutdown = self._outputs_may_be_energized
-            latch_read_exc: Exception | None = None
-            if not need_shutdown:
-                try:
-                    need_shutdown = self.safety_latch.snapshot().state == SafetyState.ENERGIZED
-                except Exception as exc:
-                    latch_read_exc = exc
-                    need_shutdown = self.session.is_open
-            if need_shutdown:
-                sd_reason = (
-                    "context manager exit" if latch_read_exc is None else "latch_read_error"
+            try:
+                need_shutdown = (
+                    self._outputs_may_be_energized
+                    or (self._session_unconfirmed_shutdown is not None)
                 )
-                try:
-                    report = self.verified_safe_shutdown(sd_reason)
-                except Exception as sd_exc:
-                    if exc_type is None:
-                        raise
-                    logger.exception("Verified safe shutdown failed during __exit__")
-                    if exc_val is not None:
-                        attach_exception_note(
-                            exc_val,
-                            f"Safe shutdown raised during context exit: {sd_exc}",
+                latch_read_exc: Exception | None = None
+                if not need_shutdown:
+                    try:
+                        need_shutdown = self.safety_latch.snapshot().state == SafetyState.ENERGIZED
+                    except Exception as exc:
+                        latch_read_exc = exc
+                        need_shutdown = self.session.is_open
+                if need_shutdown:
+                    sd_reason = (
+                        "context manager exit" if latch_read_exc is None else "latch_read_error"
+                    )
+                    try:
+                        report = self.verified_safe_shutdown(sd_reason)
+                    except Exception as sd_exc:
+                        if exc_type is None:
+                            raise
+                        logger.exception("Verified safe shutdown failed during __exit__")
+                        if exc_val is not None:
+                            attach_exception_note(
+                                exc_val,
+                                f"Safe shutdown raised during context exit: {sd_exc}",
+                            )
+                            try:
+                                setattr(exc_val, "shutdown_error", sd_exc)
+                            except Exception:
+                                pass
+                        return
+                    if not report.confirmed_safe:
+                        detail = "; ".join(report.errors) or report.reason
+                        msg = (
+                            "Hardware safe shutdown could not be verified on context exit: "
+                            f"{detail}"
                         )
-                        try:
-                            setattr(exc_val, "shutdown_error", sd_exc)
-                        except Exception:
-                            pass
-                    return
-                if not report.confirmed_safe:
-                    detail = "; ".join(report.errors) or report.reason
-                    msg = f"Hardware safe shutdown could not be verified on context exit: {detail}"
-                    if exc_type is None:
-                        if latch_read_exc is not None:
-                            raise ShutdownError(msg, shutdown_report=report) from latch_read_exc
-                        raise ShutdownError(msg, shutdown_report=report)
-                    logger.critical(msg)
-                    if exc_val is not None:
-                        attach_exception_note(exc_val, msg)
-                        try:
-                            setattr(exc_val, "shutdown_report", report)
-                        except Exception:
-                            pass
-                    return
-                if latch_read_exc is not None:
+                        if exc_type is None:
+                            if latch_read_exc is not None:
+                                raise ShutdownError(
+                                    msg, shutdown_report=report
+                                ) from latch_read_exc
+                            raise ShutdownError(msg, shutdown_report=report)
+                        logger.critical(msg)
+                        if exc_val is not None:
+                            attach_exception_note(exc_val, msg)
+                            try:
+                                setattr(exc_val, "shutdown_report", report)
+                            except Exception:
+                                pass
+                        return
+                    if latch_read_exc is not None:
+                        if exc_type is None:
+                            raise latch_read_exc
+                        logger.critical(
+                            "Safety latch read failed during __exit__: %s", latch_read_exc
+                        )
+                        if exc_val is not None:
+                            attach_exception_note(
+                                exc_val,
+                                f"Safety latch read failed during context exit: {latch_read_exc}",
+                            )
+                elif latch_read_exc is not None:
                     if exc_type is None:
                         raise latch_read_exc
-                    logger.critical(
-                        "Safety latch read failed during __exit__: %s", latch_read_exc
-                    )
+                    logger.warning("Safety latch read failed during __exit__: %s", latch_read_exc)
                     if exc_val is not None:
                         attach_exception_note(
                             exc_val,
                             f"Safety latch read failed during context exit: {latch_read_exc}",
                         )
-            elif latch_read_exc is not None:
-                if exc_type is None:
-                    raise latch_read_exc
-                logger.warning("Safety latch read failed during __exit__: %s", latch_read_exc)
-                if exc_val is not None:
-                    attach_exception_note(
-                        exc_val,
-                        f"Safety latch read failed during context exit: {latch_read_exc}",
-                    )
+            except BaseException as exit_exc:
+                active_exc = exit_exc
+                raise
         finally:
-            self.close()
+            close_errors = tuple(self.close())
+            if close_errors:
+                if active_exc is not None:
+                    attach_exception_note(
+                        active_exc,
+                        "VISA session release failed during context exit: "
+                        + "; ".join(close_errors),
+                    )
+                    try:
+                        setattr(active_exc, "close_errors", close_errors)
+                    except Exception:
+                        pass
+                else:
+                    err = TransportError(
+                        "Hardware safe shutdown verified, but releasing the VISA resource failed: "
+                        + "; ".join(close_errors)
+                    )
+                    try:
+                        setattr(err, "close_errors", close_errors)
+                    except Exception:
+                        pass
+                    raise err

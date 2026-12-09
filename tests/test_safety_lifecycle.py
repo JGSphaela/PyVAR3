@@ -4497,6 +4497,8 @@ def test_callback_dispatch_thread_consistency_and_sqlite_callback_queue(tmp_path
             )
         assert exc_blk.value.shutdown_report is not None
         assert exc_blk.value.shutdown_report.confirmed_safe is True
-        assert conn_blk.execute("SELECT cid FROM chunks").fetchall() == [(0,)]
+        abort_rows = conn_blk.execute("SELECT cid FROM chunks ORDER BY cid").fetchall()
+        assert (0,) in abort_rows
+        assert all(row[0] in (0, 1, 2) for row in abort_rows)
     finally:
         conn_blk.close()

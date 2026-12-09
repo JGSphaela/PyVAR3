@@ -1546,3 +1546,57 @@ def test_hil_and_capture_golden_require_strict_bool_confirmation_and_nonempty_fi
             transport_factory=_empty_abort_7th_factory,
         )
     assert not empty_dest.exists()
+
+
+def test_capture_golden_rejects_corrupt_raw_bytes_even_when_csv_intact(tmp_path, monkeypatch):
+    from pyvar3.hil import bringup as bringup_mod
+
+    def _clean_factory(_res, _to):
+        return MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        )
+
+    real_engine_cls = bringup_mod.SweepEngine
+
+    for target_case in ("normal", "compliance_auto_abort"):
+        call_counter = {"n": 0}
+
+        class _TamperingEngine(real_engine_cls):
+            def run(self, plan, out_dir, *args, **kwargs):
+                idx = call_counter["n"]
+                call_counter["n"] += 1
+                should_tamper = (target_case == "normal" and idx == 0) or (
+                    target_case == "compliance_auto_abort" and idx == 6
+                )
+                try:
+                    res = super().run(plan, out_dir, *args, **kwargs)
+                    run_dir = res.run_dir
+                except MeasurementAbortedError as exc:
+                    if should_tamper and exc.run_dir is not None:
+                        (Path(exc.run_dir) / "raw" / "chunk_000000.txt").write_bytes(
+                            b"TAMPERED_RAW_BYTES\r\n"
+                        )
+                    raise
+                if should_tamper:
+                    (run_dir / "raw" / "chunk_000000.txt").write_bytes(b"TAMPERED_RAW_BYTES\r\n")
+                return res
+
+        monkeypatch.setattr(bringup_mod, "SweepEngine", _TamperingEngine)
+        tamper_dest = tmp_path / f"gold_tampered_{target_case}"
+        with pytest.raises(ProtocolError, match="SHA-256 mismatch"):
+            run_capture_golden(
+                f"MOCK::GOLD_TAMPER_{target_case}",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=tamper_dest,
+                expected_ohms=1000.0,
+                max_v=0.1,
+                icomp_a=1e-3,
+                confirm_sacrificial_load=True,
+                transport_factory=_clean_factory,
+            )
+        assert not tamper_dest.exists()

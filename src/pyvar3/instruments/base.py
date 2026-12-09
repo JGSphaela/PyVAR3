@@ -434,6 +434,8 @@ class SMUInstrumentBackend(ABC):
         # Enable channels and program primary staircase sweep source only after pre-setup validates.
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
+        if _cancelled():
+            return
         self.transport.write(fc.cmd_enable_channels(setup.enabled_slots))
         if _cancelled():
             return
@@ -469,8 +471,12 @@ class SMUInstrumentBackend(ABC):
         if _cancelled():
             return
         self.session.set_deadline_s(self.timeouts.command_s)
+        if _cancelled():
+            return
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
+        if _cancelled():
+            return
         for bias in biases:
             if _cancelled():
                 return
@@ -935,9 +941,33 @@ class SMUInstrumentBackend(ABC):
         inv = self._inventory
         check_lop = True if inv is None else inv.supports_lop_query
         check_wz = True if inv is None else inv.supports_wz_query
+        detected_model = inv.model if inv is not None else None
+        if detected_model is None and self.family == InstrumentFamily.E5270B and check_lop:
+            try:
+                raw_idn = self.transport.query(fc.cmd_idn()).strip()
+                steps.append("*IDN?")
+                idn_parts = [p.strip() for p in raw_idn.split(",")]
+                if len(idn_parts) == 4 and idn_parts[0] and idn_parts[1]:
+                    model_candidate = idn_parts[1]
+                    if (
+                        "E5270" in model_candidate.upper()
+                        or "E526" in model_candidate.upper()
+                    ):
+                        detected_model = model_candidate
+                    else:
+                        errors.append(
+                            f"Shutdown *IDN? {raw_idn!r} does not identify as E5270/E5260 family"
+                        )
+                else:
+                    errors.append(f"Malformed shutdown *IDN? response: {raw_idn!r}")
+            except Exception as exc:
+                errors.append(f"Shutdown *IDN? model identification failed: {exc}")
+
         if self.family == InstrumentFamily.B1500:
             expected_lop_slots = 10
-        elif inv is not None and ("E5262" in inv.model.upper() or "E5263" in inv.model.upper()):
+        elif detected_model is not None and (
+            "E5262" in detected_model.upper() or "E5263" in detected_model.upper()
+        ):
             expected_lop_slots = 2
         else:
             expected_lop_slots = 8

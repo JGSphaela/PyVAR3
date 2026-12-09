@@ -250,6 +250,7 @@ class SafetyLatch:
         self._state = SafetyState.SAFE
         self._last_report: ShutdownReport | None = None
         self._fault_reason: str | None = None
+        self._unpersisted_fault_reason: str | None = None
         self._audit_log: list[str] = []
         self._sync_from_disk_locked()
 
@@ -431,6 +432,10 @@ class SafetyLatch:
             return
         markers = self._matching_disk_markers_locked()
         if not markers:
+            if self._unpersisted_fault_reason is not None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = self._unpersisted_fault_reason
+                return
             if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                 self._state = SafetyState.SAFE
                 self._fault_reason = None
@@ -492,6 +497,10 @@ class SafetyLatch:
                 return
 
         if active_owner_only:
+            if self._unpersisted_fault_reason is not None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = self._unpersisted_fault_reason
+                return
             self._state = SafetyState.ENERGIZED
             self._fault_reason = None
 
@@ -648,6 +657,9 @@ class SafetyLatch:
             self._last_report = report
             if report.confirmed_safe:
                 preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                self._unpersisted_fault_reason = None
+                self._state = SafetyState.SAFE
+                self._fault_reason = None
                 self._sync_from_disk_locked()
                 if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                     preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
@@ -667,19 +679,21 @@ class SafetyLatch:
                     self._fault_reason = None
                     self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
             else:
-                self._fault_reason = (
-                    "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
-                )
-                self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, self._fault_reason)
+                reason = "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
+                # Latch in memory FIRST so failed marker writes keep same-backend retries blocked.
+                self._fault_reason = reason
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._unpersisted_fault_reason = reason
                 self._audit_log.append(
-                    f"LATCHED UNKNOWN_OUTPUT_STATE: {self._fault_reason} @ {report.timestamp_utc}"
+                    f"LATCHED UNKNOWN_OUTPUT_STATE: {reason} @ {report.timestamp_utc}"
                 )
                 logger.critical(
                     "SafetyLatch for %s latched in UNKNOWN_OUTPUT_STATE: %s",
                     self.resource,
-                    self._fault_reason,
+                    reason,
                 )
+                self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+                self._unpersisted_fault_reason = None
 
     def acknowledge_recovery(self, operator_note: str) -> None:
         note = operator_note.strip()
@@ -687,6 +701,9 @@ class SafetyLatch:
             raise ValueError("Operator recovery note must be non-empty")
         with self._lock:
             preserved = self._clear_persisted_fault_locked(explicit_offline=True)
+            self._unpersisted_fault_reason = None
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
             self._sync_from_disk_locked()
             if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                 preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)

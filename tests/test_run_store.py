@@ -563,3 +563,72 @@ def test_run_store_rejects_malformed_journal_field_types_preserving_valid_prefix
     assert len(rec.dataframe) == 10
     assert rec.dataframe["status_Force_I"].iloc[0] == "000"
     assert len(rec.integrity_errors) >= len(bad_lines)
+
+
+def test_run_store_recovers_valid_copy_per_chunk_under_mixed_csv_and_raw_corruption(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    # (1) Chunk 0 CSV intact / raw corrupted + chunk 1 raw intact / CSV corrupted -> all 10 rows.
+    res1 = SweepEngine(
+        E5270BBackend(
+            "MOCK::MIXED_RECOVER_1",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "orient1")
+    clean1 = RunStore.recover(res1.run_dir)
+    assert clean1.is_clean is True
+
+    (res1.run_dir / "raw" / "chunk_000000.txt").write_bytes(b"CORRUPT_RAW_CHUNK_0\r\n")
+    csv1_lines = (res1.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    # Chunk 0 uses header + 5 rows (lines 0..5); line 6 belongs to chunk 1.
+    csv1_lines[6] = csv1_lines[6].replace(b",000,", b",999,", 1)
+    (res1.run_dir / "data.csv").write_bytes(b"".join(csv1_lines))
+
+    rec1 = RunStore.recover(res1.run_dir)
+    assert rec1.is_clean is False
+    assert len(rec1.dataframe) == 10
+    assert rec1.dataframe["chunk_id"].tolist() == [0] * 5 + [1] * 5
+    assert rec1.dataframe["status_Force_I"].tolist() == ["000"] * 10
+    assert all(isinstance(v, str) for v in rec1.dataframe["status_Force_I"])
+    assert rec1.dataframe["meas_Force_I_A"].tolist() == clean1.dataframe["meas_Force_I_A"].tolist()
+    assert any("Raw SHA-256 mismatch for chunk 0" in e for e in rec1.integrity_errors)
+    assert any("CSV SHA-256 mismatch for chunk 1" in e for e in rec1.integrity_errors)
+    assert any(
+        "1 verified CSV chunk(s), 1 verified raw chunk file(s)" in e
+        for e in rec1.integrity_errors
+    )
+
+    # (2) Chunk 0 CSV (with header) corrupted / raw intact + chunk 1 raw corrupted / CSV intact.
+    res2 = SweepEngine(
+        E5270BBackend(
+            "MOCK::MIXED_RECOVER_2",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "orient2")
+    clean2 = RunStore.recover(res2.run_dir)
+    assert clean2.is_clean is True
+
+    (res2.run_dir / "raw" / "chunk_000001.txt").write_bytes(b"CORRUPT_RAW_CHUNK_1\r\n")
+    csv2_lines = (res2.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv2_lines[0] = csv2_lines[0].replace(b"meas_Force_I_A", b"CORRUPTED_HEADER", 1)
+    csv2_lines[1] = csv2_lines[1].replace(b",000,", b",888,", 1)
+    (res2.run_dir / "data.csv").write_bytes(b"".join(csv2_lines))
+
+    rec2 = RunStore.recover(res2.run_dir)
+    assert rec2.is_clean is False
+    assert len(rec2.dataframe) == 10
+    assert "meas_Force_I_A" in rec2.dataframe.columns
+    assert "CORRUPTED_HEADER" not in rec2.dataframe.columns
+    assert rec2.dataframe["chunk_id"].tolist() == [0] * 5 + [1] * 5
+    assert rec2.dataframe["status_Force_I"].tolist() == ["000"] * 10
+    assert all(isinstance(v, str) for v in rec2.dataframe["status_Force_I"])
+    assert rec2.dataframe["meas_Force_I_A"].tolist() == clean2.dataframe["meas_Force_I_A"].tolist()
+    assert any("CSV SHA-256 mismatch for chunk 0" in e for e in rec2.integrity_errors)
+    assert any("Raw SHA-256 mismatch for chunk 1" in e for e in rec2.integrity_errors)
+    assert any(
+        "1 verified CSV chunk(s), 1 verified raw chunk file(s)" in e
+        for e in rec2.integrity_errors
+    )

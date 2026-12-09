@@ -350,7 +350,13 @@ class FlexInstrumentEmulator:
             return
         if upper == "LOP?":
             statuses: list[str] = []
-            max_slot = 10 if self.family == InstrumentFamily.B1500 else 8
+            model_upper = self.inventory.model.upper()
+            if self.family == InstrumentFamily.B1500:
+                max_slot = 10
+            elif "E5262" in model_upper or "E5263" in model_upper:
+                max_slot = 2
+            else:
+                max_slot = 8
             for slot in range(1, max_slot + 1):
                 if slot not in self.inventory.slots or slot not in self.enabled_channels:
                     statuses.append("00")

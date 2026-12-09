@@ -43,7 +43,13 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.safety import CancellationToken, CancelMode, SafetyLatch, SafetyState
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    CancelMode,
+    SafetyLatch,
+    SafetyState,
+    ShutdownReport,
+)
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.dut_models import ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
@@ -2063,3 +2069,240 @@ def test_discovery_rejects_truncated_unt_and_manual_slots_enforces_idn_match(tmp
     assert not any(
         op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in tr_idn.history
     )
+
+
+def test_cancellation_after_mark_energized_before_cn_and_dv_conservatively_shuts_down(tmp_path):
+    from pyvar3.experiment.compiler import PlanCompiler
+
+    # (a) Cancellation at the end of mark_energized() inside configure_sweep skips CN/WV/DV/XE
+    #     while running conservative verified_safe_shutdown and removing the marker only after.
+    emu_cfg = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_cfg = MockVisaTransport(emu_cfg)
+    tok_cfg = CancellationToken()
+    b_cfg = E5270BBackend("MOCK::CANCEL_AFTER_MARK_CN", transport_factory=lambda _r, _t: tr_cfg)
+    orig_mark_cfg = b_cfg.safety_latch.mark_energized
+    state_cfg = {"armed": False, "saw_marker_before_sd": False}
+
+    def _mark_then_cancel_in_cfg() -> None:
+        orig_mark_cfg()
+        if state_cfg["armed"]:
+            state_cfg["saw_marker_before_sd"] = (
+                b_cfg.safety_latch._latch_file is not None
+                and b_cfg.safety_latch._latch_file.is_file()
+            )
+            tok_cfg.request_active_abort("cancel after marker commit before CN")
+
+    b_cfg.safety_latch.mark_energized = _mark_then_cancel_in_cfg  # type: ignore[method-assign]
+    orig_init_session = b_cfg.initialize_session
+
+    def _arm_after_init(*args, **kwargs) -> None:
+        orig_init_session(*args, **kwargs)
+        state_cfg["armed"] = True
+
+    b_cfg.initialize_session = _arm_after_init  # type: ignore[method-assign]
+    orig_sd_cfg = b_cfg.verified_safe_shutdown
+
+    def _check_marker_during_sd(reason: str) -> ShutdownReport:
+        assert state_cfg["saw_marker_before_sd"] is True
+        assert b_cfg.safety_latch._latch_file is not None
+        assert b_cfg.safety_latch._latch_file.is_file()
+        return orig_sd_cfg(reason)
+
+    b_cfg.verified_safe_shutdown = _check_marker_during_sd  # type: ignore[method-assign]
+
+    with pytest.raises(MeasurementAbortedError) as exc_cfg:
+        SweepEngine(b_cfg).run(_resistor_plan(), tmp_path / "post_marker_cn", cancel_token=tok_cfg)
+
+    assert exc_cfg.value.shutdown_report is not None
+    assert exc_cfg.value.shutdown_report.confirmed_safe is True
+    assert exc_cfg.value.shutdown_report.reason == "abort"
+    writes_cfg = [cmd for op, cmd in tr_cfg.history if op == "WRITE"]
+    assert not any(c.startswith(("CN", "WV", "DV", "XE")) for c in writes_cfg)
+    assert {"IN", "CL", "CM 0"} <= set(writes_cfg)
+    assert b_cfg.safety_latch.state == SafetyState.SAFE
+    assert b_cfg.safety_latch._latch_file is not None
+    assert not b_cfg.safety_latch._latch_file.exists()
+
+    # (b) Same boundary inside set_constant_biases skips DV/XE and shuts down cleanly.
+    emu_dv = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_dv = MockVisaTransport(emu_dv)
+    tok_dv = CancellationToken()
+    b_dv = E5270BBackend("MOCK::CANCEL_AFTER_MARK_DV", transport_factory=lambda _r, _t: tr_dv)
+    b_dv.connect()
+    try:
+        plan = _resistor_plan()
+        compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory())
+        b_dv.initialize_session()
+        b_dv.configure_sweep(compiled.execution_config)
+        orig_mark_dv = b_dv.safety_latch.mark_energized
+
+        def _mark_then_cancel_dv() -> None:
+            orig_mark_dv()
+            tok_dv.request_active_abort("cancel after marker commit before DV")
+
+        b_dv.safety_latch.mark_energized = _mark_then_cancel_dv  # type: ignore[method-assign]
+        b_dv.set_constant_biases(compiled.curves[0].bias_commands, cancel_token=tok_dv)
+        writes_dv = [cmd for op, cmd in tr_dv.history if op == "WRITE"]
+        assert not any(c.startswith(("DV", "XE")) for c in writes_dv)
+        rep = b_dv.verified_safe_shutdown("abort")
+        assert rep.confirmed_safe is True
+        assert b_dv.safety_latch.state == SafetyState.SAFE
+    finally:
+        b_dv.close()
+
+
+def test_unpersisted_fault_remains_latched_in_memory_and_blocks_same_backend_retry(
+    tmp_path, monkeypatch
+):
+    from pyvar3.instruments import safety as safety_mod
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    tr_fail = MockVisaTransport(emu, faults=faults)
+    backend = E5270BBackend(
+        "MOCK::STICKY_UNPERSISTED_FAULT",
+        transport_factory=lambda _r, _t: tr_fail,
+    )
+    real_replace = safety_mod.os.replace
+    state = {"fail_unknown_write": True}
+
+    def _fail_unknown_replace(src, dst) -> None:
+        latch_file = backend.safety_latch._latch_file
+        if (
+            state["fail_unknown_write"]
+            and latch_file is not None
+            and Path(dst) == latch_file
+            and latch_file.is_file()
+        ):
+            raise OSError("simulated disk write error replacing ENERGIZED marker")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(safety_mod.os, "replace", _fail_unknown_replace)
+
+    with pytest.raises(SafetyLatchError, match="Failed persisting safety marker"):
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "fail_persist")
+
+    # Even though the stale own-owner ENERGIZED marker remains on disk, same backend
+    # stays latched in UNKNOWN_OUTPUT_STATE and blocks re-energization completely!
+    assert backend.safety_latch._latch_file is not None
+    assert backend.safety_latch._latch_file.is_file()
+    assert backend.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        backend.safety_latch.assert_can_energize()
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        backend.safety_latch.mark_energized()
+
+    tr_retry = MockVisaTransport(emu)
+    backend.session._transport_factory = lambda _r, _t: tr_retry  # type: ignore[attr-defined]
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(backend).run(_resistor_plan(), tmp_path / "blocked_same_backend")
+    assert tr_retry.history == []
+
+    # Verified shutdown once storage recovers clears both disk marker and in-memory fault.
+    state["fail_unknown_write"] = False
+    backend.session._transport_factory = (  # type: ignore[attr-defined]
+        lambda _r, _t: MockVisaTransport(emu)
+    )
+    backend.connect()
+    try:
+        sd_rep = backend.verified_safe_shutdown("recover after disk error")
+    finally:
+        backend.close()
+    assert sd_rep.confirmed_safe is True
+    assert backend.safety_latch.state == SafetyState.SAFE
+
+    res_ok = SweepEngine(backend).run(_resistor_plan(), tmp_path / "after_recovery")
+    assert res_ok.final_state == "COMPLETED"
+
+    # In-memory-only latch (persist=False) also clears on confirmed recovery.
+    mem_latch = SafetyLatch("MOCK::MEM_ONLY", persist=False)
+    mem_latch.record_shutdown(ShutdownReport(confirmed_safe=False, reason="fault"))
+    assert mem_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    mem_latch.record_shutdown(
+        ShutdownReport(
+            confirmed_safe=True,
+            reason="verified",
+            steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        )
+    )
+    assert mem_latch.state == SafetyState.SAFE
+
+
+def test_standalone_safe_shutdown_identifies_e526x_and_fails_closed_on_idn_fault():
+    from pyvar3.instruments.capabilities import MainframeInventory
+
+    for idx, model in enumerate(("E5262A", "E5263A")):
+        inv_e526x = MainframeInventory(
+            family=InstrumentFamily.E5270B,
+            model=model,
+            firmware="B.01.00",
+            raw_idn=f"Agilent Technologies,{model},0,B.01.00",
+            raw_unt=f"{model},B.01.00;E5287A,0;E5287A,0",
+            slots={
+                1: build_slot_capability(1, SMUModuleType.E5287A),
+                2: build_slot_capability(2, SMUModuleType.E5287A),
+            },
+            verified_via_discovery=True,
+        )
+        emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B, inventory=inv_e526x)
+        assert emu.handle_query("LOP?").strip() == "LOP00,00"
+
+        res_name = f"MOCK::{model}_STANDALONE_{idx}"
+        SafetyLatch(res_name).mark_energized()
+        report = run_verified_safe_shutdown(
+            res_name,
+            family=InstrumentFamily.E5270B,
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        assert report["confirmed_safe"] is True
+        assert report["latch_state"] == "SAFE"
+        assert report["lop_response"] == "LOP00,00"
+        assert "*IDN?" in report["steps_executed"]
+
+        # If *IDN? fails during standalone shutdown, outputs MUST still be turned off first
+        # (IN/CL/CM 0) while verification fails closed!
+        tr_bad_idn = MockVisaTransport(emu)
+        orig_q = tr_bad_idn.query
+
+        def _fail_idn(cmd: str, q=orig_q) -> str:
+            if cmd.strip().upper() == "*IDN?":
+                raise TransportError("IDN query timeout")
+            return q(cmd)
+
+        tr_bad_idn.query = _fail_idn  # type: ignore[method-assign]
+        fail_res = f"MOCK::{model}_IDN_FAIL_{idx}"
+        fail_report = run_verified_safe_shutdown(
+            fail_res,
+            family=InstrumentFamily.E5270B,
+            transport_factory=lambda _r, _t, tr=tr_bad_idn: tr,
+        )
+        assert fail_report["confirmed_safe"] is False
+        assert fail_report["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+        assert {"IN", "CL", "CM 0"} <= set(fail_report["steps_executed"])
+        assert any("*IDN?" in err for err in fail_report["errors"])
+        SafetyLatch(fail_res).acknowledge_recovery("Test cleanup after IDN fault")
+
+    # An E5270B returning a 2-slot LOP00,00 MUST still fail standalone safe-shutdown!
+    emu_8slot = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr_short_lop = MockVisaTransport(emu_8slot)
+    orig_q8 = tr_short_lop.query
+    tr_short_lop.query = (  # type: ignore[method-assign]
+        lambda cmd: "LOP00,00\r\n" if cmd.strip().upper() == "LOP?" else orig_q8(cmd)
+    )
+    rep_bad_8 = run_verified_safe_shutdown(
+        "MOCK::E5270B_SHORT_LOP",
+        family=InstrumentFamily.E5270B,
+        transport_factory=lambda _r, _t: tr_short_lop,
+    )
+    assert rep_bad_8["confirmed_safe"] is False
+    assert rep_bad_8["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+    assert any("expected 8 slot statuses" in err for err in rep_bad_8["errors"])

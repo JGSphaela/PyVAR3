@@ -44,7 +44,7 @@ class SMUModuleType(str, Enum):
     E5287A = "E5287A"  # HRSMU (100 V, 100 mA, 10 pA min; 1 pA requires E5288A ASU)
     E5280B = "E5280B"  # HPSMU (200 V, 1 A, 2 slots, 1 nA min range)
     B1517A = "B1517A"  # B1500 HRSMU (100 V, 100 mA, 10 pA min; 1 pA requires ASU)
-    B1511B = "B1511B"  # B1500 MPSMU (100 V, 100 mA, 1 nA min range)
+    B1511B = "B1511B"  # B1500 MPSMU (100 V, 100 mA, 1 nA min; 1/10/100 pA require ASU)
     B1510A = "B1510A"  # B1500 HPSMU (200 V, 1 A, 1 nA min range)
     UNKNOWN = "UNKNOWN"
 
@@ -106,9 +106,9 @@ VOLTAGE_RESOLUTION_BY_FULLSCALE_V: tuple[tuple[float, float], ...] = (
 
 # Current range code (magnitude) -> nominal full-scale magnitude in amps (Table 4-3 / 4-5).
 CURRENT_RANGE_FULLSCALE_A: dict[int, float] = {
-    8: 1e-12,   # 1 pA (E5287A + verified E5288A ASU only)
-    9: 10e-12,  # 10 pA (HRSMU)
-    10: 100e-12,  # 100 pA (HRSMU)
+    8: 1e-12,   # 1 pA (E5287A / B1517A / B1511B + verified ASU only)
+    9: 10e-12,  # 10 pA (HRSMU; or B1511B + verified ASU)
+    10: 100e-12,  # 100 pA (HRSMU; or B1511B + verified ASU)
     11: 1e-9,
     12: 10e-9,
     13: 100e-9,
@@ -305,6 +305,7 @@ def build_slot_capability(
             has_verified_asu=has_verified_asu,
         )
     if module_type == SMUModuleType.B1511B:
+        i_src = _HRSMU_ASU_I_SRC if has_verified_asu else _MPSMU_I_SRC
         return SMUSlotCapability(
             slot=slot,
             module_type=module_type,
@@ -313,9 +314,9 @@ def build_slot_capability(
             max_power_w=2.0,
             valid_v_source_ranges=_STD_100V_V_SRC,
             valid_v_meas_ranges=_STD_100V_V_MEAS,
-            valid_i_source_ranges=_MPSMU_I_SRC,
-            valid_i_meas_ranges=_with_fixed(_MPSMU_I_SRC),
-            has_verified_asu=False,
+            valid_i_source_ranges=i_src,
+            valid_i_meas_ranges=_with_fixed(i_src),
+            has_verified_asu=has_verified_asu,
         )
     if module_type == SMUModuleType.B1510A:
         return SMUSlotCapability(
@@ -401,7 +402,11 @@ def parse_unt_response(
         if mod_type == SMUModuleType.UNKNOWN:
             raise ValueError(f"Unrecognized SMU model {model_str!r} in slot {idx}")
         has_asu = idx in asu_slots
-        if has_asu and mod_type not in (SMUModuleType.E5287A, SMUModuleType.B1517A):
+        if has_asu and mod_type not in (
+            SMUModuleType.E5287A,
+            SMUModuleType.B1517A,
+            SMUModuleType.B1511B,
+        ):
             raise ValueError(f"ASU cannot be attached to {mod_type.value} in slot {idx}")
         slots[idx] = build_slot_capability(
             idx,

@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 import pandas as pd
 
@@ -396,106 +396,234 @@ def _build_recovery_spec(
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
 
 
+RecoverySpec = tuple[
+    str,
+    tuple[float, ...],
+    list[TerminalMapping],
+    ExpectedSweepSchema,
+    dict[int, tuple[dict[str, float], dict[str, float]]],
+]
+
+
+def _resolve_chunk_coords(
+    rec: dict[str, Any],
+    fallback_curves: dict[int, tuple[dict[str, float], dict[str, float]]],
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    cid = int(rec["chunk_id"])
+    outer_coords = _extract_float_dict(rec.get("outer_coords"))
+    constant_biases = _extract_float_dict(rec.get("constant_biases"))
+    if outer_coords is None or constant_biases is None:
+        fb = fallback_curves.get(cid)
+        if fb is None:
+            return None
+        if outer_coords is None:
+            outer_coords = fb[0]
+        if constant_biases is None:
+            constant_biases = fb[1]
+    return outer_coords, constant_biases
+
+
+def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str] | None:
+    """Return canonical CSV column order for a committed chunk record."""
+    inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
+    coords = _resolve_chunk_coords(rec, fallback_curves)
+    if coords is None:
+        return None
+    outer_coords, constant_biases = coords
+    empty_parsed = ParsedSweepResult(
+        schema=schema,
+        raw_text="",
+        points=(),
+        is_complete=True,
+        total_tokens_parsed=0,
+        raw_tokens=(),
+    )
+    empty_df = build_chunk_dataframe_from_spec(
+        chunk_id=int(rec["chunk_id"]),
+        inner_role=inner_role,
+        inner_grid=inner_grid,
+        meas_terms=meas_terms,
+        timestamps_enabled=schema.timestamps_enabled,
+        outer_coords=outer_coords,
+        constant_biases=constant_biases,
+        parsed=empty_parsed,
+        monotonic_s=0.0,
+        timestamp_utc="",
+    )
+    return list(empty_df.columns)
+
+
+def _rebuild_single_chunk_from_raw(
+    rec: dict[str, Any],
+    raw_file: Path,
+    spec: RecoverySpec,
+) -> tuple[pd.DataFrame | None, list[str]]:
+    """Reconstruct one committed chunk DataFrame directly from its verified raw payload."""
+    inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
+    cid = int(rec["chunk_id"])
+    coords = _resolve_chunk_coords(rec, fallback_curves)
+    if coords is None:
+        return None, [f"Missing curve coordinates for committed chunk {cid}"]
+    outer_coords, constant_biases = coords
+
+    try:
+        raw_text = raw_file.read_text(encoding="utf-8")
+    except Exception as exc:
+        return None, [f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}"]
+
+    parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
+    chunk_errors: list[str] = []
+
+    journal_complete = rec.get("is_complete")
+    if journal_complete is False and parsed.is_complete:
+        extra_anomalies = tuple(str(a) for a in (rec.get("anomalies") or ()))
+        merged_anomalies = tuple(dict.fromkeys(parsed.anomalies + extra_anomalies))
+        parsed = replace(
+            parsed,
+            is_complete=False,
+            incomplete_reason=str(rec.get("incomplete_reason") or "journal_marked_incomplete"),
+            anomalies=merged_anomalies,
+        )
+    elif journal_complete is True and not parsed.is_complete:
+        chunk_errors.append(
+            f"Rebuilt chunk {cid} parsed incomplete ({parsed.incomplete_reason}) "
+            "contradicting journal is_complete=True"
+        )
+
+    mono_raw = rec.get("monotonic_s", 0.0)
+    mono_s = (
+        float(mono_raw)
+        if not isinstance(mono_raw, bool)
+        and isinstance(mono_raw, (int, float))
+        and math.isfinite(float(mono_raw))
+        else 0.0
+    )
+
+    df_chunk = build_chunk_dataframe_from_spec(
+        chunk_id=cid,
+        inner_role=inner_role,
+        inner_grid=inner_grid,
+        meas_terms=meas_terms,
+        timestamps_enabled=schema.timestamps_enabled,
+        outer_coords=outer_coords,
+        constant_biases=constant_biases,
+        parsed=parsed,
+        monotonic_s=mono_s,
+        timestamp_utc=str(rec.get("completed_utc") or ""),
+    )
+    row_cap = rec.get("row_count")
+    if not isinstance(row_cap, bool) and isinstance(row_cap, int):
+        if len(df_chunk) > row_cap:
+            df_chunk = df_chunk.iloc[:row_cap].copy()
+        elif len(df_chunk) != row_cap:
+            chunk_errors.append(
+                f"Rebuilt chunk {cid} yielded {len(df_chunk)} row(s), "
+                f"expected {row_cap} per journal"
+            )
+
+    if isinstance(journal_complete, bool) and not df_chunk.empty:
+        if journal_complete is False:
+            if bool(df_chunk["is_chunk_complete"].any()):
+                chunk_errors.append(
+                    f"Rebuilt chunk {cid} has is_chunk_complete=True contradicting journal"
+                )
+        elif not bool(df_chunk["is_chunk_complete"].all()):
+            chunk_errors.append(
+                f"Rebuilt chunk {cid} has is_chunk_complete=False contradicting journal"
+            )
+
+    return df_chunk, chunk_errors
+
+
 def _rebuild_dataframe_from_raw(
     manifest: dict[str, Any],
     verified_raw_records: list[tuple[dict[str, Any], Path]],
 ) -> tuple[pd.DataFrame | None, list[str]]:
     """Reconstruct committed rows directly from verified raw chunk payloads + manifest."""
     try:
-        inner_role, inner_grid, meas_terms, schema, fallback_curves = _build_recovery_spec(
-            manifest
-        )
+        spec = _build_recovery_spec(manifest)
     except Exception as exc:
         return None, [f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"]
 
     frames: list[pd.DataFrame] = []
     rebuild_errors: list[str] = []
     for rec, raw_file in verified_raw_records:
-        cid = int(rec["chunk_id"])
-        outer_coords = _extract_float_dict(rec.get("outer_coords"))
-        constant_biases = _extract_float_dict(rec.get("constant_biases"))
-        if outer_coords is None or constant_biases is None:
-            fb = fallback_curves.get(cid)
-            if fb is None:
-                rebuild_errors.append(f"Missing curve coordinates for committed chunk {cid}")
-                continue
-            if outer_coords is None:
-                outer_coords = fb[0]
-            if constant_biases is None:
-                constant_biases = fb[1]
-
-        try:
-            raw_text = raw_file.read_text(encoding="utf-8")
-        except Exception as exc:
-            rebuild_errors.append(f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}")
-            continue
-        parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
-
-        journal_complete = rec.get("is_complete")
-        if journal_complete is False and parsed.is_complete:
-            extra_anomalies = tuple(str(a) for a in (rec.get("anomalies") or ()))
-            merged_anomalies = tuple(dict.fromkeys(parsed.anomalies + extra_anomalies))
-            parsed = replace(
-                parsed,
-                is_complete=False,
-                incomplete_reason=str(
-                    rec.get("incomplete_reason") or "journal_marked_incomplete"
-                ),
-                anomalies=merged_anomalies,
-            )
-        elif journal_complete is True and not parsed.is_complete:
-            rebuild_errors.append(
-                f"Rebuilt chunk {cid} parsed incomplete ({parsed.incomplete_reason}) "
-                "contradicting journal is_complete=True"
-            )
-
-        mono_raw = rec.get("monotonic_s", 0.0)
-        mono_s = (
-            float(mono_raw)
-            if not isinstance(mono_raw, bool)
-            and isinstance(mono_raw, (int, float))
-            and math.isfinite(float(mono_raw))
-            else 0.0
-        )
-
-        df_chunk = build_chunk_dataframe_from_spec(
-            chunk_id=cid,
-            inner_role=inner_role,
-            inner_grid=inner_grid,
-            meas_terms=meas_terms,
-            timestamps_enabled=schema.timestamps_enabled,
-            outer_coords=outer_coords,
-            constant_biases=constant_biases,
-            parsed=parsed,
-            monotonic_s=mono_s,
-            timestamp_utc=str(rec.get("completed_utc") or ""),
-        )
-        row_cap = rec.get("row_count")
-        if not isinstance(row_cap, bool) and isinstance(row_cap, int):
-            if len(df_chunk) > row_cap:
-                df_chunk = df_chunk.iloc[:row_cap].copy()
-            elif len(df_chunk) != row_cap:
-                rebuild_errors.append(
-                    f"Rebuilt chunk {cid} yielded {len(df_chunk)} row(s), "
-                    f"expected {row_cap} per journal"
-                )
-
-        if isinstance(journal_complete, bool) and not df_chunk.empty:
-            if journal_complete is False:
-                if bool(df_chunk["is_chunk_complete"].any()):
-                    rebuild_errors.append(
-                        f"Rebuilt chunk {cid} has is_chunk_complete=True contradicting journal"
-                    )
-            elif not bool(df_chunk["is_chunk_complete"].all()):
-                rebuild_errors.append(
-                    f"Rebuilt chunk {cid} has is_chunk_complete=False contradicting journal"
-                )
-
-        frames.append(df_chunk)
+        df_chunk, chunk_errors = _rebuild_single_chunk_from_raw(rec, raw_file, spec)
+        rebuild_errors.extend(chunk_errors)
+        if df_chunk is not None:
+            frames.append(df_chunk)
 
     if not frames:
         return None, rebuild_errors
     return pd.concat(frames, ignore_index=True), rebuild_errors
+
+
+def _csv_row_line(cols: Sequence[str]) -> bytes:
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerow(cols)
+    return buf.getvalue().encode("utf-8")
+
+
+def _parse_csv_chunk_slice(
+    *,
+    rec: dict[str, Any],
+    data_slice: bytes,
+    raw_header_bytes: bytes | None,
+    raw_header_cols: list[str],
+    chunk0_csv_verified: bool,
+    spec: RecoverySpec | None,
+) -> tuple[pd.DataFrame | None, list[str]]:
+    """Parse one committed chunk's CSV data slice using a verified or canonical header."""
+    cid = int(rec["chunk_id"])
+    rec_rows = int(rec.get("row_count", 0))
+    data_lines = data_slice.splitlines(keepends=True)
+    if len(data_lines) != rec_rows or rec_rows <= 0:
+        return None, [f"CSV slice row count mismatch for chunk {cid}"]
+
+    first_fields = next(
+        csv.reader([data_lines[0].decode("utf-8", errors="replace")]), []
+    )
+    use_header_bytes: bytes | None = None
+    use_cols: list[str] = []
+
+    if (
+        chunk0_csv_verified
+        and raw_header_bytes is not None
+        and len(first_fields) == len(raw_header_cols)
+    ):
+        use_header_bytes = raw_header_bytes
+        use_cols = raw_header_cols
+    elif spec is not None:
+        expected_cols = _expected_chunk_columns(rec, spec)
+        if expected_cols is not None:
+            if (
+                raw_header_bytes is not None
+                and raw_header_cols == expected_cols
+                and len(first_fields) == len(expected_cols)
+            ):
+                use_header_bytes = raw_header_bytes
+                use_cols = raw_header_cols
+            elif len(first_fields) == len(expected_cols):
+                use_header_bytes = _csv_row_line(expected_cols)
+                use_cols = expected_cols
+    elif raw_header_bytes is not None and len(first_fields) == len(raw_header_cols):
+        use_header_bytes = raw_header_bytes
+        use_cols = raw_header_cols
+
+    if use_header_bytes is None:
+        return None, [f"No valid CSV header matches committed chunk {cid}"]
+
+    status_dtypes: dict[str, Any] = {col: str for col in use_cols if col.startswith("status_")}
+    slice_text = (use_header_bytes + data_slice).decode("utf-8", errors="replace")
+    try:
+        chunk_df = pd.read_csv(io.StringIO(slice_text), dtype=status_dtypes)
+    except Exception as exc:
+        return None, [f"Failed parsing CSV slice for chunk {cid}: {exc}"]
+    if len(chunk_df) != rec_rows:
+        return None, [
+            f"Recovered CSV slice for chunk {cid} yielded {len(chunk_df)}/{rec_rows} row(s)"
+        ]
+    return chunk_df, []
 
 
 class RunStore:
@@ -765,7 +893,7 @@ class RunStore:
 
         rdir_resolved = rdir.resolve()
         committed_records: list[dict[str, Any]] = []
-        verified_raw_records: list[tuple[dict[str, Any], Path]] = []
+        verified_raw_by_cid: dict[int, Path] = {}
         seen_ids: set[int] = set()
         expected_csv_rows = 0
 
@@ -860,12 +988,18 @@ class RunStore:
                 expected_csv_rows += row_count
                 committed_records.append(rec)
                 if raw_verified:
-                    verified_raw_records.append((rec, raw_file))
+                    verified_raw_by_cid[cid] = raw_file
         else:
             integrity_errors.append("Missing chunks.jsonl")
 
         df = pd.DataFrame()
         csv_prefix_ok = False
+        raw_csv_line_bytes: list[bytes] = []
+        header_cols: list[str] = []
+        verified_csv_slices: dict[int, bytes] = {}
+        unchecksummed_csv_slices: dict[int, bytes] = {}
+        chunk0_csv_verified = False
+
         if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
             raw_csv_bytes = data_csv_path.read_bytes()
             raw_csv_line_bytes = raw_csv_bytes.splitlines(keepends=True)
@@ -887,7 +1021,7 @@ class RunStore:
             csv_checksums_ok = True
             cursor = 0
             for idx, rec in enumerate(committed_records):
-                cid = rec.get("chunk_id")
+                cid = int(rec["chunk_id"])
                 rec_rows = int(rec.get("row_count", 0))
                 need_lines = rec_rows + (1 if idx == 0 else 0)
                 chunk_slice = raw_csv_line_bytes[cursor : cursor + need_lines]
@@ -899,6 +1033,7 @@ class RunStore:
                     )
                     csv_checksums_ok = False
                     break
+                data_only_slice = b"".join(chunk_slice[1:] if idx == 0 else chunk_slice)
                 expected_csv_sha = rec.get("csv_sha256")
                 if isinstance(expected_csv_sha, str) and expected_csv_sha:
                     actual_csv_sha = hashlib.sha256(b"".join(chunk_slice)).hexdigest()
@@ -908,6 +1043,12 @@ class RunStore:
                             f"expected {expected_csv_sha}, got {actual_csv_sha}"
                         )
                         csv_checksums_ok = False
+                    else:
+                        verified_csv_slices[cid] = data_only_slice
+                        if idx == 0:
+                            chunk0_csv_verified = True
+                else:
+                    unchecksummed_csv_slices[cid] = data_only_slice
 
             if not csv_checksums_ok:
                 pass
@@ -937,17 +1078,89 @@ class RunStore:
         elif expected_csv_rows > 0:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
-        if expected_csv_rows > 0 and not csv_prefix_ok and verified_raw_records:
-            rebuilt_df, rebuild_errors = _rebuild_dataframe_from_raw(
-                manifest, verified_raw_records
-            )
-            integrity_errors.extend(rebuild_errors)
-            if rebuilt_df is not None:
-                df = rebuilt_df
-                integrity_errors.append(
-                    f"Recovered {len(df)} row(s) from {len(verified_raw_records)} "
-                    "verified raw chunk file(s)"
-                )
+        if expected_csv_rows > 0 and not csv_prefix_ok and (
+            verified_csv_slices or verified_raw_by_cid or unchecksummed_csv_slices
+        ):
+            raw_header_bytes = raw_csv_line_bytes[0] if raw_csv_line_bytes else None
+            spec: RecoverySpec | None = None
+            spec_error: str | None = None
+            try:
+                spec = _build_recovery_spec(manifest)
+            except Exception as exc:
+                spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
+
+            frames: list[pd.DataFrame] = []
+            recovered_csv_chunks = 0
+            recovered_raw_chunks = 0
+            spec_error_reported = False
+            for rec in committed_records:
+                cid = int(rec["chunk_id"])
+                rec_rows = int(rec.get("row_count", 0))
+                if rec_rows == 0:
+                    continue
+
+                chunk_df: pd.DataFrame | None = None
+                if cid in verified_csv_slices:
+                    chunk_df, csv_errs = _parse_csv_chunk_slice(
+                        rec=rec,
+                        data_slice=verified_csv_slices[cid],
+                        raw_header_bytes=raw_header_bytes,
+                        raw_header_cols=header_cols,
+                        chunk0_csv_verified=chunk0_csv_verified,
+                        spec=spec,
+                    )
+                    if chunk_df is not None:
+                        frames.append(chunk_df)
+                        recovered_csv_chunks += 1
+                    else:
+                        integrity_errors.extend(csv_errs)
+
+                if chunk_df is None and cid in verified_raw_by_cid:
+                    if spec is None:
+                        if not spec_error_reported and spec_error is not None:
+                            integrity_errors.append(spec_error)
+                            spec_error_reported = True
+                    else:
+                        rebuilt_chunk, raw_errs = _rebuild_single_chunk_from_raw(
+                            rec, verified_raw_by_cid[cid], spec
+                        )
+                        integrity_errors.extend(raw_errs)
+                        if rebuilt_chunk is not None and not rebuilt_chunk.empty:
+                            chunk_df = rebuilt_chunk
+                            frames.append(rebuilt_chunk)
+                            recovered_raw_chunks += 1
+
+                if chunk_df is None and cid in unchecksummed_csv_slices:
+                    chunk_df, _ = _parse_csv_chunk_slice(
+                        rec=rec,
+                        data_slice=unchecksummed_csv_slices[cid],
+                        raw_header_bytes=raw_header_bytes,
+                        raw_header_cols=header_cols,
+                        chunk0_csv_verified=chunk0_csv_verified,
+                        spec=spec,
+                    )
+                    if chunk_df is not None:
+                        frames.append(chunk_df)
+                        recovered_csv_chunks += 1
+
+            if frames:
+                df = pd.concat(frames, ignore_index=True)
+                if recovered_csv_chunks > 0 and recovered_raw_chunks > 0:
+                    integrity_errors.append(
+                        f"Recovered {len(df)} row(s) per chunk "
+                        f"({recovered_csv_chunks} verified CSV chunk(s), "
+                        f"{recovered_raw_chunks} verified raw chunk file(s))"
+                    )
+                elif recovered_raw_chunks > 0:
+                    integrity_errors.append(
+                        f"Recovered {len(df)} row(s) from {recovered_raw_chunks} "
+                        "verified raw chunk file(s)"
+                    )
+                else:
+                    integrity_errors.append(
+                        f"Recovered {len(df)} row(s) from {recovered_csv_chunks} "
+                        "verified CSV chunk(s)"
+                    )
 
         eff_plan = manifest.get("effective_plan")
         expected_total = eff_plan.get("total_curves") if isinstance(eff_plan, dict) else None

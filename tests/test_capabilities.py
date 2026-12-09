@@ -123,3 +123,83 @@ def test_inventory_and_slot_reject_non_bool_security_flags():
             inv_top[top_key] = bad_flag
             with pytest.raises(ValueError, match=f"{top_key} must be a bool"):
                 MainframeInventory.from_dict(inv_top)
+
+
+def test_b1511b_asu_requires_explicit_verification_and_unlocks_pa_ranges():
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+
+    # Without verified ASU, B1511B retains standard 1 nA MPSMU floor and ignores 8/9/10.
+    mpsmu_no_asu = build_slot_capability(1, SMUModuleType.B1511B)
+    assert mpsmu_no_asu.has_verified_asu is False
+    for pa_code in (8, -8, 9, -9, 10, -10):
+        assert pa_code not in mpsmu_no_asu.valid_i_meas_ranges
+    assert 11 in mpsmu_no_asu.valid_i_meas_ranges
+
+    # Explicit verified ASU unlocks 1 pA / 10 pA / 100 pA ranges on B1511B.
+    mpsmu_with_asu = build_slot_capability(1, SMUModuleType.B1511B, has_verified_asu=True)
+    assert mpsmu_with_asu.has_verified_asu is True
+    for pa_code in (8, -8, 9, -9, 10, -10):
+        assert pa_code in mpsmu_with_asu.valid_i_meas_ranges
+    assert {8, 9, 10} <= mpsmu_with_asu.valid_i_source_ranges
+
+    # Discovery NEVER infers ASU for B1511B; only explicit asu_slots grants ASU.
+    raw_unt = "B1500A,A.01.00;B1511B,0;B1511B,0;" + ";".join(["0,0"] * 8)
+    _, slots_default = parse_unt_response(raw_unt, mode=1, expected_slots=10)
+    assert slots_default[1].has_verified_asu is False
+    assert slots_default[2].has_verified_asu is False
+
+    _, slots_asu = parse_unt_response(
+        raw_unt, mode=1, asu_slots=frozenset({1}), expected_slots=10
+    )
+    assert slots_asu[1].has_verified_asu is True
+    assert slots_asu[2].has_verified_asu is False
+    assert -8 in slots_asu[1].valid_i_meas_ranges
+    assert -8 not in slots_asu[2].valid_i_meas_ranges
+
+    # Inventory round-trip preserves verified ASU on B1511B and PlanCompiler honors 1 pA range.
+    inv = MainframeInventory(
+        family=InstrumentFamily.B1500,
+        model="B1500A",
+        firmware="A.01.00",
+        raw_idn="Keysight Technologies,B1500A,0,A.01.00",
+        raw_unt=raw_unt,
+        slots=slots_asu,
+        verified_via_discovery=True,
+    )
+    reloaded = MainframeInventory.from_dict(inv.to_dict())
+    assert reloaded.slots[1].has_verified_asu is True
+    assert 8 in reloaded.slots[1].valid_i_meas_ranges
+
+    plan_1pa = ExperimentPlan(
+        name="b1511b_asu_1pa",
+        instrument_family=InstrumentFamily.B1500,
+        terminals=(
+            TerminalMapping(role="Force", slot=1, measure_current=True, current_range_code=-8),
+            TerminalMapping(role="Return", slot=2, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-6
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    compiled = PlanCompiler.compile(plan_1pa, reloaded)
+    assert compiled.execution_config.channel_setups[0].current_range_code == -8
+
+    # E5281B still strictly forbids ASU attachment and pA ranges.
+    e5281b_cap = build_slot_capability(1, SMUModuleType.E5281B, has_verified_asu=True)
+    assert e5281b_cap.has_verified_asu is False
+    with pytest.raises(ValueError, match="ASU cannot be attached"):
+        parse_unt_response("E5281B,0;E5287A,0", mode=0, asu_slots=frozenset({1}))

@@ -834,12 +834,76 @@ def run_capture_golden(
                     run_dir = Path(exc.run_dir)
 
                 rec = RunStore.recover(run_dir)
-                raw_txt_path = run_dir / "raw" / "chunk_000000.txt"
-                raw_bytes = raw_txt_path.read_bytes() if raw_txt_path.is_file() else b""
-                if not raw_bytes.strip() or len(rec.dataframe) == 0:
+                if len(rec.committed_chunks) != 1:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} expected 1 committed chunk, "
+                        f"got {len(rec.committed_chunks)}"
+                    )
+                chunk_rec = rec.committed_chunks[0]
+                if chunk_rec.get("chunk_id") != 0:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} committed unexpected chunk_id "
+                        f"{chunk_rec.get('chunk_id')!r}"
+                    )
+
+                allowed_integrity_errors: set[str] = set()
+                if aborted and chunk_rec.get("is_complete") is False:
+                    allowed_integrity_errors.add(
+                        f"Chunk 0 marked incomplete ({chunk_rec.get('incomplete_reason')})"
+                    )
+                unexpected_integrity_errors = [
+                    err for err in rec.integrity_errors if err not in allowed_integrity_errors
+                ]
+                if unexpected_integrity_errors:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} failed evidence integrity check: "
+                        + "; ".join(unexpected_integrity_errors)
+                    )
+
+                raw_rel = chunk_rec.get("raw_file")
+                if not isinstance(raw_rel, str) or not raw_rel.strip():
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} missing committed raw_file path"
+                    )
+                run_dir_resolved = run_dir.resolve()
+                raw_txt_path = run_dir / raw_rel
+                if (
+                    raw_txt_path.is_symlink()
+                    or not raw_txt_path.is_file()
+                    or run_dir_resolved not in raw_txt_path.resolve().parents
+                ):
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} raw fixture missing or invalid: "
+                        f"{raw_rel!r}"
+                    )
+
+                raw_bytes = raw_txt_path.read_bytes()
+                expected_sha = chunk_rec.get("raw_sha256")
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if (
+                    not isinstance(expected_sha, str)
+                    or not expected_sha
+                    or actual_sha != expected_sha
+                ):
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} raw SHA-256 mismatch: "
+                        f"expected {expected_sha!r}, got {actual_sha!r}"
+                    )
+
+                expected_rows = chunk_rec.get("row_count")
+                if (
+                    not raw_bytes.strip()
+                    or len(rec.dataframe) == 0
+                    or (
+                        not isinstance(expected_rows, bool)
+                        and isinstance(expected_rows, int)
+                        and len(rec.dataframe) != expected_rows
+                    )
+                ):
                     raise ProtocolError(
                         f"Golden capture scenario {label!r} produced empty raw fixture or "
-                        f"zero rows (raw_bytes={len(raw_bytes)}, rows={len(rec.dataframe)})"
+                        f"zero rows (raw_bytes={len(raw_bytes)}, rows={len(rec.dataframe)}, "
+                        f"expected_rows={expected_rows!r})"
                     )
                 (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
                 index["cases"][label] = {
@@ -852,6 +916,7 @@ def run_capture_golden(
                     "shutdown_confirmed": True,
                     "rows": len(rec.dataframe),
                     "raw_file": f"{label}.raw.txt",
+                    "raw_sha256": actual_sha,
                 }
 
             (stage_dir / "golden_index.json").write_text(

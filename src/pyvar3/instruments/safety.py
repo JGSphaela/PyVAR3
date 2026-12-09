@@ -7,7 +7,9 @@ import json
 import logging
 import math
 import os
+import signal
 import stat
+import sys
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
@@ -53,6 +55,7 @@ class CancellationToken:
         self._mode = CancelMode.NONE
         self._reason: str | None = None
         self._listeners: list[Callable[[], None]] = []
+        self._internal_wake_events: list[tuple[threading.Event, bool]] = []
 
     @property
     def mode(self) -> CancelMode:
@@ -71,6 +74,33 @@ class CancellationToken:
     @property
     def is_active_abort(self) -> bool:
         return self.mode == CancelMode.ACTIVE_ABORT
+
+    def _register_wake_event(
+        self,
+        event: threading.Event,
+        *,
+        active_abort_only: bool = False,
+    ) -> Callable[[], None]:
+        """Register an internal Event signaled ahead of any user listeners."""
+        with self._lock:
+            entry = (event, active_abort_only)
+            self._internal_wake_events.append(entry)
+            already = (
+                self._mode == CancelMode.ACTIVE_ABORT
+                if active_abort_only
+                else self._mode != CancelMode.NONE
+            )
+        if already:
+            event.set()
+
+        def _unregister() -> None:
+            with self._lock:
+                try:
+                    self._internal_wake_events.remove(entry)
+                except ValueError:
+                    pass
+
+        return _unregister
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Register a listener invoked outside internal locks on cancellation transitions."""
@@ -93,13 +123,19 @@ class CancellationToken:
         return _unsubscribe
 
     def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:
+        internal_events: tuple[threading.Event, ...] = ()
         listeners: tuple[Callable[[], None], ...] = ()
         with self._lock:
             if self._mode == CancelMode.NONE:
                 self._mode = CancelMode.STOP_AFTER_CURVE
                 self._reason = reason
                 self._event.set()
+                internal_events = tuple(
+                    ev for ev, abort_only in self._internal_wake_events if not abort_only
+                )
                 listeners = tuple(self._listeners)
+        for ev in internal_events:
+            ev.set()
         for listener in listeners:
             try:
                 listener()
@@ -111,7 +147,10 @@ class CancellationToken:
             self._mode = CancelMode.ACTIVE_ABORT
             self._reason = reason
             self._event.set()
+            internal_events = tuple(ev for ev, _ in self._internal_wake_events)
             listeners = tuple(self._listeners)
+        for ev in internal_events:
+            ev.set()
         for listener in listeners:
             try:
                 listener()
@@ -120,6 +159,119 @@ class CancellationToken:
 
     def wait(self, timeout_s: float) -> bool:
         return self._event.wait(timeout=timeout_s)
+
+
+class SigintCancellationBridge:
+    """Lock-free SIGINT bridge translating Ctrl-C into two-stage CancellationToken calls.
+
+    The signal handler itself never acquires ``CancellationToken._lock``, ``threading.Event``
+    locks, or stdio locks; it only writes a single byte to a dedicated OS pipe so signals
+    arriving while locks are held cannot self-deadlock the VISA-owning thread.
+    """
+
+    def __init__(self, token: CancellationToken, *, stream: Any = None) -> None:
+        self._token = token
+        self._stream = sys.stderr if stream is None else stream
+        self._r_fd: int | None = None
+        self._w_fd: int | None = None
+        self._prev_handler: Any = None
+        self._thread: threading.Thread | None = None
+        self._pending: list[int] = []
+        self._processed: int = 0
+
+    def _emit_line(self, message: str) -> None:
+        if self._stream is None:
+            return
+        try:
+            self._stream.write(message)
+            flush = getattr(self._stream, "flush", None)
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    def _watcher_loop(self, r_fd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(r_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            for byte in chunk:
+                if byte == 0:
+                    return
+                if byte == 1:
+                    self._processed += 1
+                    if not self._token.is_cancelled:
+                        self._emit_line(
+                            "\nSIGINT received: stopping gracefully after current curve "
+                            "(press Ctrl-C again for active abort)\n"
+                        )
+                        self._token.request_stop_after_curve("SIGINT")
+                    elif not self._token.is_active_abort:
+                        self._emit_line(
+                            "\nSecond SIGINT received: triggering immediate active abort!\n"
+                        )
+                        self._token.request_active_abort("Second SIGINT")
+                    else:
+                        self._token.request_active_abort("Second SIGINT")
+
+    def __enter__(self) -> SigintCancellationBridge:
+        r_fd, w_fd = os.pipe()
+        self._r_fd = r_fd
+        self._w_fd = w_fd
+        self._pending = []
+        self._processed = 0
+
+        self._thread = threading.Thread(
+            target=self._watcher_loop,
+            args=(r_fd,),
+            name="pyvar3-sigint-bridge",
+            daemon=True,
+        )
+        self._thread.start()
+
+        def _on_sigint(signum: int, frame: Any) -> None:
+            del signum, frame
+            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stderr writes.
+            if len(self._pending) - self._processed < 16:
+                self._pending.append(1)
+                try:
+                    os.write(w_fd, b"\x01")
+                except OSError:
+                    pass
+
+        self._prev_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        if self._prev_handler is not None:
+            try:
+                signal.signal(signal.SIGINT, self._prev_handler)
+            except Exception:
+                pass
+            self._prev_handler = None
+        if self._w_fd is not None:
+            try:
+                os.write(self._w_fd, b"\x00")
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        for fd_attr in ("_w_fd", "_r_fd"):
+            fd = getattr(self, fd_attr)
+            if fd is not None:
+                setattr(self, fd_attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import signal
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -28,7 +27,12 @@ from pyvar3.instruments.capabilities import (
 )
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.resource_id import resolve_visa_identity
-from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    SafetyLatch,
+    SafetyState,
+    SigintCancellationBridge,
+)
 from pyvar3.instruments.session import exclusive_resource_guard
 from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
@@ -93,46 +97,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
     token = CancellationToken()
 
     # 1st SIGINT -> graceful stop after current curve; 2nd SIGINT -> immediate active abort.
-    prev_handler = signal.getsignal(signal.SIGINT)
-
-    def _on_sigint(signum, frame):
-        del signum, frame
-        if not token.is_cancelled:
-            print(
-                "\nSIGINT received: stopping gracefully after current curve "
-                "(press Ctrl-C again for active abort)",
-                file=sys.stderr,
-            )
-            token.request_stop_after_curve("SIGINT")
-        else:
-            print("\nSecond SIGINT received: triggering immediate active abort!", file=sys.stderr)
-            token.request_active_abort("Second SIGINT")
-
-    signal.signal(signal.SIGINT, _on_sigint)
-    try:
+    with SigintCancellationBridge(token, stream=sys.stderr):
         asu = frozenset(int(x) for x in args.asu_slot)
-        result = engine.run(
-            plan,
-            args.out_dir,
-            inventory=inv,
-            cancel_token=token,
-            asu_slots=asu,
-            on_progress=lambda cur, tot, elapsed: print(
-                f"[{cur}/{tot}] elapsed={elapsed:.2f}s"
-            ),
-        )
-        print(f"Run {result.final_state}: {result.run_dir}")
-        if args.export_csv:
-            dest = export_derivative_csv(result.run_dir, args.export_csv)
-            print(f"Exported CSV: {dest}")
-        return 0
-    except MeasurementAbortedError as exc:
-        print(f"Run aborted: {exc}", file=sys.stderr)
-        if args.export_csv and exc.run_dir:
-            export_derivative_csv(exc.run_dir, args.export_csv)
-        return 130
-    finally:
-        signal.signal(signal.SIGINT, prev_handler)
+        try:
+            result = engine.run(
+                plan,
+                args.out_dir,
+                inventory=inv,
+                cancel_token=token,
+                asu_slots=asu,
+                on_progress=lambda cur, tot, elapsed: print(
+                    f"[{cur}/{tot}] elapsed={elapsed:.2f}s"
+                ),
+            )
+            print(f"Run {result.final_state}: {result.run_dir}")
+            if args.export_csv:
+                dest = export_derivative_csv(result.run_dir, args.export_csv)
+                print(f"Exported CSV: {dest}")
+            return 0
+        except MeasurementAbortedError as exc:
+            print(f"Run aborted: {exc}", file=sys.stderr)
+            if args.export_csv and exc.run_dir:
+                export_derivative_csv(exc.run_dir, args.export_csv)
+            return 130
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
@@ -186,7 +173,10 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     rec = RunStore.recover(args.run_dir)
     summary = {
         "run_dir": str(rec.run_dir),
-        "state": rec.status.get("state"),
+        "state": rec.status.get("state") if rec.status_valid else "UNVERIFIED",
+        "status_verified": rec.status_valid,
+        "unverified_status_state": None if rec.status_valid else rec.status.get("state"),
+        "manifest_verified": rec.manifest_valid,
         "committed_chunks": len(rec.committed_chunks),
         "rows": len(rec.dataframe),
         "is_clean": rec.is_clean,
@@ -196,7 +186,7 @@ def _cmd_recover(args: argparse.Namespace) -> int:
         dest = export_derivative_csv(rec.run_dir, args.export_csv)
         summary["exported_csv"] = str(dest)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if (rec.status_valid and rec.manifest_valid) else 2
 
 
 def _cmd_safe_shutdown(args: argparse.Namespace) -> int:

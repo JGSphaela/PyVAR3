@@ -575,3 +575,121 @@ def test_ordinary_sweep_rejects_well_formed_wrong_source_grid_and_preserves_dist
     assert rec_ok.dataframe["reported_Force_V"].tolist() == pytest.approx(
         [0.5 * i / 20 + 1.2e-5 for i in range(21)], abs=1e-6
     )
+
+
+def test_fine_fmt21_sweep_rejects_flat_source_trace_and_unverifiable_resolution(tmp_path):
+    import json
+    import re
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily, default_lab_e5270b_inventory
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    def _fine_plan(start_v: float, stop_v: float, *, src_rng: int = 0) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="fine_grid_test",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=5, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=start_v,
+                stop_v=stop_v,
+                steps=3,
+                source_range_code=src_rng,
+                current_compliance_a=0.01,
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+
+    plan_25uv = _fine_plan(0.100000, 0.100050)
+    inv = default_lab_e5270b_inventory(verified_via_discovery=True)
+
+    # 1. Honest 0.100000, 0.100025, 0.100050 V FMT21 sweep completes clean.
+    emu_honest = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_honest = SweepEngine(
+        E5270BBackend(
+            "MOCK::FINE_HONEST",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu_honest),
+        )
+    ).run(plan_25uv, tmp_path / "fine_honest")
+    assert res_honest.final_state == "COMPLETED"
+    rec_honest = RunStore.recover(res_honest.run_dir)
+    assert rec_honest.is_clean is True
+
+    # 2. Replacing source tokens with flat 0.100025 V MUST reject as source_grid_mismatch.
+    emu_flat = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_flat = MockVisaTransport(emu_flat)
+    orig_flat_read = tr_flat.read
+
+    def _flat_0100025_read() -> str:
+        payload = orig_flat_read()
+        return re.sub(
+            r"  ([WE])Dv[+-]\d+\.\d+E[+-]\d+",
+            lambda m: f"  {m.group(1)}Dv+1.000250E-01",
+            payload,
+        )
+
+    tr_flat.read = _flat_0100025_read  # type: ignore[method-assign]
+    with pytest.raises(MeasurementAbortedError) as exc_flat:
+        SweepEngine(
+            E5270BBackend("MOCK::FINE_FLAT", transport_factory=lambda _r, _t: tr_flat)
+        ).run(plan_25uv, tmp_path / "fine_flat")
+    assert exc_flat.value.mode == "source_grid_mismatch"
+    assert exc_flat.value.shutdown_report.confirmed_safe is True
+    assert RunStore.recover(exc_flat.value.run_dir).is_clean is False
+    st_flat = json.loads((exc_flat.value.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert st_flat["state"] == "ABORTED"
+
+    # 3. Indistinguishable grids (5 uV steps on 25 uV DAC, or 25 uV steps on 2 V 100 uV DAC)
+    #    emit compiler warning and refuse a clean pass.
+    for tag, unres_plan in (
+        ("5uv_step", _fine_plan(0.100000, 0.100010, src_rng=0)),
+        ("2v_range", _fine_plan(0.100000, 0.100050, src_rng=11)),
+    ):
+        compiled_unres = PlanCompiler.compile(unres_plan, inv)
+        assert any("cannot be distinguished" in w for w in compiled_unres.warnings)
+
+        emu_unres = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        with pytest.raises(MeasurementAbortedError) as exc_unres:
+            SweepEngine(
+                E5270BBackend(
+                    f"MOCK::UNRES_{tag}",
+                    transport_factory=lambda _r, _t, _e=emu_unres: MockVisaTransport(_e),
+                )
+            ).run(unres_plan, tmp_path / f"unres_{tag}")
+        assert exc_unres.value.mode == "unverifiable_source_grid_resolution"
+        assert exc_unres.value.shutdown_report.confirmed_safe is True
+        assert RunStore.recover(exc_unres.value.run_dir).is_clean is False

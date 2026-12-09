@@ -807,9 +807,11 @@ def test_run_store_recovery_matrix_shifted_missing_sha_untrusted_header_ids_and_
         "\n".join(json.dumps(r) for r in jsonl5) + "\n", encoding="utf-8"
     )
     rec5 = RunStore.recover(res5.run_dir)
-    assert rec5.is_clean is True
+    assert rec5.is_clean is False
+    assert rec5.status_valid is False
     assert len(rec5.dataframe) == 10
     assert "set_For\nce_V" in rec5.dataframe.columns
+    assert any("header columns disagree" in e for e in rec5.integrity_errors)
 
 
 def test_run_store_recovers_stray_quote_unmatched_quote_missing_first_journal_and_oversized_hdr(
@@ -1140,3 +1142,133 @@ def test_run_store_and_export_reject_foreign_and_contradictory_status_metadata(t
     assert rec_running.status_valid is False
     assert any("RUNNING" in e for e in rec_running.integrity_errors)
     assert any("completed_chunks" in e for e in rec_running.integrity_errors)
+
+
+def test_run_store_and_export_reject_tampered_manifest_and_contradictory_lop_evidence(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend(
+            "MOCK::MANIFEST_TAMPER",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "clean_base")
+
+    manifest_path = res.run_dir / "manifest.json"
+    status_path = res.run_dir / "status.json"
+    orig_manifest_bytes = manifest_path.read_bytes()
+    orig_status_bytes = status_path.read_bytes()
+    orig_manifest = json.loads(orig_manifest_bytes.decode("utf-8"))
+    orig_status = json.loads(orig_status_bytes.decode("utf-8"))
+
+    # 1. Manifest edits that previously left CSV fast-path clean MUST fail manifest_valid & is_clean
+    #    while retaining salvaged rows.
+    # (a) requested inner step count 5 -> 4
+    m_steps = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_steps["requested_plan"]["inner_sweep"]["steps"] = 4
+    manifest_path.write_text(json.dumps(m_steps, indent=2), encoding="utf-8")
+    rec_steps = RunStore.recover(res.run_dir)
+    assert len(rec_steps.dataframe) == 10
+    assert rec_steps.manifest_valid is False
+    assert rec_steps.is_clean is False
+    assert rec_steps.status_valid is False
+
+    # (b) effective_plan.fmt 21 -> 11 (single edit and coordinated requested+effective 21->11)
+    m_fmt = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_fmt["effective_plan"]["fmt"] = 11
+    manifest_path.write_text(json.dumps(m_fmt, indent=2), encoding="utf-8")
+    rec_fmt = RunStore.recover(res.run_dir)
+    assert len(rec_fmt.dataframe) == 10
+    assert rec_fmt.manifest_valid is False
+    assert rec_fmt.is_clean is False
+    assert rec_fmt.status_valid is False
+
+    m_coord = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_coord["requested_plan"]["acquisition"]["output_format"] = 11
+    m_coord["effective_plan"]["fmt"] = 11
+    manifest_path.write_text(json.dumps(m_coord, indent=2), encoding="utf-8")
+    rec_coord = RunStore.recover(res.run_dir)
+    assert len(rec_coord.dataframe) == 10
+    assert rec_coord.is_clean is False
+    assert rec_coord.status_valid is False
+    assert any("Verified raw chunk" in e for e in rec_coord.integrity_errors)
+
+    # (c) measured role rename in requested_plan
+    m_role = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_role["requested_plan"]["terminals"][0]["role"] = "Gate"
+    m_role["requested_plan"]["inner_sweep"]["role"] = "Gate"
+    manifest_path.write_text(json.dumps(m_role, indent=2), encoding="utf-8")
+    rec_role = RunStore.recover(res.run_dir)
+    assert len(rec_role.dataframe) == 10
+    assert rec_role.manifest_valid is False
+    assert rec_role.is_clean is False
+    assert rec_role.status_valid is False
+
+    # (d) requested_plan = null -> salvages verified CSV rows, marks manifest invalid
+    m_null_req = dict(orig_manifest, requested_plan=None)
+    manifest_path.write_text(json.dumps(m_null_req, indent=2), encoding="utf-8")
+    rec_null_req = RunStore.recover(res.run_dir)
+    assert len(rec_null_req.dataframe) == 10
+    assert rec_null_req.manifest_valid is False
+    assert rec_null_req.is_clean is False
+    assert rec_null_req.status_valid is False
+
+    # (e) effective_plan = null -> MUST NOT crash export_derivative_csv() and marks unverified
+    m_null_eff = dict(orig_manifest, effective_plan=None)
+    manifest_path.write_text(json.dumps(m_null_eff, indent=2), encoding="utf-8")
+    rec_null_eff = RunStore.recover(res.run_dir)
+    assert len(rec_null_eff.dataframe) == 10
+    assert rec_null_eff.manifest_valid is False
+    assert rec_null_eff.is_clean is False
+    exp_null_eff = export_derivative_csv(res.run_dir, tmp_path / "export_null_eff.csv")
+    meta_null_eff = json.loads(
+        next(
+            line.removeprefix("# manifest: ")
+            for line in exp_null_eff.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# manifest: ")
+        )
+    )
+    assert meta_null_eff["manifest_verified"] is False
+    assert meta_null_eff["status_verified"] is False
+    assert meta_null_eff["state"] == "UNVERIFIED"
+
+    # (f) effective_plan.instrument_family="B1500" on E5270B -> refused & never exported as B1500
+    m_fam = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_fam["effective_plan"]["instrument_family"] = "B1500"
+    manifest_path.write_text(json.dumps(m_fam, indent=2), encoding="utf-8")
+    exp_fam = export_derivative_csv(res.run_dir, tmp_path / "export_fam_mismatch.csv")
+    meta_fam = json.loads(
+        next(
+            line.removeprefix("# manifest: ")
+            for line in exp_fam.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# manifest: ")
+        )
+    )
+    assert meta_fam["manifest_verified"] is False
+    assert meta_fam["status_verified"] is False
+    assert meta_fam["instrument_family"] is None
+
+    # 2. Restore manifest, then tamper status.json shutdown_report LOP evidence to show active ch4.
+    manifest_path.write_bytes(orig_manifest_bytes)
+    st_bad_lop = json.loads(json.dumps(orig_status))
+    st_bad_lop["shutdown_report"]["confirmed_safe"] = True
+    st_bad_lop["shutdown_report"]["lop_response"] = "LOP00,00,00,01,00,00,00,00"
+    status_path.write_text(json.dumps(st_bad_lop, indent=2), encoding="utf-8")
+    rec_bad_lop = RunStore.recover(res.run_dir)
+    assert len(rec_bad_lop.dataframe) == 10
+    assert rec_bad_lop.status_valid is False
+    assert rec_bad_lop.is_clean is False
+    assert any("lop_response" in e for e in rec_bad_lop.integrity_errors)
+    exp_bad_lop = export_derivative_csv(res.run_dir, tmp_path / "export_bad_lop.csv")
+    meta_bad_lop = json.loads(
+        next(
+            line.removeprefix("# manifest: ")
+            for line in exp_bad_lop.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# manifest: ")
+        )
+    )
+    assert meta_bad_lop["state"] == "UNVERIFIED"
+    assert meta_bad_lop["status_verified"] is False
+    assert meta_bad_lop["unverified_status_state"] == "COMPLETED"

@@ -29,12 +29,18 @@ from pyvar3.experiment.plan import (
     OuterVoltageAxis,
     TerminalMapping,
 )
-from pyvar3.instruments.capabilities import MainframeInventory, SweepMode
+from pyvar3.instruments.capabilities import (
+    InstrumentFamily,
+    MainframeInventory,
+    SweepMode,
+    expected_slots_for_mainframe,
+)
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
     ParsedSweepResult,
-    default_source_grid_tolerance_v,
+    check_source_grid_distinguishable,
     parse_sweep_response,
+    source_value_matches_expected_point,
 )
 from pyvar3.instruments.safety import ShutdownReport, _fsync_directory
 from pyvar3.storage.dataframe import build_chunk_dataframe_from_spec
@@ -77,6 +83,7 @@ class RecoveryReport:
     dataframe: pd.DataFrame
     integrity_errors: tuple[str, ...] = field(default_factory=tuple)
     status_valid: bool = True
+    manifest_valid: bool = True
 
     @property
     def is_clean(self) -> bool:
@@ -171,6 +178,124 @@ def _validate_status_metadata(
                     errors.append(
                         f"status.json claims {state} despite shutdown_report.confirmed_safe=False"
                     )
+                if sd_confirmed:
+                    sd_errors_raw = sd_rep.get("errors")
+                    if "errors" in sd_rep and (
+                        not isinstance(sd_errors_raw, list) or len(sd_errors_raw) > 0
+                    ):
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True despite "
+                            f"non-empty errors={sd_errors_raw!r}"
+                        )
+                    sd_reason = sd_rep.get("reason")
+                    inv_raw = manifest.get("inventory")
+                    inv_dict = inv_raw if isinstance(inv_raw, dict) else {}
+                    supports_lop = (
+                        inv_dict["supports_lop_query"]
+                        if isinstance(inv_dict.get("supports_lop_query"), bool)
+                        else True
+                    )
+                    supports_wz = (
+                        inv_dict["supports_wz_query"]
+                        if isinstance(inv_dict.get("supports_wz_query"), bool)
+                        else True
+                    )
+                    expected_lop_slots: int | None = None
+                    if isinstance(inv_dict.get("family"), str):
+                        try:
+                            inv_fam = InstrumentFamily(inv_dict["family"])
+                            expected_lop_slots = expected_slots_for_mainframe(
+                                inv_fam, str(inv_dict.get("model", ""))
+                            )
+                        except ValueError:
+                            expected_lop_slots = None
+
+                    if sd_reason == "never_energized" and (
+                        actual_complete > 0 or actual_incomplete > 0
+                    ):
+                        errors.append(
+                            "status.json shutdown_report claims reason='never_energized' "
+                            "despite committed sweep chunks"
+                        )
+
+                    steps_raw = sd_rep.get("steps_executed")
+                    if not isinstance(steps_raw, list) or any(
+                        not isinstance(s, str) for s in steps_raw
+                    ):
+                        errors.append(
+                            "status.json shutdown_report.steps_executed must be a list of strings"
+                        )
+                    elif sd_reason != "never_energized" and (
+                        "CL" not in steps_raw or "CM 0" not in steps_raw
+                    ):
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True without "
+                            "required CL and CM 0 steps"
+                        )
+
+                    lop_resp = sd_rep.get("lop_response")
+                    if lop_resp is not None:
+                        if not isinstance(lop_resp, str) or not lop_resp.strip().startswith("LOP"):
+                            errors.append(
+                                "status.json shutdown_report claims confirmed_safe=True despite "
+                                f"malformed lop_response={lop_resp!r}"
+                            )
+                        else:
+                            lop_body = lop_resp.strip()[3:].strip()
+                            lop_codes = (
+                                [c.strip() for c in lop_body.split(",")] if lop_body else []
+                            )
+                            valid_counts = (
+                                (expected_lop_slots,)
+                                if expected_lop_slots is not None
+                                else (2, 8, 10)
+                            )
+                            if (
+                                len(lop_codes) not in valid_counts
+                                or any(not re.fullmatch(r"\d{2}", c) for c in lop_codes)
+                                or any(c != "00" for c in lop_codes)
+                            ):
+                                errors.append(
+                                    "status.json shutdown_report claims confirmed_safe=True "
+                                    f"despite unsafe or incomplete lop_response={lop_resp!r}"
+                                )
+                    elif sd_reason != "never_energized" and supports_lop:
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True without "
+                            "lop_response"
+                        )
+
+                    wz_resp = sd_rep.get("wz_response")
+                    if wz_resp is not None:
+                        if not isinstance(wz_resp, str) or wz_resp.strip() != "0":
+                            errors.append(
+                                "status.json shutdown_report claims confirmed_safe=True despite "
+                                f"non-zero wz_response={wz_resp!r}"
+                            )
+                    elif sd_reason != "never_energized" and supports_wz:
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True without "
+                            "wz_response"
+                        )
+
+                    err_resp = sd_rep.get("err_response")
+                    if err_resp is not None:
+                        if not isinstance(err_resp, str) or not err_resp.strip():
+                            errors.append(
+                                "status.json shutdown_report claims confirmed_safe=True despite "
+                                f"malformed err_response={err_resp!r}"
+                            )
+                        else:
+                            err_toks = [t.strip() for t in err_resp.strip().split(",")]
+                            if (
+                                len(err_toks) not in (1, 4)
+                                or any(not re.fullmatch(r"\d+", t) for t in err_toks)
+                                or any(int(t) not in (0, 227) for t in err_toks)
+                            ):
+                                errors.append(
+                                    "status.json shutdown_report claims confirmed_safe=True "
+                                    f"despite nonzero err_response={err_resp!r}"
+                                )
 
     if state == "COMPLETED":
         if sd_confirmed is not True:
@@ -402,6 +527,8 @@ def _build_recovery_spec(
         raise ValueError("requested_plan.terminals must be a non-empty list")
 
     terminals: list[TerminalMapping] = []
+    seen_roles: set[str] = set()
+    seen_slots: set[int] = set()
     for idx, item in enumerate(raw_terms):
         if not isinstance(item, dict):
             raise ValueError(f"requested_plan.terminals[{idx}] must be an object")
@@ -409,15 +536,22 @@ def _build_recovery_spec(
         slot = item.get("slot")
         if not isinstance(role, str) or not role.strip():
             raise ValueError(f"requested_plan.terminals[{idx}].role invalid")
+        role_clean = role.strip()
+        if role_clean in seen_roles:
+            raise ValueError(f"Duplicate terminal role in requested_plan: {role_clean!r}")
+        seen_roles.add(role_clean)
         if isinstance(slot, bool) or not isinstance(slot, int):
             raise ValueError(f"requested_plan.terminals[{idx}].slot invalid")
+        if slot in seen_slots:
+            raise ValueError(f"Duplicate physical slot in requested_plan: {slot}")
+        seen_slots.add(slot)
         meas_i = item.get("measure_current", True)
         meas_v = item.get("measure_voltage", False)
         if not isinstance(meas_i, bool) or not isinstance(meas_v, bool):
             raise ValueError(f"requested_plan.terminals[{idx}] measure flags must be bool")
         terminals.append(
             TerminalMapping(
-                role=role.strip(),
+                role=role_clean,
                 slot=slot,
                 measure_current=meas_i,
                 measure_voltage=meas_v,
@@ -486,7 +620,6 @@ def _build_recovery_spec(
         if not isinstance(src_rng_raw, bool) and isinstance(src_rng_raw, int)
         else 0
     )
-    inner_tol = default_source_grid_tolerance_v(inner_grid, source_range_code=src_rng)
 
     meas_terms = [t for t in terminals if t.measure_current or t.measure_voltage]
     if not meas_terms:
@@ -496,6 +629,10 @@ def _build_recovery_spec(
         t.slot: ("V" if t.measure_voltage else "I") for t in meas_terms
     }
     role_to_slot = {t.role: t.slot for t in terminals}
+    if fmt_mode == 1 and inner_role not in role_to_slot:
+        raise ValueError(
+            f"requested_plan.inner_sweep.role {inner_role!r} is missing from terminals"
+        )
     source_channel = role_to_slot.get(inner_role) if fmt_mode == 1 else None
     schema = ExpectedSweepSchema(
         fmt=fmt,
@@ -508,10 +645,268 @@ def _build_recovery_spec(
         steps=steps,
         timestamps_enabled=timestamps_enabled,
         expected_source_values=inner_grid,
-        source_value_tolerance=inner_tol,
+        source_value_tolerance=None,
+        source_range_code=src_rng,
     )
     fallback_curves = _build_fallback_curves(req_plan)
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
+
+
+def _validate_manifest_metadata(
+    manifest: dict[str, Any],
+    spec: RecoverySpec | None,
+    spec_error: str | None,
+) -> list[str]:
+    """Validate manifest sections directly without coupling to live compiler limits."""
+    errors: list[str] = []
+
+    sv = manifest.get("schema_version")
+    if isinstance(sv, bool) or sv != 2:
+        errors.append(f"manifest.json invalid schema_version: {sv!r}")
+
+    rid = manifest.get("run_id")
+    if not isinstance(rid, str) or not rid.strip():
+        errors.append(f"manifest.json invalid run_id: {rid!r}")
+
+    req_plan = manifest.get("requested_plan")
+    req_name: str | None = None
+    req_family: InstrumentFamily | None = None
+    if not isinstance(req_plan, dict):
+        errors.append("manifest.json missing requested_plan object")
+    else:
+        rsv = req_plan.get("schema_version")
+        if isinstance(rsv, bool) or rsv != 2:
+            errors.append(f"manifest.json requested_plan invalid schema_version: {rsv!r}")
+        raw_name = req_plan.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            errors.append(f"manifest.json requested_plan invalid name: {raw_name!r}")
+        else:
+            req_name = raw_name
+        raw_req_fam = req_plan.get("instrument_family")
+        if not isinstance(raw_req_fam, str):
+            errors.append(
+                f"manifest.json requested_plan invalid instrument_family: {raw_req_fam!r}"
+            )
+        else:
+            try:
+                req_family = InstrumentFamily(raw_req_fam)
+            except ValueError:
+                errors.append(
+                    f"manifest.json requested_plan invalid instrument_family: {raw_req_fam!r}"
+                )
+
+        if "outer_axes" in req_plan and req_plan["outer_axes"] is not None:
+            raw_outer = req_plan["outer_axes"]
+            if not isinstance(raw_outer, list):
+                errors.append("manifest.json requested_plan.outer_axes must be a list")
+            else:
+                for idx, ax in enumerate(raw_outer):
+                    if not isinstance(ax, dict) or not isinstance(ax.get("role"), str):
+                        errors.append(
+                            f"manifest.json requested_plan.outer_axes[{idx}] invalid"
+                        )
+                        continue
+                    try:
+                        vals_raw = ax.get("values_v")
+                        vals_tuple = (
+                            tuple(float(x) for x in vals_raw)
+                            if isinstance(vals_raw, list)
+                            else None
+                        )
+                        OuterVoltageAxis(
+                            role=ax["role"].strip(),
+                            values_v=vals_tuple,
+                            start_v=ax.get("start_v"),
+                            stop_v=ax.get("stop_v"),
+                            steps=ax.get("steps"),
+                        ).resolved_values()
+                    except Exception as exc:
+                        errors.append(
+                            f"manifest.json requested_plan.outer_axes[{idx}] invalid: {exc}"
+                        )
+
+        if "constant_biases" in req_plan and req_plan["constant_biases"] is not None:
+            raw_const = req_plan["constant_biases"]
+            if not isinstance(raw_const, list):
+                errors.append("manifest.json requested_plan.constant_biases must be a list")
+            else:
+                for idx, cb in enumerate(raw_const):
+                    if (
+                        not isinstance(cb, dict)
+                        or not isinstance(cb.get("role"), str)
+                        or not cb["role"].strip()
+                        or isinstance(cb.get("voltage_v"), bool)
+                        or not isinstance(cb.get("voltage_v"), (int, float))
+                        or not math.isfinite(float(cb["voltage_v"]))
+                    ):
+                        errors.append(
+                            f"manifest.json requested_plan.constant_biases[{idx}] invalid"
+                        )
+
+    inv = manifest.get("inventory")
+    inv_family: InstrumentFamily | None = None
+    inv_slots: dict[Any, Any] | None = None
+    if not isinstance(inv, dict):
+        errors.append("manifest.json missing inventory object")
+    else:
+        raw_inv_fam = inv.get("family")
+        if not isinstance(raw_inv_fam, str):
+            errors.append(f"manifest.json inventory invalid family: {raw_inv_fam!r}")
+        else:
+            try:
+                inv_family = InstrumentFamily(raw_inv_fam)
+            except ValueError:
+                errors.append(f"manifest.json inventory invalid family: {raw_inv_fam!r}")
+        if req_family is not None and inv_family is not None and inv_family != req_family:
+            errors.append(
+                f"manifest.json inventory family {inv_family.value} disagrees with "
+                f"requested_plan {req_family.value}"
+            )
+        if not isinstance(inv.get("model"), str):
+            errors.append(f"manifest.json inventory.model invalid: {inv.get('model')!r}")
+        raw_inv_slots = inv.get("slots")
+        if not isinstance(raw_inv_slots, dict) or not raw_inv_slots:
+            errors.append("manifest.json inventory.slots must be a non-empty object")
+        else:
+            inv_slots = raw_inv_slots
+
+    eff_plan = manifest.get("effective_plan")
+    if not isinstance(eff_plan, dict):
+        errors.append("manifest.json missing effective_plan object")
+    else:
+        esv = eff_plan.get("schema_version")
+        if isinstance(esv, bool) or esv != 2:
+            errors.append(f"manifest.json effective_plan invalid schema_version: {esv!r}")
+        eff_name = eff_plan.get("name")
+        if not isinstance(eff_name, str) or not eff_name.strip():
+            errors.append(f"manifest.json effective_plan invalid name: {eff_name!r}")
+        elif req_name is not None and eff_name != req_name:
+            errors.append(
+                f"manifest.json effective_plan.name ({eff_name!r}) disagrees with "
+                f"requested_plan.name ({req_name!r})"
+            )
+
+        raw_eff_fam = eff_plan.get("instrument_family")
+        eff_family: InstrumentFamily | None = None
+        if not isinstance(raw_eff_fam, str):
+            errors.append(
+                f"manifest.json effective_plan invalid instrument_family: {raw_eff_fam!r}"
+            )
+        else:
+            try:
+                eff_family = InstrumentFamily(raw_eff_fam)
+            except ValueError:
+                errors.append(
+                    f"manifest.json effective_plan invalid instrument_family: {raw_eff_fam!r}"
+                )
+        if req_family is not None and eff_family is not None and eff_family != req_family:
+            errors.append(
+                f"manifest.json effective_plan.instrument_family ({eff_family.value}) disagrees "
+                f"with requested_plan ({req_family.value})"
+            )
+        if inv_family is not None and eff_family is not None and eff_family != inv_family:
+            errors.append(
+                f"manifest.json effective_plan.instrument_family ({eff_family.value}) disagrees "
+                f"with inventory ({inv_family.value})"
+            )
+
+        eff_fmt = eff_plan.get("fmt")
+        if (
+            isinstance(eff_fmt, bool)
+            or not isinstance(eff_fmt, int)
+            or eff_fmt not in (1, 5, 11, 15, 21, 25)
+        ):
+            errors.append(f"manifest.json effective_plan invalid fmt: {eff_fmt!r}")
+        elif isinstance(req_plan, dict):
+            acq = req_plan.get("acquisition")
+            if "acquisition" in req_plan and acq is not None and not isinstance(acq, dict):
+                errors.append("manifest.json requested_plan.acquisition must be an object")
+            else:
+                acq_dict = acq if isinstance(acq, dict) else {}
+                req_fmt = acq_dict.get("output_format")
+                if req_fmt is not None:
+                    if isinstance(req_fmt, bool) or not isinstance(req_fmt, int):
+                        errors.append(
+                            f"manifest.json requested_plan.acquisition.output_format invalid: "
+                            f"{req_fmt!r}"
+                        )
+                    elif eff_fmt != req_fmt:
+                        errors.append(
+                            f"manifest.json effective_plan.fmt ({eff_fmt}) disagrees with "
+                            f"requested_plan.acquisition.output_format ({req_fmt})"
+                        )
+                elif req_family is not None:
+                    exp_fmt = 21 if req_family == InstrumentFamily.E5270B else 11
+                    if eff_fmt != exp_fmt:
+                        errors.append(
+                            f"manifest.json effective_plan.fmt ({eff_fmt}) disagrees with "
+                            f"{req_family.value} default format ({exp_fmt})"
+                        )
+
+        eff_fmt_mode = eff_plan.get("fmt_mode")
+        if isinstance(eff_fmt_mode, bool) or eff_fmt_mode not in (0, 1):
+            errors.append(f"manifest.json effective_plan invalid fmt_mode: {eff_fmt_mode!r}")
+
+    if spec is None:
+        if isinstance(req_plan, dict):
+            errors.append(spec_error or "Invalid manifest.json metadata")
+    else:
+        _, inner_grid, meas_terms, _, fallback_curves = spec
+        if isinstance(req_plan, dict) and isinstance(req_plan.get("terminals"), list):
+            req_rts = {
+                item["role"].strip(): item["slot"]
+                for item in req_plan["terminals"]
+            }
+            req_ms = [t.slot for t in meas_terms]
+            if inv_slots is not None:
+                for role, slot in req_rts.items():
+                    if str(slot) not in inv_slots and slot not in inv_slots:
+                        errors.append(
+                            f"manifest.json requested_plan terminal {role!r} slot {slot} "
+                            "missing from inventory.slots"
+                        )
+            if isinstance(eff_plan, dict):
+                eff_rts = eff_plan.get("role_to_slot")
+                if (
+                    not isinstance(eff_rts, dict)
+                    or any(isinstance(v, bool) or not isinstance(v, int) for v in eff_rts.values())
+                    or eff_rts != req_rts
+                ):
+                    errors.append(
+                        f"manifest.json effective_plan.role_to_slot ({eff_rts!r}) disagrees "
+                        f"with requested_plan terminals ({req_rts!r})"
+                    )
+                eff_ms = eff_plan.get("measured_slots")
+                if (
+                    not isinstance(eff_ms, list)
+                    or any(isinstance(v, bool) or not isinstance(v, int) for v in eff_ms)
+                    or eff_ms != req_ms
+                ):
+                    errors.append(
+                        f"manifest.json effective_plan.measured_slots ({eff_ms!r}) disagrees "
+                        f"with requested_plan measured terminals ({req_ms!r})"
+                    )
+                eff_igp = eff_plan.get("inner_grid_points")
+                if isinstance(eff_igp, bool) or eff_igp != len(inner_grid):
+                    errors.append(
+                        f"manifest.json effective_plan.inner_grid_points ({eff_igp!r}) "
+                        f"disagrees with requested_plan inner_sweep length ({len(inner_grid)})"
+                    )
+                eff_tc = eff_plan.get("total_curves")
+                if isinstance(eff_tc, bool) or eff_tc != len(fallback_curves):
+                    errors.append(
+                        f"manifest.json effective_plan.total_curves ({eff_tc!r}) disagrees "
+                        f"with requested_plan curves ({len(fallback_curves)})"
+                    )
+                eff_tp = eff_plan.get("total_points")
+                exp_tp = len(fallback_curves) * len(inner_grid)
+                if isinstance(eff_tp, bool) or eff_tp != exp_tp:
+                    errors.append(
+                        f"manifest.json effective_plan.total_points ({eff_tp!r}) disagrees "
+                        f"with requested_plan total points ({exp_tp})"
+                    )
+
+    return errors
 
 
 RecoverySpec = tuple[
@@ -1199,6 +1594,7 @@ class RunStore:
         committed_records: list[dict[str, Any]] = []
         valid_domain_cids: set[int] = set()
         verified_raw_by_cid: dict[int, Path] = {}
+        verified_raw_bytes_by_cid: dict[int, bytes] = {}
         seen_ids: set[int] = set()
         prev_cid: int | None = None
         expected_csv_rows = 0
@@ -1306,7 +1702,8 @@ class RunStore:
                         if not raw_file.is_file():
                             integrity_errors.append(f"Missing raw chunk file {raw_rel}")
                         else:
-                            actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                            raw_bytes = raw_file.read_bytes()
+                            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
                             expected_sha = rec.get("raw_sha256")
                             if actual_sha != expected_sha:
                                 integrity_errors.append(
@@ -1315,6 +1712,7 @@ class RunStore:
                                 )
                             elif cid_in_domain and raw_file_matches_cid:
                                 raw_verified = True
+                                verified_raw_bytes_by_cid[cid] = raw_bytes
                     except OSError as exc:
                         integrity_errors.append(
                             f"Failed reading raw chunk file {raw_rel}: {exc}"
@@ -1338,6 +1736,12 @@ class RunStore:
             spec = _build_recovery_spec(manifest)
         except Exception as exc:
             spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
+
+        manifest_errors = _validate_manifest_metadata(manifest, spec, spec_error)
+        manifest_valid = len(manifest_errors) == 0
+        for m_err in manifest_errors:
+            if m_err not in integrity_errors:
+                integrity_errors.append(m_err)
 
         coord_errors_recorded: set[int] = set()
         if spec is not None:
@@ -1626,11 +2030,24 @@ class RunStore:
                         if not id_mismatch:
                             if spec is not None:
                                 inner_role, inner_grid, _, schema, fallback_curves = spec
-                                inner_tol = (
-                                    schema.source_value_tolerance
-                                    if schema.source_value_tolerance is not None
-                                    else default_source_grid_tolerance_v(inner_grid)
-                                )
+                                if committed_records:
+                                    cand_cols_list = _candidate_column_lists(
+                                        committed_records[0], spec
+                                    )
+                                    if cand_cols_list and header_cols not in cand_cols_list:
+                                        integrity_errors.append(
+                                            "data.csv header columns disagree with manifest schema"
+                                        )
+                                if schema.fmt_mode == 1 and schema.source_type == "V":
+                                    unres_reasons = check_source_grid_distinguishable(
+                                        inner_grid,
+                                        source_range_code=schema.source_range_code,
+                                        fmt=schema.fmt,
+                                        sweep_mode=schema.sweep_mode,
+                                        steps=schema.steps,
+                                    )
+                                    if unres_reasons:
+                                        integrity_errors.append(unres_reasons[0])
                                 row_offset = 0
                                 for rec in committed_records:
                                     cid = int(rec["chunk_id"])
@@ -1666,6 +2083,23 @@ class RunStore:
                                                         f"({exp_val})"
                                                     )
                                                     break
+                                    if rec.get("is_complete") is True:
+                                        exp_pts_rec = rec.get("expected_points")
+                                        if (
+                                            isinstance(exp_pts_rec, bool)
+                                            or exp_pts_rec != schema.expected_points
+                                        ):
+                                            integrity_errors.append(
+                                                f"Journal expected_points ({exp_pts_rec!r}) for "
+                                                f"chunk {cid} disagrees with manifest schema "
+                                                f"({schema.expected_points})"
+                                            )
+                                        if rec_rows != len(inner_grid):
+                                            integrity_errors.append(
+                                                f"Complete chunk {cid} row_count ({rec_rows}) "
+                                                f"disagrees with manifest inner grid length "
+                                                f"({len(inner_grid)})"
+                                            )
                                     if (
                                         rec.get("is_complete") is True
                                         and rec_rows == len(inner_grid)
@@ -1678,7 +2112,12 @@ class RunStore:
                                                 isinstance(v, bool)
                                                 or not isinstance(v, (int, float))
                                                 or not math.isfinite(float(v))
-                                                or abs(float(v) - exp_v) > inner_tol
+                                                or not math.isclose(
+                                                    float(v),
+                                                    exp_v,
+                                                    rel_tol=1e-9,
+                                                    abs_tol=1e-12,
+                                                )
                                                 for v, exp_v in zip(vals, inner_grid)
                                             ):
                                                 integrity_errors.append(
@@ -1688,17 +2127,65 @@ class RunStore:
                                         inner_rep_col = f"reported_{inner_role}_V"
                                         if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
                                             vals = sub[inner_rep_col].tolist()
-                                            if any(
+                                            rep_bad = any(
                                                 isinstance(v, bool)
                                                 or not isinstance(v, (int, float))
                                                 or not math.isfinite(float(v))
-                                                or abs(float(v) - exp_v) > inner_tol
+                                                or not source_value_matches_expected_point(
+                                                    float(v),
+                                                    exp_v,
+                                                    source_range_code=schema.source_range_code,
+                                                    fmt=schema.fmt,
+                                                    explicit_tolerance=schema.source_value_tolerance,
+                                                )
                                                 for v, exp_v in zip(vals, inner_grid)
-                                            ):
+                                            )
+                                            if not rep_bad:
+                                                for p_i in range(len(vals) - 1):
+                                                    if (
+                                                        schema.sweep_mode.is_double
+                                                        and p_i == schema.steps - 1
+                                                    ):
+                                                        continue
+                                                    d_exp = inner_grid[p_i + 1] - inner_grid[p_i]
+                                                    if abs(d_exp) <= 1e-12:
+                                                        continue
+                                                    d_act = float(vals[p_i + 1]) - float(vals[p_i])
+                                                    if (d_exp > 0.0 and not (d_act > 0.0)) or (
+                                                        d_exp < 0.0 and not (d_act < 0.0)
+                                                    ):
+                                                        rep_bad = True
+                                                        break
+                                            if rep_bad:
                                                 integrity_errors.append(
                                                     f"CSV {inner_rep_col} values for chunk {cid} "
                                                     "disagree with compiled inner sweep grid"
                                                 )
+                                    if cid in verified_raw_bytes_by_cid:
+                                        raw_text = verified_raw_bytes_by_cid[cid].decode(
+                                            "utf-8", errors="replace"
+                                        )
+                                        raw_parsed = parse_sweep_response(raw_text, schema)
+                                        if (
+                                            rec.get("is_complete") is True
+                                            and not raw_parsed.is_complete
+                                        ):
+                                            detail = (
+                                                raw_parsed.incomplete_reason
+                                                or "; ".join(raw_parsed.anomalies)
+                                            )
+                                            integrity_errors.append(
+                                                f"Verified raw chunk {cid} disagrees with "
+                                                f"manifest schema (FMT {schema.fmt}): {detail}"
+                                            )
+                                        elif (
+                                            raw_text.strip()
+                                            and raw_parsed.total_tokens_parsed == 0
+                                        ):
+                                            integrity_errors.append(
+                                                f"Verified raw chunk {cid} yielded 0 tokens "
+                                                f"under manifest schema (FMT {schema.fmt})"
+                                            )
                                     row_offset += rec_rows
                             df = prefix_df
                             csv_prefix_ok = True
@@ -1831,4 +2318,5 @@ class RunStore:
             dataframe=df,
             integrity_errors=tuple(integrity_errors),
             status_valid=(len(status_errors) == 0),
+            manifest_valid=manifest_valid,
         )

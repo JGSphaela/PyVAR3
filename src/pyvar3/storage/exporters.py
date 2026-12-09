@@ -37,6 +37,10 @@ def export_derivative_csv(
 
     manifest = report.manifest
     status = report.status
+    eff_raw = manifest.get("effective_plan")
+    eff_plan = eff_raw if isinstance(eff_raw, dict) else {}
+    inv_raw = manifest.get("inventory")
+    inv_meta = inv_raw if isinstance(inv_raw, dict) else {}
     header_meta = {
         "run_id": manifest.get("run_id"),
         "schema_version": manifest.get("schema_version"),
@@ -44,9 +48,10 @@ def export_derivative_csv(
         "state": status.get("state") if report.status_valid else "UNVERIFIED",
         "status_verified": report.status_valid,
         "unverified_status_state": None if report.status_valid else status.get("state"),
-        "instrument_family": manifest.get("effective_plan", {}).get("instrument_family"),
-        "model": manifest.get("inventory", {}).get("model"),
-        "firmware": manifest.get("inventory", {}).get("firmware"),
+        "manifest_verified": report.manifest_valid,
+        "instrument_family": eff_plan.get("instrument_family") if report.manifest_valid else None,
+        "model": inv_meta.get("model") if report.manifest_valid else None,
+        "firmware": inv_meta.get("firmware") if report.manifest_valid else None,
         "units": manifest.get("units"),
         "integrity_clean": report.is_clean,
         "integrity_errors": list(report.integrity_errors),
@@ -55,7 +60,8 @@ def export_derivative_csv(
     lines = [
         "# PyVAR3 v2 Derivative Export",
         f"# manifest: {json.dumps(header_meta, ensure_ascii=False)}",
-        f"# effective_plan: {json.dumps(manifest.get('effective_plan', {}), ensure_ascii=False)}",
+        "# effective_plan: "
+        + json.dumps(eff_plan if report.manifest_valid else None, ensure_ascii=False),
     ]
     csv_body = df.to_csv(index=False, lineterminator="\n")
     _atomic_write_text(dest, "\n".join(lines) + "\n" + csv_body)

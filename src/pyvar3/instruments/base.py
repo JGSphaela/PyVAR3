@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -31,6 +33,7 @@ from pyvar3.instruments.flex_parser import (
     FMT_COMMA_TERMINATED,
     ExpectedSweepSchema,
     ParsedSweepResult,
+    StepBoundary,
     expected_ascii_byte_count,
     parse_sweep_response,
 )
@@ -206,6 +209,17 @@ class SMUInstrumentBackend(ABC):
         self._outputs_may_be_energized: bool = False
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
         self._inventory: MainframeInventory | None = None
+        self._pending_in_flight_hooks: list[
+            tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
+        ] = []
+
+    def consume_pending_in_flight_hooks(
+        self,
+    ) -> list[tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]]:
+        """Return and clear pending background ``on_xe_in_flight`` hook handles."""
+        hooks = list(self._pending_in_flight_hooks)
+        self._pending_in_flight_hooks.clear()
+        return hooks
 
     @property
     def outputs_may_be_energized(self) -> bool:
@@ -644,9 +658,12 @@ class SMUInstrumentBackend(ABC):
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
         xe_in_flight_notified = False
+        abort_wake = threading.Event()
+        unsub_abort = token._register_wake_event(abort_wake, active_abort_only=True)
 
         try:
             while True:
+                abort_wake.clear()
                 if token.is_active_abort:
                     aborted_by_user = True
                     break
@@ -684,10 +701,51 @@ class SMUInstrumentBackend(ABC):
 
                 if not xe_in_flight_notified and on_xe_in_flight is not None:
                     xe_in_flight_notified = True
-                    on_xe_in_flight()
+                    hook_ctx = contextvars.copy_context()
+                    hook_done = threading.Event()
+                    hook_wake = threading.Event()
+                    hook_exc: list[Exception] = []
+                    unsub_hook = token._register_wake_event(hook_wake, active_abort_only=True)
+
+                    def _run_hook(
+                        _fn: Callable[[], None] = on_xe_in_flight,
+                        _ctx: contextvars.Context = hook_ctx,
+                        _done: threading.Event = hook_done,
+                        _wake: threading.Event = hook_wake,
+                        _exc: list[Exception] = hook_exc,
+                    ) -> None:
+                        try:
+                            _ctx.run(_fn)
+                        except Exception as exc:
+                            _exc.append(exc)
+                            logger.exception("on_xe_in_flight callback failed")
+                        finally:
+                            _done.set()
+                            _wake.set()
+
+                    hook_thread = threading.Thread(
+                        target=_run_hook,
+                        name="pyvar3-in-flight-hook",
+                        daemon=True,
+                    )
+                    self._pending_in_flight_hooks.append(
+                        (hook_thread, hook_done, hook_wake, hook_exc)
+                    )
+                    hook_thread.start()
+                    try:
+                        wait_slice = min(
+                            self.timeouts.poll_interval_s,
+                            max(0.001, sweep_deadline - time.monotonic()),
+                        )
+                        hook_wake.wait(timeout=wait_slice)
+                    finally:
+                        unsub_hook()
+
                     if token.is_active_abort:
                         aborted_by_user = True
                         break
+                    if hook_done.is_set():
+                        continue
 
                 now = time.monotonic()
                 if now >= sweep_deadline:
@@ -697,11 +755,15 @@ class SMUInstrumentBackend(ABC):
                         f"Sweep execution exceeded finite deadline {self.timeouts.sweep_s:.1f}s"
                     )
 
-                time.sleep(min(self.timeouts.poll_interval_s, max(0.001, sweep_deadline - now)))
+                abort_wake.wait(
+                    timeout=min(self.timeouts.poll_interval_s, max(0.001, sweep_deadline - now))
+                )
         except BaseException:
             if self._acquisition_active:
                 self._interrupt_active_operation()
             raise
+        finally:
+            unsub_abort()
 
         if aborted_by_user:
             self._interrupt_active_operation()
@@ -751,6 +813,7 @@ class SMUInstrumentBackend(ABC):
                         salvaged_pts < expected_pts
                         and parsed.incomplete_reason == "point_count_mismatch"
                         and all(p.is_complete for p in parsed.points)
+                        and not any(p.step_boundary == StepBoundary.FINAL for p in parsed.points)
                         and (
                             readback.expected_nub is None
                             or readback.expected_nub == len(parsed.raw_tokens)
@@ -926,8 +989,19 @@ class SMUInstrumentBackend(ABC):
                 raw = self.transport.read_bytes(byte_count, break_on_termchar=False).decode(
                     "ascii", errors="replace"
                 )
-                if self.transport.read_stb() & 1:
-                    self.transport.write(fc.cmd_clear_buffer())
+                if not raw.endswith(","):
+                    if self.transport.read_stb() & 1:
+                        self.transport.write(fc.cmd_clear_buffer())
+                    return _AbortReadbackResult(
+                        raw_text=raw,
+                        expected_nub=nub,
+                        readback_ok=False,
+                        buffer_empty_confirmed=False,
+                        readback_error=(
+                            f"Comma-terminated FMT {schema.fmt} abort readback missing trailing "
+                            f"comma terminator for NUB?={nub}"
+                        ),
+                    )
             else:
                 min_bytes = expected_ascii_byte_count(
                     schema.fmt, nub, include_trailing_comma=False
@@ -935,7 +1009,48 @@ class SMUInstrumentBackend(ABC):
                 raw = self.transport.read_bytes(min_bytes, break_on_termchar=True).decode(
                     "ascii", errors="replace"
                 )
-                self.transport.write(fc.cmd_clear_buffer())
+
+            if self.transport.read_stb() & 1:
+                rem_nub_raw = self.transport.query(fc.cmd_query_nub()).strip()
+                try:
+                    rem_nub = int(rem_nub_raw)
+                except ValueError:
+                    rem_nub = -1
+                unread_non_terminator = rem_nub != 0
+                if not unread_non_terminator:
+                    if schema.fmt in FMT_COMMA_TERMINATED:
+                        unread_non_terminator = True
+                    else:
+                        # On FMT 1/11/21 only an empty buffer, optional trailing comma, and/or
+                        # CR/LF line ending (leaving STB&1 == 0) is permissible after N tokens.
+                        saw_comma = False
+                        for _ in range(3):
+                            if not (self.transport.read_stb() & 1):
+                                break
+                            tail = self.transport.read_bytes(1, break_on_termchar=True)
+                            if tail == b"," and not saw_comma:
+                                saw_comma = True
+                                continue
+                            if tail in (b"\r", b"\n"):
+                                saw_comma = True  # Comma must precede CR/LF, never follow it.
+                                continue
+                            unread_non_terminator = True
+                            break
+                        if not unread_non_terminator and (self.transport.read_stb() & 1):
+                            unread_non_terminator = True
+                if unread_non_terminator:
+                    self.transport.write(fc.cmd_clear_buffer())
+                    return _AbortReadbackResult(
+                        raw_text=raw,
+                        expected_nub=nub,
+                        readback_ok=False,
+                        buffer_empty_confirmed=False,
+                        readback_error=(
+                            f"NUB?={nub} disagreed with output buffer: unread data remained after "
+                            f"counted read (remaining NUB?={rem_nub_raw!r})"
+                        ),
+                    )
+
             if not raw.strip():
                 return _AbortReadbackResult(
                     raw_text="",

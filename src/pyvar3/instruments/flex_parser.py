@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntFlag
 from typing import Literal, Sequence
 
@@ -176,25 +176,114 @@ class ParsedToken:
         return describe_status_flags(self.status_flags, status_code=self.status_code)
 
 
+def source_dac_resolution_v(
+    abs_voltage_v: float,
+    *,
+    source_range_code: int = 0,
+) -> float:
+    """Return Keysight Table 4-6 DAC setting resolution (V) for ``abs_voltage_v``/range."""
+    range_floor_v = (
+        VOLTAGE_RANGE_FULLSCALE_V.get(abs(source_range_code), 0.0)
+        if source_range_code != 0
+        else 0.0
+    )
+    eff_fs = max(abs(float(abs_voltage_v)), range_floor_v)
+    for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
+        if eff_fs <= full_scale:
+            return res
+    return VOLTAGE_RESOLUTION_BY_FULLSCALE_V[-1][1]
+
+
+def fmt_voltage_half_ulp_v(abs_voltage_v: float, *, fmt: int = 21) -> float:
+    """Return half-ULP wire rounding bound for FLEX ASCII voltage output under ``fmt``."""
+    mag = abs(float(abs_voltage_v))
+    if mag == 0.0:
+        return 0.0
+    frac_digits = 5 if fmt in (1, 5) else 6
+    exp10 = math.floor(math.log10(mag))
+    return 0.5 * (10.0 ** (exp10 - frac_digits))
+
+
 def default_source_grid_tolerance_v(
     expected_values: Sequence[float],
     *,
     source_range_code: int = 0,
+    fmt: int = 21,
 ) -> float:
-    """Return physical source-coordinate tolerance from Keysight Table 4-6 DAC resolution."""
+    """Return physical source-coordinate tolerance from DAC quantization + FMT precision."""
     max_abs_v = max((abs(float(v)) for v in expected_values), default=0.0)
-    range_floor_v = (
-        VOLTAGE_RANGE_FULLSCALE_V.get(source_range_code, 0.0)
-        if source_range_code > 0
-        else 0.0
+    dac_res_v = source_dac_resolution_v(max_abs_v, source_range_code=source_range_code)
+    half_ulp = fmt_voltage_half_ulp_v(max_abs_v, fmt=fmt)
+    return 0.5 * dac_res_v + half_ulp
+
+
+def source_value_matches_expected_point(
+    actual_v: float,
+    expected_v: float,
+    *,
+    source_range_code: int = 0,
+    fmt: int = 21,
+    explicit_tolerance: float | None = None,
+) -> bool:
+    """Check whether returned source coordinate ``actual_v`` matches ``expected_v``."""
+    if explicit_tolerance is not None:
+        return abs(float(actual_v) - float(expected_v)) <= float(explicit_tolerance)
+    exp_f = float(expected_v)
+    act_f = float(actual_v)
+    res_v = source_dac_resolution_v(exp_f, source_range_code=source_range_code)
+    ulp_v = fmt_voltage_half_ulp_v(exp_f, fmt=fmt)
+    pt_tol = 0.5 * res_v + ulp_v + 1e-12
+    if abs(act_f - exp_f) <= pt_tol:
+        return True
+    lo_q = math.floor(exp_f / res_v + 1e-9) * res_v
+    hi_q = math.ceil(exp_f / res_v - 1e-9) * res_v
+    return (lo_q - ulp_v - 1e-12) <= act_f <= (hi_q + ulp_v + 1e-12)
+
+
+def check_source_grid_distinguishable(
+    expected_values: Sequence[float],
+    *,
+    source_range_code: int = 0,
+    fmt: int = 21,
+    sweep_mode: SweepMode = SweepMode.LINEAR_SINGLE,
+    steps: int | None = None,
+) -> list[str]:
+    """Return reasons if adjacent commanded sweep steps collapse under DAC/FMT quantization."""
+    n_pts = len(expected_values)
+    if n_pts < 2:
+        return []
+    leg_steps = (
+        steps
+        if steps is not None
+        else (n_pts // 2 if sweep_mode.is_double and n_pts % 2 == 0 else n_pts)
     )
-    eff_fs = max(max_abs_v, range_floor_v)
-    dac_res_v = VOLTAGE_RESOLUTION_BY_FULLSCALE_V[-1][1]
-    for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
-        if eff_fs <= full_scale:
-            dac_res_v = res
-            break
-    return max(2.0 * dac_res_v, 1e-4 * max_abs_v)
+    prec = 5 if fmt in (1, 5) else 6
+    issues: list[str] = []
+    for idx in range(n_pts - 1):
+        if sweep_mode.is_double and idx == leg_steps - 1:
+            continue
+        v0 = float(expected_values[idx])
+        v1 = float(expected_values[idx + 1])
+        d_exp = v1 - v0
+        if abs(d_exp) <= 1e-12:
+            continue
+        res0 = source_dac_resolution_v(v0, source_range_code=source_range_code)
+        res1 = source_dac_resolution_v(v1, source_range_code=source_range_code)
+        q0 = round(v0 / res0) * res0
+        q1 = round(v1 / res1) * res1
+        f0 = float(f"{q0:+.{prec}E}")
+        f1 = float(f"{q1:+.{prec}E}")
+        if d_exp > 0.0:
+            ok = (q1 > q0) and (f1 > f0)
+        else:
+            ok = (q1 < q0) and (f1 < f0)
+        if not ok:
+            issues.append(
+                f"Sweep steps {idx}->{idx + 1} ({v0:g} V -> {v1:g} V) cannot be distinguished "
+                f"under DAC resolution ({min(res0, res1):g}/{max(res0, res1):g} V, "
+                f"range={source_range_code}) and FMT {fmt} precision"
+            )
+    return issues
 
 
 @dataclass(frozen=True)
@@ -212,6 +301,7 @@ class ExpectedSweepSchema:
     timestamps_enabled: bool = False
     expected_source_values: tuple[float, ...] | None = None
     source_value_tolerance: float | None = None
+    source_range_code: int = 0
 
     def __post_init__(self) -> None:
         if self.fmt not in (1, 5, 11, 15, 21, 25):
@@ -253,6 +343,12 @@ class ExpectedSweepSchema:
                     f"source_value_tolerance must be finite >= 0, "
                     f"got {self.source_value_tolerance!r}"
                 )
+        if isinstance(self.source_range_code, bool) or not isinstance(
+            self.source_range_code, int
+        ):
+            raise ValueError(
+                f"source_range_code must be an integer, got {self.source_range_code!r}"
+            )
 
     @property
     def expected_points(self) -> int:
@@ -479,16 +575,27 @@ def parse_sweep_response(
     final_marker_seen = False
     source_grid_mismatch_seen = False
     source_grid_mismatch_count = 0
+    unverifiable_grid_resolution = False
     expected_source_vals = schema.expected_source_values
-    source_grid_tol = (
-        schema.source_value_tolerance
-        if schema.source_value_tolerance is not None
-        else (
-            default_source_grid_tolerance_v(expected_source_vals)
-            if expected_source_vals is not None
-            else 0.0
+    if (
+        schema.fmt_mode == 1
+        and expected_source_vals is not None
+        and schema.source_type == "V"
+    ):
+        unverifiable_reasons = check_source_grid_distinguishable(
+            expected_source_vals,
+            source_range_code=schema.source_range_code,
+            fmt=schema.fmt,
+            sweep_mode=schema.sweep_mode,
+            steps=schema.steps,
         )
-    )
+        if unverifiable_reasons:
+            unverifiable_grid_resolution = True
+            anomalies.extend(unverifiable_reasons[:5])
+            if len(unverifiable_reasons) > 5:
+                anomalies.append(
+                    f"... ({len(unverifiable_reasons)} total unresolvable source steps)"
+                )
 
     point_idx = 0
     while cursor < n_toks:
@@ -692,7 +799,21 @@ def parse_sweep_response(
         if source_tok is not None and source_valid and expected_source_vals is not None:
             if point_idx < len(expected_source_vals):
                 exp_val = expected_source_vals[point_idx]
-                if abs(source_tok.numeric_value - exp_val) > source_grid_tol:
+                if not source_value_matches_expected_point(
+                    source_tok.numeric_value,
+                    exp_val,
+                    source_range_code=schema.source_range_code,
+                    fmt=schema.fmt,
+                    explicit_tolerance=schema.source_value_tolerance,
+                ):
+                    dac_res = source_dac_resolution_v(
+                        exp_val, source_range_code=schema.source_range_code
+                    )
+                    pt_tol_desc = (
+                        f"tol={schema.source_value_tolerance:g}"
+                        if schema.source_value_tolerance is not None
+                        else f"dac_res={dac_res:g}"
+                    )
                     source_matches_expected = False
                     source_grid_mismatch_seen = True
                     source_grid_mismatch_count += 1
@@ -700,7 +821,7 @@ def parse_sweep_response(
                         anomalies.append(
                             f"Point {point_idx}: returned source coordinate "
                             f"{source_tok.numeric_value:g} disagrees with expected "
-                            f"{exp_val:g} (tol={source_grid_tol:g})"
+                            f"{exp_val:g} ({pt_tol_desc})"
                         )
             else:
                 source_matches_expected = False
@@ -739,6 +860,34 @@ def parse_sweep_response(
                 )
             break
 
+    # Enforce strict monotonic branch progression on distinct commanded steps.
+    if expected_source_vals is not None and len(points) >= 2:
+        for idx in range(min(len(points), len(expected_source_vals)) - 1):
+            if schema.sweep_mode.is_double and idx == schema.steps - 1:
+                continue
+            sv0 = points[idx].source_value
+            sv1 = points[idx + 1].source_value
+            if sv0 is None or sv1 is None:
+                continue
+            d_exp = expected_source_vals[idx + 1] - expected_source_vals[idx]
+            d_act = sv1 - sv0
+            if (d_exp > 1e-12 and not (d_act > 0.0)) or (
+                d_exp < -1e-12 and not (d_act < 0.0)
+            ):
+                source_grid_mismatch_seen = True
+                source_grid_mismatch_count += 1
+                if source_grid_mismatch_count <= 10:
+                    direction = "increasing" if d_exp > 0.0 else "decreasing"
+                    anomalies.append(
+                        f"Point {idx + 1}: non-monotonic or flat source coordinate "
+                        f"{sv1:g} after {sv0:g} (expected strictly {direction})"
+                    )
+                points[idx + 1] = replace(
+                    points[idx + 1],
+                    is_complete=False,
+                    source_matches_expected=False,
+                )
+
     if source_grid_mismatch_count > 10:
         anomalies.append(
             f"... ({source_grid_mismatch_count} total source coordinate mismatches)"
@@ -763,6 +912,8 @@ def parse_sweep_response(
         anomalies.append("Sweep ended without final 'E' source boundary marker")
     elif source_grid_mismatch_seen:
         incomplete_reason = "source_grid_mismatch"
+    elif unverifiable_grid_resolution:
+        incomplete_reason = "unverifiable_source_grid_resolution"
     elif anomalies:
         incomplete_reason = "protocol_anomaly"
     elif not all(p.is_complete for p in points):

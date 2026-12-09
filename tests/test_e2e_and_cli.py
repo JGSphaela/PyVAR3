@@ -186,7 +186,7 @@ def test_read_only_probe_never_emits_energizing_or_reset_commands(tmp_path):
     assert not any(c.upper().startswith(forbidden) for c in all_tx)
 
 
-def test_cli_hil_resistor_capture_golden_and_recover(tmp_path):
+def test_cli_hil_resistor_capture_golden_and_recover(tmp_path, capsys):
     hil_dir = tmp_path / "hil"
     # Refuses without --confirm-sacrificial-load!
     assert (
@@ -266,12 +266,29 @@ def test_cli_hil_resistor_capture_golden_and_recover(tmp_path):
     assert "compliance_auto_abort" in idx["cases"]
     assert idx["cases"]["compliance_auto_abort"]["aborted"] is True
 
-    # Recover command works on one of the captured runs.
-    raw_run = next(p for p in hil_dir.iterdir() if p.is_dir())
+    # Recover command works on one of the captured runs and flags tampered/unverified archives.
+    raw_run = Path(report["checks"]["fmt_21_sweep"]["run_dir"])
     assert (
         cli_main(["recover", str(raw_run), "--export-csv", str(tmp_path / "recovered.csv")]) == 0
     )
     assert (tmp_path / "recovered.csv").is_file()
+
+    # Tampered terminal status -> CLI recover reports UNVERIFIED, status_verified=False, exit 2.
+    bad_status_path = raw_run / "status.json"
+    bad_status = json.loads(bad_status_path.read_text(encoding="utf-8"))
+    bad_status["state"] = "COMPLETED"
+    bad_status["shutdown_report"]["confirmed_safe"] = False
+    bad_status_path.write_text(json.dumps(bad_status, indent=2), encoding="utf-8")
+    assert (
+        cli_main(["recover", str(raw_run), "--export-csv", str(tmp_path / "recovered_unv.csv")])
+        == 2
+    )
+    out_txt = capsys.readouterr().out
+    rec_cli = json.loads(out_txt[out_txt.rfind("{") :])
+    assert rec_cli["state"] == "UNVERIFIED"
+    assert rec_cli["status_verified"] is False
+    assert rec_cli["unverified_status_state"] == "COMPLETED"
+    assert rec_cli["is_clean"] is False
 
 
 def test_hil_resistor_fails_on_open_return_lead_and_cli_latch_recovery(tmp_path):
@@ -1859,3 +1876,116 @@ def test_resistor_hil_rejects_gross_zero_voltage_current_and_tolerates_noise_flo
         assert chk["max_zero_voltage_return_current_a"] == pytest.approx(5e-9)
         assert chk["zero_voltage_within_tolerance"] is True
         assert chk["within_tolerance"] is True
+
+
+def test_resistor_hil_rejects_unclamped_compliance_and_spoofed_low_nub(tmp_path):
+    # 1. Unclamped 500 uA compliance curve (against 125 uA tight clamp) with bogus 0 V
+    #    compliance flag MUST fail compliance_flag_check and overall_pass.
+    comp_idx = {"n": 0}
+
+    def _unclamped_comp_factory(_res, _to):
+        idx = comp_idx["n"]
+        comp_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _fake_unclamped_comp_read() -> str:
+            payload = orig_read()
+            if idx == 2 and "WDv" in payload:
+                # Replace 6-point tight compliance curve with unclamped ohmic currents up to 500 uA
+                # and set bogus compliance bit 8 on 0.0 V only.
+                voltages = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5)
+
+                # Normalize 2-digit exponents explicitly for strict FLEX 13-char mantissa/exponent.
+                def _fmt13(val: float) -> str:
+                    m, e = f"{val:+.6E}".split("E")
+                    return f"{m}E{e[0]}{int(e[1:]):02d}"
+
+                fixed_tokens: list[str] = []
+                for step_i, v_val in enumerate(voltages):
+                    i_val = v_val / 1000.0
+                    st = "008" if step_i == 0 else "000"
+                    boundary = "E" if step_i == len(voltages) - 1 else "W"
+                    fixed_tokens.append(f"{st}DI{_fmt13(i_val)}")
+                    fixed_tokens.append(f"{st}EI{_fmt13(-i_val)}")
+                    fixed_tokens.append(f"  {boundary}Dv{_fmt13(v_val)}")
+                return ",".join(fixed_tokens) + "\r\n"
+            return payload
+
+        tr.read = _fake_unclamped_comp_read  # type: ignore[method-assign]
+        return tr
+
+    unclamped_rep = run_resistor_hil(
+        "MOCK::HIL_UNCLAMPED_COMP",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_unclamped_comp",
+        transport_factory=_unclamped_comp_factory,
+    )
+    assert unclamped_rep["overall_pass"] is False
+    cchk = unclamped_rep["checks"]["compliance_flag_check"]
+    assert cchk["compliance_points_detected"] == 1
+    assert cchk["expected_clamped_points"] == 4
+    assert cchk["clamped_points_verified"] == 0
+    assert cchk["zero_v_compliance_clean"] is False
+    assert cchk["clamp_current_within_tolerance"] is False
+    assert cchk["passed"] is False
+
+    # 2. Ignored AB on abort check completing 101 pts (303 tokens) with spoofed NUB? = 300
+    #    MUST detect unread tail before BC and fail readback_ok + interrupted + overall_pass.
+    nub_idx = {"n": 0}
+
+    def _spoofed_nub_factory(_res, _to):
+        idx = nub_idx["n"]
+        nub_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.002 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(
+            emu,
+            faults=FaultInjectionConfig(ignore_abort_write=(idx == 3)),
+        )
+        orig_query = tr.query
+        first_nub_spoofed = {"done": False}
+
+        def _spoof_nub_query(cmd: str) -> str:
+            resp = orig_query(cmd)
+            if (
+                idx == 3
+                and cmd.strip().upper() == "NUB?"
+                and not first_nub_spoofed["done"]
+                and resp.strip() == "303"
+            ):
+                first_nub_spoofed["done"] = True
+                return "300\r\n"
+            return resp
+
+        tr.query = _spoof_nub_query  # type: ignore[method-assign]
+        return tr
+
+    spoof_rep = run_resistor_hil(
+        "MOCK::HIL_SPOOF_NUB",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_spoof_nub",
+        transport_factory=_spoofed_nub_factory,
+    )
+    assert spoof_rep["overall_pass"] is False
+    achk = spoof_rep["checks"]["active_abort_check"]
+    assert achk["readback_ok"] is False
+    assert "unread data remained" in str(achk["readback_error"])
+    assert achk["interrupted_by_ab_or_dcl"] is False
+    assert achk["passed"] is False

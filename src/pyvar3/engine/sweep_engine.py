@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -79,10 +80,17 @@ def _validate_inventory_match(
         )
 
 
-class _NonTerminalTaskRunner:
+class _SerialTaskRunner:
     """Single-worker serial executor keeping the VISA thread responsive to cancellation."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        base_ctx: contextvars.Context | None = None,
+    ) -> None:
+        self._name = name
+        self._base_ctx = base_ctx
         self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
         self._thread: threading.Thread | None = None
 
@@ -91,7 +99,7 @@ class _NonTerminalTaskRunner:
             return
         self._thread = threading.Thread(
             target=self._worker_loop,
-            name="pyvar3-nonterminal-worker",
+            name=self._name,
             daemon=True,
         )
         self._thread.start()
@@ -102,6 +110,32 @@ class _NonTerminalTaskRunner:
             if job is None:
                 return
             job()
+
+    def _submit(self, fn: Callable[[], Any]) -> tuple[threading.Event, list[Any]]:
+        self._ensure_started()
+        done = threading.Event()
+        outcome: list[Any] = [None, None]
+        ctx = self._base_ctx
+
+        def _job() -> None:
+            try:
+                outcome[0] = ctx.run(fn) if ctx is not None else fn()
+            except BaseException as exc:
+                outcome[1] = exc
+            finally:
+                done.set()
+
+        self._queue.put(_job)
+        return done, outcome
+
+    def run_sync(self, fn: Callable[[], Any]) -> Any:
+        """Run ``fn`` on the serial worker and return its result on completion."""
+        done, outcome = self._submit(fn)
+        while not done.wait(timeout=0.025):
+            pass
+        if outcome[1] is not None:
+            raise outcome[1]
+        return outcome[0]
 
     def run_cancellable(
         self,
@@ -115,10 +149,11 @@ class _NonTerminalTaskRunner:
         wake = threading.Event()
         done = threading.Event()
         outcome: list[Any] = [None, None]
+        ctx = self._base_ctx
 
         def _job() -> None:
             try:
-                outcome[0] = fn()
+                outcome[0] = ctx.run(fn) if ctx is not None else fn()
             except BaseException as exc:
                 outcome[1] = exc
             finally:
@@ -126,21 +161,20 @@ class _NonTerminalTaskRunner:
                 wake.set()
 
         self._queue.put(_job)
-        unsubscribe = token.add_listener(wake.set)
+        unsubscribe = token._register_wake_event(wake)
         cancel_handled = False
         try:
             while True:
                 wake.clear()
                 if not cancel_handled and token.mode != CancelMode.NONE:
                     cancel_handled = True
-                    try:
-                        on_cancel()
-                    finally:
-                        done.wait()
+                    on_cancel()
+                    while not done.wait(timeout=0.025):
+                        pass
                     break
                 if done.is_set():
                     break
-                wake.wait()
+                wake.wait(timeout=0.025)
         finally:
             unsubscribe()
 
@@ -153,6 +187,201 @@ class _NonTerminalTaskRunner:
             self._queue.put(None)
             self._thread.join()
             self._thread = None
+
+
+def _wait_event_cancellable(
+    done: threading.Event,
+    wake: threading.Event,
+    token: CancellationToken,
+    *,
+    on_cancel: Callable[[], None],
+) -> None:
+    """Wait reactively on ``done`` while running ``on_cancel`` before waiting on abort."""
+    if done.is_set():
+        return
+    unsubscribe = token._register_wake_event(wake)
+    cancel_handled = False
+    try:
+        while True:
+            wake.clear()
+            if not cancel_handled and token.mode != CancelMode.NONE:
+                cancel_handled = True
+                on_cancel()
+                while not done.wait(timeout=0.025):
+                    pass
+                break
+            if done.is_set():
+                break
+            wake.wait(timeout=0.025)
+    finally:
+        unsubscribe()
+
+
+class SweepCallbackQueue:
+    """Thread-safe queue marshaling SweepEngine callbacks back to an affine consumer thread.
+
+    ``SweepEngine.run()`` invokes ``on_chunk`` and ``on_progress`` serially on a dedicated
+    worker thread (preserving caller ``contextvars``) so a slow or blocked observer never
+    stalls electrical abort or verified shutdown. Thread-affine clients (such as SQLite
+    connections or UI event loops) can pass ``emit_chunk`` / ``emit_progress`` directly or
+    run the sweep via ``run_on_worker()`` to process every notification on the owning thread.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def emit_chunk(self, chunk: SweepChunk) -> None:
+        """Enqueue a ``SweepChunk`` notification without blocking the caller."""
+        self._queue.put(("chunk", chunk))
+
+    def emit_progress(self, completed: int, total: int, elapsed_s: float) -> None:
+        """Enqueue a progress update without blocking the caller."""
+        self._queue.put(("progress", (completed, total, elapsed_s)))
+
+    def emit_xe_in_flight(self) -> None:
+        """Enqueue an ``XE`` in-flight notification without blocking the caller."""
+        self._queue.put(("xe_in_flight", None))
+
+    @staticmethod
+    def _dispatch_item(
+        kind: str,
+        payload: Any,
+        *,
+        on_chunk: Callable[[SweepChunk], None] | None,
+        on_progress: Callable[[int, int, float], None] | None,
+        on_xe_in_flight: Callable[[], None] | None,
+        observer_errors: list[str] | None,
+    ) -> None:
+        try:
+            if kind == "chunk" and on_chunk is not None:
+                on_chunk(payload)
+            elif kind == "progress" and on_progress is not None:
+                completed, total, elapsed_s = payload
+                on_progress(completed, total, elapsed_s)
+            elif kind == "xe_in_flight" and on_xe_in_flight is not None:
+                on_xe_in_flight()
+        except Exception as exc:
+            if kind == "chunk":
+                c_id = getattr(payload, "chunk_id", "?")
+                msg = f"on_chunk error (chunk {c_id}): {exc}"
+            else:
+                msg = f"on_{kind} error: {exc}"
+            if observer_errors is not None:
+                observer_errors.append(msg)
+            logger.exception("Queued callback observer on_%s failed", kind)
+
+    def drain(
+        self,
+        *,
+        on_chunk: Callable[[SweepChunk], None] | None = None,
+        on_progress: Callable[[int, int, float], None] | None = None,
+        on_xe_in_flight: Callable[[], None] | None = None,
+        observer_errors: list[str] | None = None,
+    ) -> int:
+        """Dispatch all currently queued notifications synchronously on the calling thread."""
+        processed = 0
+        while True:
+            try:
+                kind, payload = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            self._dispatch_item(
+                kind,
+                payload,
+                on_chunk=on_chunk,
+                on_progress=on_progress,
+                on_xe_in_flight=on_xe_in_flight,
+                observer_errors=observer_errors,
+            )
+        return processed
+
+    def run_on_worker(
+        self,
+        engine: SweepEngine,
+        plan: ExperimentPlan,
+        out_dir: str | Path,
+        *,
+        cancel_token: CancellationToken | None = None,
+        on_chunk: Callable[[SweepChunk], None] | None = None,
+        on_progress: Callable[[int, int, float], None] | None = None,
+        on_xe_in_flight: Callable[[], None] | None = None,
+        **run_kwargs: Any,
+    ) -> RunResult:
+        """Execute ``engine.run()`` on a dedicated VISA worker and run callbacks here."""
+        if engine.backend.session.is_open:
+            raise ValueError(
+                "SweepCallbackQueue.run_on_worker requires an unconnected backend so "
+                "the VISA worker exclusively owns the session"
+            )
+        token = cancel_token or CancellationToken()
+        caller_ctx = contextvars.copy_context()
+        local_observer_errors: list[str] = []
+
+        def _visa_worker() -> None:
+            res: RunResult | None = None
+            exc: BaseException | None = None
+            try:
+                res = engine.run(
+                    plan,
+                    out_dir,
+                    cancel_token=token,
+                    on_chunk=(self.emit_chunk if on_chunk is not None else None),
+                    on_progress=(self.emit_progress if on_progress is not None else None),
+                    on_xe_in_flight=(
+                        self.emit_xe_in_flight if on_xe_in_flight is not None else None
+                    ),
+                    **run_kwargs,
+                )
+            except BaseException as worker_exc:
+                exc = worker_exc
+            finally:
+                self._queue.put(("_done", (res, exc)))
+
+        worker = threading.Thread(
+            target=lambda: caller_ctx.run(_visa_worker),
+            name="pyvar3-visa-worker",
+            daemon=True,
+        )
+        worker.start()
+
+        done_result: tuple[RunResult | None, BaseException | None] | None = None
+        try:
+            while True:
+                while True:
+                    try:
+                        kind, payload = self._queue.get(timeout=0.025)
+                        break
+                    except queue.Empty:
+                        continue
+                if kind == "_done":
+                    done_result = payload
+                    break
+                self._dispatch_item(
+                    kind,
+                    payload,
+                    on_chunk=on_chunk,
+                    on_progress=on_progress,
+                    on_xe_in_flight=on_xe_in_flight,
+                    observer_errors=local_observer_errors,
+                )
+        except KeyboardInterrupt:
+            token.request_active_abort("KeyboardInterrupt")
+            worker.join()
+            raise
+
+        worker.join()
+        assert done_result is not None
+        res, exc = done_result
+        if exc is not None:
+            raise exc
+        assert res is not None
+        if local_observer_errors:
+            return replace(
+                res,
+                observer_errors=res.observer_errors + tuple(local_observer_errors),
+            )
+        return res
 
 
 class SweepEngine:
@@ -175,7 +404,14 @@ class SweepEngine:
         on_xe_in_flight: Callable[[], None] | None = None,
         reset_instrument: bool = True,
     ) -> RunResult:
-        """Compile, validate, execute, stream to RunStore, and verify safe shutdown."""
+        """Compile, validate, execute, stream to RunStore, and verify safe shutdown.
+
+        Note: ``on_chunk`` and ``on_progress`` callbacks are always dispatched serially on a
+        single dedicated worker thread (preserving caller ``contextvars`` across all curves),
+        and ``on_xe_in_flight`` runs on a background thread so a blocked callback never stalls
+        electrical abort or shutdown. Thread-affine clients (SQLite, UI event loops) should use
+        :class:`SweepCallbackQueue` to marshal notifications to their owning thread.
+        """
         self.backend.safety_latch.assert_can_energize()
         token = cancel_token or CancellationToken()
 
@@ -222,7 +458,14 @@ class SweepEngine:
             run_t0 = time.monotonic()
             _max_shutdown_attempts = 2
             shutdown_attempts = 0
-            non_terminal_runner = _NonTerminalTaskRunner()
+            caller_ctx = contextvars.copy_context()
+            store_runner = _SerialTaskRunner("pyvar3-store-worker")
+            callback_runner = _SerialTaskRunner(
+                "pyvar3-callback-worker", base_ctx=caller_ctx
+            )
+            in_flight_hooks: list[
+                tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
+            ] = []
 
             def _attempt_verified_shutdown(
                 sd_reason: str,
@@ -347,16 +590,47 @@ class SweepEngine:
                                         cancel_token=token,
                                         on_xe_in_flight=on_xe_in_flight,
                                     )
+                                    curve_hooks = self.backend.consume_pending_in_flight_hooks()
+                                    in_flight_hooks.extend(curve_hooks)
                                     done_monotonic = time.monotonic() - run_t0
                                     done_utc = datetime.now(timezone.utc).isoformat()
+
+                                    def _handle_mid_step_cancel() -> None:
+                                        nonlocal aborted_flag, abort_mode
+                                        nonlocal acquisition_terminal, shutdown_report
+                                        if (
+                                            not acquisition_terminal
+                                            and token.mode != CancelMode.NONE
+                                        ):
+                                            aborted_flag = True
+                                            abort_mode = token.mode.value
+                                            acquisition_terminal = True
+                                            if self.backend.outputs_may_be_energized or (
+                                                shutdown_report is not None
+                                                and not shutdown_report.confirmed_safe
+                                            ):
+                                                shutdown_report = _ensure_verified_shutdown("abort")
 
                                     is_user_abort = outcome.aborted_by_user
                                     is_auto_or_incomplete = (
                                         outcome.auto_aborted_by_instrument
                                         or not outcome.parsed.is_complete
                                     )
-                                    is_cancel_pending = token.mode != CancelMode.NONE
                                     is_final_curve = curve_pos == total_curves - 1
+                                    acquisition_terminal = (
+                                        is_user_abort or is_auto_or_incomplete or is_final_curve
+                                    )
+
+                                    if not acquisition_terminal:
+                                        for _h_th, h_done, h_wake, _h_exc in curve_hooks:
+                                            _wait_event_cancellable(
+                                                h_done,
+                                                h_wake,
+                                                token,
+                                                on_cancel=_handle_mid_step_cancel,
+                                            )
+
+                                    is_cancel_pending = token.mode != CancelMode.NONE
 
                                     if is_user_abort:
                                         aborted_flag = True
@@ -406,22 +680,6 @@ class SweepEngine:
                                             "abort" if aborted_flag else "normal_completion"
                                         )
 
-                                    def _handle_mid_step_cancel() -> None:
-                                        nonlocal aborted_flag, abort_mode
-                                        nonlocal acquisition_terminal, shutdown_report
-                                        if (
-                                            not acquisition_terminal
-                                            and token.mode != CancelMode.NONE
-                                        ):
-                                            aborted_flag = True
-                                            abort_mode = token.mode.value
-                                            acquisition_terminal = True
-                                            if self.backend.outputs_may_be_energized or (
-                                                shutdown_report is not None
-                                                and not shutdown_report.confirmed_safe
-                                            ):
-                                                shutdown_report = _ensure_verified_shutdown("abort")
-
                                     df = build_chunk_dataframe(
                                         curve.curve_index,
                                         curve,
@@ -449,11 +707,8 @@ class SweepEngine:
                                             and not shutdown_report.confirmed_safe
                                         )
                                         if not commit_protected:
-                                            if (
-                                                not acquisition_terminal
-                                                and cancel_token is not None
-                                            ):
-                                                receipt = non_terminal_runner.run_cancellable(
+                                            if not acquisition_terminal:
+                                                receipt = store_runner.run_cancellable(
                                                     lambda ch=chunk: store.commit_chunk(ch),
                                                     token,
                                                     on_cancel=_handle_mid_step_cancel,
@@ -515,14 +770,14 @@ class SweepEngine:
                                                     c_idx,
                                                 )
 
-                                        if not acquisition_terminal and cancel_token is not None:
-                                            non_terminal_runner.run_cancellable(
+                                        if not acquisition_terminal:
+                                            callback_runner.run_cancellable(
                                                 _invoke_on_chunk,
                                                 token,
                                                 on_cancel=_handle_mid_step_cancel,
                                             )
                                         else:
-                                            _invoke_on_chunk()
+                                            callback_runner.run_sync(_invoke_on_chunk)
 
                                     _handle_mid_step_cancel()
 
@@ -554,14 +809,14 @@ class SweepEngine:
                                                 )
                                                 logger.exception("Observer on_progress failed")
 
-                                        if not acquisition_terminal and cancel_token is not None:
-                                            non_terminal_runner.run_cancellable(
+                                        if not acquisition_terminal:
+                                            callback_runner.run_cancellable(
                                                 _invoke_on_progress,
                                                 token,
                                                 on_cancel=_handle_mid_step_cancel,
                                             )
                                         else:
-                                            _invoke_on_progress()
+                                            callback_runner.run_sync(_invoke_on_progress)
 
                                     _handle_mid_step_cancel()
 
@@ -578,9 +833,9 @@ class SweepEngine:
                         "SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc
                     )
             finally:
-                non_terminal_runner.close()
+                in_flight_hooks.extend(self.backend.consume_pending_in_flight_hooks())
 
-            # ALWAYS perform verified safe shutdown when outputs may have been energized,
+            # ALWAYS perform verified safe shutdown FIRST (before joining any background worker),
             # WITHOUT gating on persistent latch disk reads first.
             reason = (
                 "exception"
@@ -687,6 +942,14 @@ class SweepEngine:
                 shutdown_report = _ensure_verified_shutdown(reason)
 
             close_errors = tuple(self.backend.close())
+
+            # Outputs are now confirmed safe / VISA closed; join background workers before finalize.
+            store_runner.close()
+            callback_runner.close()
+            for h_thread, _h_done, _h_wake, h_exc in in_flight_hooks:
+                h_thread.join()
+                for hook_err in h_exc:
+                    observer_errors.append(f"on_xe_in_flight error: {hook_err}")
 
             if primary_exc is not None:
                 req_state = "FAILED"

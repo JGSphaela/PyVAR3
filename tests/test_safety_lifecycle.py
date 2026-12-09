@@ -1,8 +1,11 @@
 """Fault-injection and safety lifecycle tests (Issues #5 & #12)."""
 
+import _thread
+import contextvars
 import errno
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -14,7 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pyvar3.cli import main as cli_main
-from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
 from pyvar3.exceptions import (
     CommunicationLostError,
     InstrumentError,
@@ -41,6 +44,7 @@ from pyvar3.instruments.capabilities import (
     ADCType,
     InstrumentFamily,
     SMUModuleType,
+    SMUSlotCapability,
     build_slot_capability,
     default_b1500_inventory,
     default_lab_e5270b_inventory,
@@ -478,7 +482,7 @@ def test_pre_energize_marker_survives_subprocess_hard_exit_and_fails_closed(tmp_
     child_code = """
 import os, sys
 from pathlib import Path
-from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
 from pyvar3.experiment.plan import (
     AcquisitionSettings, ConstantBias, ExperimentPlan, InnerSweepAxis,
     ProtectionPolicy, TerminalMapping,
@@ -3718,6 +3722,84 @@ def test_manual_inventory_fallback_validates_frame_slot_bounds_and_module_family
             family=InstrumentFamily.E5270B,
         )
 
+    # Direct SDK SMUSlotCapability construction (without build_slot_capability or slot_span)
+    # MUST still derive dual-slot spans and reject physical slot collisions / illegal channels.
+    canon_5280 = build_slot_capability(4, SMUModuleType.E5280B, revision="0")
+    sdk_5280 = SMUSlotCapability(
+        slot=4,
+        module_type=SMUModuleType.E5280B,
+        revision="0",
+        max_voltage_v=canon_5280.max_voltage_v,
+        max_power_w=canon_5280.max_power_w,
+        valid_v_source_ranges=canon_5280.valid_v_source_ranges,
+        valid_v_meas_ranges=canon_5280.valid_v_meas_ranges,
+        valid_i_source_ranges=canon_5280.valid_i_source_ranges,
+        valid_i_meas_ranges=canon_5280.valid_i_meas_ranges,
+    )
+    assert sdk_5280.slot_span == 2
+    assert sdk_5280.occupied_slots == (3, 4)
+
+    sdk_overlap_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots={3: build_slot_capability(3, SMUModuleType.E5287A), 4: sdk_5280},
+        verified_via_discovery=False,
+    )
+    with pytest.raises(PlanValidationError, match="Physical slot 3 overlap"):
+        PlanCompiler.compile(overlap_plan, sdk_overlap_inv)
+
+    b_sdk, _ = _no_unt_backend(InstrumentFamily.E5270B, "E5270B", "MOCK::MANUAL_5270_SDK")
+    b_sdk.connect()
+    try:
+        with pytest.raises(ValueError, match="Physical slot 3 overlap"):
+            b_sdk.discover_inventory(
+                manual_slots={3: build_slot_capability(3, SMUModuleType.E5287A), 4: sdk_5280}
+            )
+    finally:
+        b_sdk.close()
+
+    with pytest.raises(ValueError, match="slot_span=2"):
+        SMUSlotCapability(
+            slot=4,
+            module_type=SMUModuleType.E5280B,
+            revision="0",
+            max_voltage_v=200.0,
+            max_power_w=20.0,
+            valid_v_source_ranges=canon_5280.valid_v_source_ranges,
+            valid_v_meas_ranges=canon_5280.valid_v_meas_ranges,
+            valid_i_source_ranges=canon_5280.valid_i_source_ranges,
+            valid_i_meas_ranges=canon_5280.valid_i_meas_ranges,
+            slot_span=1,
+        )
+    for bad_e5280_slot in (1, 5):
+        with pytest.raises(ValueError, match="E5280B occupies 2 slots"):
+            SMUSlotCapability(
+                slot=bad_e5280_slot,
+                module_type=SMUModuleType.E5280B,
+                revision="0",
+                max_voltage_v=200.0,
+                max_power_w=20.0,
+                valid_v_source_ranges=canon_5280.valid_v_source_ranges,
+                valid_v_meas_ranges=canon_5280.valid_v_meas_ranges,
+                valid_i_source_ranges=canon_5280.valid_i_source_ranges,
+                valid_i_meas_ranges=canon_5280.valid_i_meas_ranges,
+            )
+    with pytest.raises(ValueError, match="B1510A occupies 2 slots"):
+        SMUSlotCapability(
+            slot=10,
+            module_type=SMUModuleType.B1510A,
+            revision="0",
+            max_voltage_v=200.0,
+            max_power_w=20.0,
+            valid_v_source_ranges=canon_5280.valid_v_source_ranges,
+            valid_v_meas_ranges=canon_5280.valid_v_meas_ranges,
+            valid_i_source_ranges=canon_5280.valid_i_source_ranges,
+            valid_i_meas_ranges=canon_5280.valid_i_meas_ranges,
+        )
+
     adj_plan = ExperimentPlan(
         name="adjacent_e5280b_4_and_5",
         instrument_family=InstrumentFamily.E5270B,
@@ -3910,3 +3992,511 @@ def test_active_abort_shuts_down_before_blocked_nonterminal_commit_and_observers
                 ("on_chunk", set(), "LOP00,00,00,00,00,00,00,00", 0.0),
                 ("on_progress", set(), "LOP00,00,00,00,00,00,00,00", 0.0),
             ]
+
+
+def test_active_abort_interrupts_and_shuts_down_before_blocked_on_xe_in_flight_releases(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.02,
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::BLOCKED_IN_FLIGHT", transport_factory=lambda _r, _t: tr)
+    plan = ExperimentPlan(
+        name="blocked_in_flight_abort",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=31, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.1, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    tok = CancellationToken()
+    entered = threading.Event()
+    release = threading.Event()
+    exc_holder: list[BaseException] = []
+
+    def _blocked_hook() -> None:
+        entered.set()
+        assert release.wait(timeout=5.0)
+
+    def _runner() -> None:
+        try:
+            SweepEngine(backend).run(
+                plan,
+                tmp_path / "blocked_in_flight",
+                cancel_token=tok,
+                on_xe_in_flight=_blocked_hook,
+            )
+        except BaseException as exc:
+            exc_holder.append(exc)
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    try:
+        assert entered.wait(timeout=3.0), f"Never entered on_xe_in_flight; exc={exc_holder}"
+        assert emu.executing_xe is True
+        assert emu.enabled_channels == {4, 5}
+        assert emu.forced_voltages.get(5) == pytest.approx(0.1)
+
+        tok.request_active_abort("Abort while on_xe_in_flight is blocked")
+
+        # Both AB interrupt and verified electrical shutdown MUST complete BEFORE hook releases.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cmds = [cmd.strip().upper() for op, cmd in list(tr.history) if op == "WRITE"]
+            if (
+                emu.executing_xe is False
+                and emu.enabled_channels == set()
+                and emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+                and emu.forced_voltages.get(5, 0.0) == 0.0
+                and {"AB", "IN", "CL", "CM 0"}.issubset(cmds)
+            ):
+                break
+            time.sleep(0.01)
+
+        cmds = [cmd.strip().upper() for op, cmd in list(tr.history) if op == "WRITE"]
+        assert release.is_set() is False
+        assert emu.executing_xe is False
+        assert emu.enabled_channels == set()
+        assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert emu.forced_voltages.get(5, 0.0) == 0.0
+        assert {"AB", "IN", "CL", "CM 0"}.issubset(cmds)
+    finally:
+        release.set()
+        th.join(timeout=5.0)
+
+    assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)
+    assert exc_holder[0].sweep_interrupted is True
+    assert exc_holder[0].shutdown_report is not None
+    assert exc_holder[0].shutdown_report.confirmed_safe is True
+
+
+def test_sigint_bridge_never_deadlocks_while_token_lock_held_and_handles_two_interrupts(tmp_path):
+    child_code = """
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancelMode, CancellationToken, SigintCancellationBridge
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+out_dir = Path(sys.argv[1])
+
+# 1. SIGINT delivered while main thread holds CancellationToken._lock MUST NOT deadlock.
+tok1 = CancellationToken()
+with SigintCancellationBridge(tok1, stream=sys.stderr):
+    sent = threading.Event()
+
+    def _raise_under_lock():
+        time.sleep(0.04)
+        signal.raise_signal(signal.SIGINT)
+        sent.set()
+
+    th1 = threading.Thread(target=_raise_under_lock, daemon=True)
+    with tok1._lock:
+        th1.start()
+        assert sent.wait(timeout=3.0), "signal raise stalled"
+        time.sleep(0.04)
+    th1.join(timeout=3.0)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and tok1.mode == CancelMode.NONE:
+        time.sleep(0.005)
+    assert tok1.mode == CancelMode.STOP_AFTER_CURVE, f"Unexpected mode: {tok1.mode}"
+
+# 2. First + second SIGINT while polling an active sweep escalates STOP_AFTER_CURVE -> ACTIVE_ABORT.
+plan = ExperimentPlan(
+    name="sigint_two_stage",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.5, steps=31, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.1, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.03,
+)
+tr = MockVisaTransport(emu)
+backend = E5270BBackend("MOCK::SIGINT_SUB", transport_factory=lambda _r, _t: tr)
+tok2 = CancellationToken()
+in_flight = threading.Event()
+th2 = None
+
+def _send_two_sigints():
+    assert in_flight.wait(timeout=3.0)
+    signal.raise_signal(signal.SIGINT)
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok2.mode != CancelMode.STOP_AFTER_CURVE:
+        time.sleep(0.005)
+    assert tok2.mode == CancelMode.STOP_AFTER_CURVE
+    signal.raise_signal(signal.SIGINT)
+
+with SigintCancellationBridge(tok2, stream=sys.stderr):
+    th2 = threading.Thread(target=_send_two_sigints, daemon=True)
+    th2.start()
+    try:
+        SweepEngine(backend).run(
+            plan,
+            out_dir,
+            cancel_token=tok2,
+            on_xe_in_flight=in_flight.set,
+        )
+        raise AssertionError("Expected MeasurementAbortedError")
+    except MeasurementAbortedError as exc:
+        assert exc.mode == CancelMode.ACTIVE_ABORT.value
+        assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe is True
+        assert emu.enabled_channels == set()
+    finally:
+        th2.join(timeout=3.0)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "sigint_sub")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+    assert "stopping gracefully after current curve" in proc.stderr
+    assert "triggering immediate active abort!" in proc.stderr
+
+
+def test_library_keyboard_interrupt_shuts_down_before_joining_blocked_worker(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::LIB_KBD_INT", transport_factory=lambda _r, _t: tr)
+    plan_2curve = ExperimentPlan(
+        name="kbd_int_nonterminal_worker",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    tok = CancellationToken()
+    cb_entered = threading.Event()
+    cb_release = threading.Event()
+    shutdown_checked = threading.Event()
+    caught_exc: list[BaseException] = []
+
+    def _blocking_progress(_cur: int, _tot: int, _el: float) -> None:
+        cb_entered.set()
+        assert cb_release.wait(timeout=5.0)
+
+    def _interrupt_and_verify_main() -> None:
+        assert cb_entered.wait(timeout=5.0)
+        assert emu.enabled_channels == {4, 5}
+        assert emu.forced_voltages.get(5) == pytest.approx(0.1)
+        _thread.interrupt_main()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cmds = [cmd.strip().upper() for op, cmd in list(tr.history) if op == "WRITE"]
+            if (
+                emu.enabled_channels == set()
+                and emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+                and emu.forced_voltages.get(5, 0.0) == 0.0
+                and "CL" in cmds
+            ):
+                break
+            time.sleep(0.01)
+
+        assert cb_release.is_set() is False
+        assert emu.enabled_channels == set()
+        assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert emu.forced_voltages.get(5, 0.0) == 0.0
+        shutdown_checked.set()
+        cb_release.set()
+
+    helper = threading.Thread(target=_interrupt_and_verify_main, daemon=True)
+    helper.start()
+    try:
+        SweepEngine(backend).run(
+            plan_2curve,
+            tmp_path / "lib_kbd_int",
+            cancel_token=tok,
+            on_progress=_blocking_progress,
+        )
+    except KeyboardInterrupt as exc:
+        caught_exc.append(exc)
+    finally:
+        cb_release.set()
+        helper.join(timeout=5.0)
+
+    assert shutdown_checked.is_set()
+    assert len(caught_exc) == 1
+    assert emu.enabled_channels == set()
+
+
+def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("MOCK::BLOCKED_LISTENER", transport_factory=lambda _r, _t: tr)
+    plan_2curve = ExperimentPlan(
+        name="blocked_public_listener",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    tok = CancellationToken()
+    listener_entered = threading.Event()
+    listener_release = threading.Event()
+    tok.add_listener(lambda: (listener_entered.set(), listener_release.wait(timeout=5.0)))
+
+    cb_entered = threading.Event()
+    cb_release = threading.Event()
+    exc_holder: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            SweepEngine(backend).run(
+                plan_2curve,
+                tmp_path / "blocked_listener",
+                cancel_token=tok,
+                on_progress=lambda *_a: (cb_entered.set(), cb_release.wait(timeout=5.0)),
+            )
+        except BaseException as exc:
+            exc_holder.append(exc)
+
+    th_run = threading.Thread(target=_runner, daemon=True)
+    th_abort = threading.Thread(
+        target=lambda: tok.request_active_abort("Abort despite blocked user listener"),
+        daemon=True,
+    )
+    th_run.start()
+    try:
+        assert cb_entered.wait(timeout=5.0)
+        assert emu.enabled_channels == {4, 5}
+        assert emu.forced_voltages.get(5) == pytest.approx(0.1)
+
+        th_abort.start()
+        assert listener_entered.wait(timeout=2.0)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cmds = [cmd.strip().upper() for op, cmd in list(tr.history) if op == "WRITE"]
+            if (
+                emu.enabled_channels == set()
+                and emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+                and emu.forced_voltages.get(5, 0.0) == 0.0
+                and "CL" in cmds
+            ):
+                break
+            time.sleep(0.01)
+
+        # Shutdown completes WHILE BOTH the public listener and on_progress remain held!
+        assert listener_release.is_set() is False
+        assert cb_release.is_set() is False
+        assert emu.enabled_channels == set()
+        assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert emu.forced_voltages.get(5, 0.0) == 0.0
+    finally:
+        cb_release.set()
+        listener_release.set()
+        th_abort.join(timeout=5.0)
+        th_run.join(timeout=5.0)
+
+    assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)
+    assert exc_holder[0].shutdown_report is not None
+    assert exc_holder[0].shutdown_report.confirmed_safe is True
+
+
+def test_callback_dispatch_thread_consistency_and_sqlite_callback_queue(tmp_path):
+    ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar("cb_ctx", default="unset")
+    plan_2curve = _resistor_plan(outer=True)  # 3 curves: 2 non-final + 1 final
+
+    # 1. SweepEngine.run() keeps callback thread identity & contextvars identical across all curves,
+    #    both with and without cancel_token.
+    for use_token in (False, True):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        backend = E5270BBackend(
+            f"MOCK::CB_AFFINITY_{use_token}",
+            transport_factory=lambda _r, _t, _e=emu: MockVisaTransport(_e),
+        )
+        records: list[tuple[str, int, int, str]] = []
+        caller_tid = threading.get_ident()
+        reset_tok = ctx_var.set(f"run-{use_token}")
+        try:
+            res = SweepEngine(backend).run(
+                plan_2curve,
+                tmp_path / f"affinity_{use_token}",
+                cancel_token=CancellationToken() if use_token else None,
+                on_chunk=lambda c: records.append(
+                    ("on_chunk", c.chunk_id, threading.get_ident(), ctx_var.get())
+                ),
+                on_progress=lambda cur, _tot, _el: records.append(
+                    ("on_progress", cur, threading.get_ident(), ctx_var.get())
+                ),
+            )
+        finally:
+            ctx_var.reset(reset_tok)
+
+        assert res.final_state == "COMPLETED"
+        assert len(records) == 6
+        tids = {tid for _, _, tid, _ in records}
+        assert len(tids) == 1
+        assert caller_tid not in tids
+        assert all(ctx_val == f"run-{use_token}" for _, _, _, ctx_val in records)
+
+    # 2. Thread-affine SQLite connection via SweepCallbackQueue.run_on_worker() succeeds on ALL
+    #    chunks with and without cancel_token, and still aborts hardware when callback stalls.
+    for use_token in (False, True):
+        conn = sqlite3.connect(":memory:")  # check_same_thread=True on calling thread
+        try:
+            conn.execute("CREATE TABLE chunks (cid INTEGER, nrows INTEGER, tid INTEGER)")
+            emu_q = FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+            backend_q = E5270BBackend(
+                f"MOCK::SQLITE_QUEUE_{use_token}",
+                transport_factory=lambda _r, _t, _e=emu_q: MockVisaTransport(_e),
+            )
+            q_caller_tid = threading.get_ident()
+            cb_q = SweepCallbackQueue()
+            res_q = cb_q.run_on_worker(
+                SweepEngine(backend_q),
+                plan_2curve,
+                tmp_path / f"sqlite_q_{use_token}",
+                cancel_token=CancellationToken() if use_token else None,
+                on_chunk=lambda ch: conn.execute(
+                    "INSERT INTO chunks VALUES (?, ?, ?)",
+                    (ch.chunk_id, len(ch.dataframe), threading.get_ident()),
+                ),
+            )
+            assert res_q.final_state == "COMPLETED"
+            assert res_q.observer_errors == ()
+            rows = conn.execute("SELECT cid, nrows, tid FROM chunks ORDER BY cid").fetchall()
+            assert rows == [
+                (0, 21, q_caller_tid),
+                (1, 21, q_caller_tid),
+                (2, 21, q_caller_tid),
+            ]
+        finally:
+            conn.close()
+
+    # Blocked calling-thread SQLite callback under SweepCallbackQueue still shuts down hardware
+    # immediately when ACTIVE_ABORT arrives from another thread.
+    emu_blk = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_blk = MockVisaTransport(emu_blk)
+    backend_blk = E5270BBackend(
+        "MOCK::SQLITE_QUEUE_ABORT", transport_factory=lambda _r, _t: tr_blk
+    )
+    tok_blk = CancellationToken()
+    conn_blk = sqlite3.connect(":memory:")
+    conn_blk.execute("CREATE TABLE chunks (cid INTEGER)")
+    sql_release = threading.Event()
+    cb_q_blk = SweepCallbackQueue()
+
+    def _trigger_abort_once_in_cb() -> None:
+        tok_blk.request_active_abort("Abort while caller SQLite callback blocks")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if (
+                emu_blk.enabled_channels == set()
+                and emu_blk.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+            ):
+                break
+            time.sleep(0.01)
+        assert emu_blk.enabled_channels == set()
+        assert emu_blk.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        sql_release.set()
+
+    def _blocking_sql_on_chunk(ch) -> None:
+        conn_blk.execute("INSERT INTO chunks VALUES (?)", (ch.chunk_id,))
+        if ch.chunk_id == 0:
+            th_a = threading.Thread(target=_trigger_abort_once_in_cb, daemon=True)
+            th_a.start()
+            assert sql_release.wait(timeout=3.0)
+            th_a.join(timeout=3.0)
+
+    try:
+        with pytest.raises(MeasurementAbortedError) as exc_blk:
+            cb_q_blk.run_on_worker(
+                SweepEngine(backend_blk),
+                plan_2curve,
+                tmp_path / "sqlite_q_abort",
+                cancel_token=tok_blk,
+                on_chunk=_blocking_sql_on_chunk,
+            )
+        assert exc_blk.value.shutdown_report is not None
+        assert exc_blk.value.shutdown_report.confirmed_safe is True
+        assert conn_blk.execute("SELECT cid FROM chunks").fetchall() == [(0,)]
+    finally:
+        conn_blk.close()

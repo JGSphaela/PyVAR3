@@ -1,6 +1,6 @@
 """PyVAR3 v2 — Headless semiconductor parameter sweep engine and instrument drivers."""
 
-from pyvar3.engine.sweep_engine import RunResult, SweepEngine
+from pyvar3.engine.sweep_engine import RunResult, SweepCallbackQueue, SweepEngine
 from pyvar3.exceptions import (
     CommunicationLostError,
     DeviceNotConnectedError,
@@ -90,6 +90,7 @@ __all__ = [
     "ShutdownReport",
     "StatusFlag",
     "StorageError",
+    "SweepCallbackQueue",
     "SweepChunk",
     "SweepEngine",
     "SweepMode",

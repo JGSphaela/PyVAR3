@@ -26,7 +26,7 @@ from pyvar3.instruments.capabilities import (
 )
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
-    default_source_grid_tolerance_v,
+    check_source_grid_distinguishable,
 )
 
 _MAX_BUFFER_ITEMS_E5270B = 34034  # E5260-90010 Error 260 limit
@@ -794,6 +794,20 @@ class PlanCompiler:
         inner_slot = role_to_slot[inner.role]
         inner_icomp = effective_icomp_by_role[inner.role]
 
+        unres_grid = check_source_grid_distinguishable(
+            inner_grid,
+            source_range_code=inner.source_range_code,
+            fmt=fmt,
+            sweep_mode=inner.mode,
+            steps=inner.steps,
+        )
+        if unres_grid:
+            warnings.extend(unres_grid[:3])
+            if len(unres_grid) > 3:
+                warnings.append(
+                    f"... ({len(unres_grid)} total unresolvable source grid steps)"
+                )
+
         schema = ExpectedSweepSchema(
             fmt=fmt,
             fmt_mode=1,
@@ -805,9 +819,8 @@ class PlanCompiler:
             steps=inner.steps,
             timestamps_enabled=acq.timestamps_enabled,
             expected_source_values=inner_grid,
-            source_value_tolerance=default_source_grid_tolerance_v(
-                inner_grid, source_range_code=inner.source_range_code
-            ),
+            source_value_tolerance=None,
+            source_range_code=inner.source_range_code,
         )
 
         exec_cfg = SweepExecutionConfig(

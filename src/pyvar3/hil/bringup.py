@@ -523,7 +523,7 @@ def run_resistor_hil(
             "shutdown_confirmed": shutdown_confirmed,
         }
 
-    # 2. Compliance flag verification (set tight low compliance without auto-abort).
+    # 2. Compliance flag & current-clamp verification (tight low compliance without auto-abort).
     backend_comp = _make_backend(resource, family, transport_factory=transport_factory)
     comp_plan = _resistor_plan(
         family=family,
@@ -538,20 +538,129 @@ def run_resistor_hil(
         max_abs_v=max_v,
         max_abs_i=tight_icomp,
     )
-    comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
-    comp_rec = RunStore.recover(comp_res.run_dir)
-    comp_df = comp_rec.dataframe
-    comp_hits = int(comp_df["comp_Force_I"].sum()) if not comp_df.empty else 0
+    comp_abort_mode: str | None = None
+    comp_close_errors: tuple[str, ...] = ()
+    comp_shutdown_confirmed = False
+    comp_run_dir: Path | None = None
+    try:
+        comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
+        comp_run_dir = comp_res.run_dir
+        comp_shutdown_confirmed = comp_res.shutdown_report.confirmed_safe
+        comp_close_errors = tuple(comp_res.close_errors)
+    except MeasurementAbortedError as exc:
+        comp_abort_mode = exc.mode
+        comp_run_dir = exc.run_dir
+        comp_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
+        if exc.shutdown_report is not None:
+            comp_shutdown_confirmed = exc.shutdown_report.confirmed_safe
+
+    comp_rec = RunStore.recover(comp_run_dir) if comp_run_dir is not None else None
+    comp_df = comp_rec.dataframe if comp_rec is not None else None
+    comp_archive_clean = bool(comp_rec is not None and comp_rec.is_clean)
+    comp_tol_frac = tolerance_pct / 100.0
+    clamp_tol_a = max(0.05, comp_tol_frac) * tight_icomp + noise_floor_a
+    comp_hits = 0
+    expected_clamped_pts = 0
+    clamped_pts_verified = 0
+    zero_v_comp_clean = False
+    max_obs_force_i = float("nan")
+    max_obs_return_i = float("nan")
+    clamp_i_within_tol = False
+    all_comp_valid = False
+
+    if (
+        comp_df is not None
+        and len(comp_df) == 6
+        and "set_Force_V" in comp_df.columns
+        and "meas_Force_I_A" in comp_df.columns
+        and "meas_Return_I_A" in comp_df.columns
+        and "valid_Force_I" in comp_df.columns
+        and "valid_Return_I" in comp_df.columns
+        and "comp_Force_I" in comp_df.columns
+        and "comp_Return_I" in comp_df.columns
+    ):
+        comp_hits = int(comp_df["comp_Force_I"].fillna(False).astype(bool).sum())
+        c_f_valid = comp_df["valid_Force_I"].fillna(False).astype(bool)
+        c_r_valid = comp_df["valid_Return_I"].fillna(False).astype(bool)
+        c_f_vals = comp_df["meas_Force_I_A"].tolist()
+        c_r_vals = comp_df["meas_Return_I_A"].tolist()
+        c_f_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in c_f_vals
+        )
+        c_r_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in c_r_vals
+        )
+        all_comp_valid = bool((c_f_valid & c_r_valid).all()) and c_f_finite and c_r_finite
+        if c_f_finite and c_f_vals:
+            max_obs_force_i = max(abs(float(v)) for v in c_f_vals)
+        if c_r_finite and c_r_vals:
+            max_obs_return_i = max(abs(float(v)) for v in c_r_vals)
+
+        if all_comp_valid:
+            # 0 V points must not falsely trigger compliance or exceed zero-bias current ceiling.
+            z_rows = comp_df[comp_df["set_Force_V"].abs() <= 1e-6]
+            zero_v_comp_clean = bool(
+                not z_rows.empty
+                and not bool(z_rows["comp_Force_I"].fillna(False).astype(bool).any())
+                and not bool(z_rows["comp_Return_I"].fillna(False).astype(bool).any())
+                and all(abs(float(v)) <= zero_i_tol_a for v in z_rows["meas_Force_I_A"].tolist())
+                and all(abs(float(v)) <= zero_i_tol_a for v in z_rows["meas_Return_I_A"].tolist())
+            )
+
+            # Nonzero points whose ohmic current exceeds tight_icomp must clamp and flag.
+            exp_clamped = comp_df[
+                (comp_df["set_Force_V"].abs() / (expected_ohms * (1.0 + comp_tol_frac)))
+                > (tight_icomp * 1.05)
+            ]
+            expected_clamped_pts = len(exp_clamped)
+            for _, row in exp_clamped.iterrows():
+                v_set = float(row["set_Force_V"])
+                exp_sign = 1.0 if v_set >= 0.0 else -1.0
+                fi = float(row["meas_Force_I_A"])
+                ri = float(row["meas_Return_I_A"])
+                c_flag = bool(row["comp_Force_I"])
+                if (
+                    c_flag
+                    and abs(fi - exp_sign * tight_icomp) <= clamp_tol_a
+                    and abs((-ri) - exp_sign * tight_icomp) <= clamp_tol_a
+                ):
+                    clamped_pts_verified += 1
+
+            clamp_i_within_tol = bool(
+                expected_clamped_pts > 0
+                and clamped_pts_verified == expected_clamped_pts
+                and math.isfinite(max_obs_force_i)
+                and math.isfinite(max_obs_return_i)
+                and max_obs_force_i <= tight_icomp + clamp_tol_a
+                and max_obs_return_i <= tight_icomp + clamp_tol_a
+            )
+
     checks["compliance_flag_check"] = {
+        "abort_mode": comp_abort_mode,
         "tight_icomp_a": tight_icomp,
+        "clamp_tolerance_a": clamp_tol_a,
         "compliance_points_detected": comp_hits,
-        "archive_clean": comp_rec.is_clean,
-        "shutdown_confirmed": comp_res.shutdown_report.confirmed_safe,
+        "expected_clamped_points": expected_clamped_pts,
+        "clamped_points_verified": clamped_pts_verified,
+        "zero_v_compliance_clean": zero_v_comp_clean,
+        "all_points_valid": all_comp_valid,
+        "max_observed_force_current_a": max_obs_force_i,
+        "max_observed_return_current_a": max_obs_return_i,
+        "clamp_current_within_tolerance": clamp_i_within_tol,
+        "archive_clean": comp_archive_clean,
+        "shutdown_confirmed": comp_shutdown_confirmed,
+        "close_errors": list(comp_close_errors),
         "passed": bool(
-            comp_hits > 0
-            and comp_res.shutdown_report.confirmed_safe
-            and comp_rec.is_clean
-            and not comp_res.close_errors
+            comp_abort_mode is None
+            and comp_hits > 0
+            and all_comp_valid
+            and zero_v_comp_clean
+            and clamp_i_within_tol
+            and comp_shutdown_confirmed
+            and comp_archive_clean
+            and not comp_close_errors
         ),
     }
 

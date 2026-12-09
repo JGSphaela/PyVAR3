@@ -136,6 +136,17 @@ def _with_fixed(codes: frozenset[int]) -> frozenset[int]:
     return codes | frozenset({-c for c in codes if c > 0})
 
 
+EXPECTED_SLOT_SPAN_BY_MODULE: dict[SMUModuleType, int] = {
+    SMUModuleType.E5281B: 1,
+    SMUModuleType.E5287A: 1,
+    SMUModuleType.E5280B: 2,
+    SMUModuleType.B1517A: 1,
+    SMUModuleType.B1511B: 1,
+    SMUModuleType.B1510A: 2,
+}
+_E5280B_VALID_PRIMARY_SLOTS: frozenset[int] = frozenset({2, 3, 4, 6, 7, 8})
+
+
 @dataclass(frozen=True)
 class SMUSlotCapability:
     """Electrical, ranging, and compliance capability of one physical SMU slot."""
@@ -152,20 +163,61 @@ class SMUSlotCapability:
     has_verified_asu: bool = False
     supports_hsadc: bool = True
     supports_hradc: bool = True
-    slot_span: int = 1
+    slot_span: int | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.slot, bool)
+            or not isinstance(self.slot, int)
+            or not (1 <= self.slot <= 10)
+        ):
+            raise ValueError(f"SMU slot must be between 1 and 10, got {self.slot!r}")
+        expected_span = EXPECTED_SLOT_SPAN_BY_MODULE.get(self.module_type)
+        if self.slot_span is None:
+            object.__setattr__(
+                self,
+                "slot_span",
+                expected_span if expected_span is not None else 1,
+            )
+        else:
+            if (
+                isinstance(self.slot_span, bool)
+                or not isinstance(self.slot_span, int)
+                or self.slot_span < 1
+            ):
+                raise ValueError(
+                    f"slot_span must be a positive integer, got {self.slot_span!r}"
+                )
+            if expected_span is not None and self.slot_span != expected_span:
+                raise ValueError(
+                    f"{self.module_type.value} requires slot_span={expected_span}, "
+                    f"got {self.slot_span}"
+                )
+        if (
+            self.module_type == SMUModuleType.E5280B
+            and self.slot not in _E5280B_VALID_PRIMARY_SLOTS
+        ):
+            raise ValueError(
+                f"E5280B occupies 2 slots and cannot use primary channel {self.slot}"
+            )
+        if self.module_type == SMUModuleType.B1510A and not (1 <= self.slot <= 9):
+            raise ValueError(
+                f"B1510A occupies 2 slots and cannot use primary channel {self.slot}"
+            )
 
     @property
     def occupied_slots(self) -> tuple[int, ...]:
         """Return physical slots claimed by this module (including dual-slot HPSMUs)."""
-        if self.slot_span == 1:
-            return (self.slot,)
+        span = self.slot_span if self.slot_span is not None else 1
         if self.module_type == SMUModuleType.E5280B:
             # Keysight E5260/E5270 User's Guide (9018-01855 p. 36): higher slot is channel number.
             return (self.slot - 1, self.slot)
         if self.module_type == SMUModuleType.B1510A:
             # Keysight B1500 Programming Guide (9018-01851): lower slot is channel number.
             return (self.slot, self.slot + 1)
-        return tuple(range(self.slot, self.slot + self.slot_span))
+        if span == 1:
+            return (self.slot,)
+        return tuple(range(self.slot, self.slot + span))
 
     def max_icomp_for_voltage(
         self,
@@ -409,6 +461,23 @@ def validate_slot_footprints(
     """Validate that no two installed modules overlap on physical mainframe slots."""
     claimed_by: dict[int, tuple[int, str]] = {}
     for slot_num, cap in sorted(slots.items()):
+        expected_span = EXPECTED_SLOT_SPAN_BY_MODULE.get(cap.module_type)
+        if expected_span is not None and cap.slot_span != expected_span:
+            raise ValueError(
+                f"{cap.module_type.value} in channel {slot_num} requires "
+                f"slot_span={expected_span}, got {cap.slot_span}"
+            )
+        if (
+            cap.module_type == SMUModuleType.E5280B
+            and slot_num not in _E5280B_VALID_PRIMARY_SLOTS
+        ):
+            raise ValueError(
+                f"E5280B occupies 2 slots and cannot use primary channel {slot_num}"
+            )
+        if cap.module_type == SMUModuleType.B1510A and not (1 <= slot_num <= 9):
+            raise ValueError(
+                f"B1510A occupies 2 slots and cannot use primary channel {slot_num}"
+            )
         for phys_slot in cap.occupied_slots:
             if not (1 <= phys_slot <= max_slots):
                 raise ValueError(

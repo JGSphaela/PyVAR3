@@ -9,6 +9,7 @@ from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
+    expected_slots_for_mainframe,
 )
 from pyvar3.instruments.safety import SafetyLatch
 from pyvar3.instruments.session import TimeoutPolicy
@@ -64,7 +65,7 @@ class B1500Backend(SMUInstrumentBackend):
         raw_unt, slots, verified = self._resolve_slots_via_unt(
             asu_slots=asu_slots,
             manual_slots=manual_slots,
-            expected_slots=10,
+            expected_slots=expected_slots_for_mainframe(InstrumentFamily.B1500, model),
         )
 
         inv = MainframeInventory(

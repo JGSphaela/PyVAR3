@@ -17,10 +17,11 @@ from pyvar3.instruments.capabilities import SweepMode
 
 
 class StatusFlag(IntFlag):
-    """Additive measurement status flags (`E5260-90010` Table 1-4; B1500 `F` force sat)."""
+    """Additive measurement status flags (`E5260-90010` Table 1-4; B1500 Table 1-8)."""
 
     NONE = 0
     ADC_OVERFLOW = 1
+    OSCILLATION_OR_FORCE_SATURATION = 2
     OSCILLATING = 2
     OTHER_COMPLIANCE = 4
     THIS_COMPLIANCE = 8
@@ -29,6 +30,41 @@ class StatusFlag(IntFlag):
     INVALID_DATA = 64
     END_OF_DATA = 128
     FORCE_SATURATION = 256
+
+
+def describe_status_flags(
+    flags: StatusFlag,
+    *,
+    status_code: str = "",
+) -> tuple[str, ...]:
+    """Return human-readable diagnostics preserving B1500 Table 1-8 bit-2 ambiguity."""
+    if status_code == "V":
+        return ("ADC overflow / invalid data",)
+    if status_code == "X":
+        return ("oscillation",)
+    if status_code == "F":
+        return ("force saturation",)
+
+    labels: list[str] = []
+    if flags & StatusFlag.ADC_OVERFLOW:
+        labels.append("ADC overflow")
+    if flags & StatusFlag.OSCILLATION_OR_FORCE_SATURATION:
+        labels.append("oscillation or force saturation")
+    if flags & StatusFlag.OTHER_COMPLIANCE:
+        labels.append("other channel compliance")
+    if flags & StatusFlag.THIS_COMPLIANCE:
+        labels.append("this channel compliance")
+    if flags & StatusFlag.SEARCH_NOT_FOUND:
+        labels.append("search target not found")
+    if flags & StatusFlag.SEARCH_AUTO_STOPPED:
+        labels.append("search auto-stopped")
+    if flags & StatusFlag.INVALID_DATA:
+        labels.append("invalid data")
+    if flags & StatusFlag.END_OF_DATA:
+        labels.append("end of data")
+    if flags & StatusFlag.FORCE_SATURATION:
+        labels.append("force saturation")
+    return tuple(labels)
 
 
 class StepBoundary(str, Enum):
@@ -129,6 +165,11 @@ class ParsedToken:
     is_valid: bool
     compliance_hit: bool
     is_sentinel_overflow: bool
+
+    @property
+    def status_descriptions(self) -> tuple[str, ...]:
+        """Human-readable status descriptions preserving numeric bit-2 ambiguity."""
+        return describe_status_flags(self.status_flags, status_code=self.status_code)
 
 
 @dataclass(frozen=True)
@@ -232,11 +273,15 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
         bitmask_str = match.group("bitmask")
         src_marker_str = match.group("src_marker")
         if src_marker_str is not None:
+            if dtype_raw not in ("v", "i"):
+                raise ProtocolError(
+                    f"Malformed FMT {fmt} source token with non-source dtype: {raw_token!r}"
+                )
             marker_char = src_marker_str[-1]
             step_boundary = StepBoundary(marker_char)
             status_code = marker_char
             status_flags = StatusFlag.NONE
-            is_source_setup = dtype_raw in ("v", "i")
+            is_source_setup = True
         else:
             code_int = int(bitmask_str)
             if code_int > 255:
@@ -271,7 +316,7 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
     invalid_flags = (
         StatusFlag.INVALID_DATA
         | StatusFlag.ADC_OVERFLOW
-        | StatusFlag.OSCILLATING
+        | StatusFlag.OSCILLATION_OR_FORCE_SATURATION
         | StatusFlag.FORCE_SATURATION
     )
     search_bad = StatusFlag.SEARCH_NOT_FOUND | StatusFlag.SEARCH_AUTO_STOPPED
@@ -425,7 +470,7 @@ def parse_sweep_response(
                     f"got slot {m_tok.slot} in {m_tok.raw_token!r}"
                 )
                 break
-            if m_tok.is_source_setup:
+            if m_tok.is_source_setup or m_tok.step_boundary != StepBoundary.NONE:
                 point_ok = False
                 anomalies.append(
                     f"Point {point_idx}: unexpected source setup token {m_tok.raw_token!r} "
@@ -481,17 +526,21 @@ def parse_sweep_response(
 
             s_tok = decoded_tokens[cursor]
             cursor += 1
-            if not s_tok.is_source_setup:
+            if not s_tok.is_source_setup or s_tok.step_boundary not in (
+                StepBoundary.INTERMEDIATE,
+                StepBoundary.FINAL,
+            ):
                 anomalies.append(
-                    f"Point {point_idx}: expected source token (W/E), got {s_tok.raw_token!r}"
+                    f"Point {point_idx}: expected source token with W/E boundary marker, "
+                    f"got {s_tok.raw_token!r}"
                 )
                 points.append(
                     ParsedPointRecord(
                         point_index=point_idx,
-                        step_boundary=StepBoundary.NONE,
+                        step_boundary=s_tok.step_boundary,
                         source_value=None,
-                        source_slot=None,
-                        source_token=None,
+                        source_slot=s_tok.slot if s_tok.is_source_setup else None,
+                        source_token=s_tok,
                         measurements=measurements,
                         timestamps=timestamps,
                         is_complete=False,
@@ -540,16 +589,36 @@ def parse_sweep_response(
             if s_tok.step_boundary == StepBoundary.FINAL:
                 final_marker_seen = True
 
+        source_valid = (
+            source_tok is None
+            or (
+                source_tok.is_valid
+                and not source_tok.is_sentinel_overflow
+                and math.isfinite(source_tok.numeric_value)
+            )
+        )
+        if source_tok is not None and not source_valid:
+            if source_tok.is_sentinel_overflow:
+                sentinel_abort_seen = True
+            anomalies.append(
+                f"Point {point_idx}: invalid or non-finite sweep source coordinate "
+                f"in {source_tok.raw_token!r}"
+            )
+
         points.append(
             ParsedPointRecord(
                 point_index=point_idx,
                 step_boundary=point_boundary,
-                source_value=source_tok.numeric_value if source_tok else None,
+                source_value=(
+                    source_tok.numeric_value
+                    if (source_tok is not None and source_valid)
+                    else None
+                ),
                 source_slot=source_tok.slot if source_tok else None,
                 source_token=source_tok,
                 measurements=measurements,
                 timestamps=timestamps,
-                is_complete=True,
+                is_complete=source_valid,
             )
         )
         point_idx += 1

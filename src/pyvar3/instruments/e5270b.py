@@ -9,6 +9,7 @@ from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
+    expected_slots_for_mainframe,
 )
 from pyvar3.instruments.safety import SafetyLatch
 from pyvar3.instruments.session import TimeoutPolicy
@@ -61,7 +62,7 @@ class E5270BBackend(SMUInstrumentBackend):
                 f"Connected instrument *IDN? {raw_idn!r} does not identify as E5270/E5260 family"
             )
 
-        expected_slots = 2 if ("E5262" in model.upper() or "E5263" in model.upper()) else 8
+        expected_slots = expected_slots_for_mainframe(InstrumentFamily.E5270B, model)
         raw_unt, slots, verified = self._resolve_slots_via_unt(
             asu_slots=asu_slots,
             manual_slots=manual_slots,

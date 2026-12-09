@@ -1700,3 +1700,93 @@ def test_hil_resistor_rejects_piecewise_ten_x_outlier_despite_valid_median(tmp_p
         assert chk["max_point_relative_error_pct"] == pytest.approx(900.0, rel=1e-3)
         assert chk["all_nonzero_within_tolerance"] is False
         assert chk["within_tolerance"] is False
+
+
+def test_resistor_hil_rejects_wrong_source_grid_and_abort_close_failure(tmp_path):
+    # 1. Synthetic 1 kOhm response returning 0.0 V + ten 0.05 V points (consistent I=V/R at 0.05 V)
+    #    MUST fail grid coverage despite all 10 nonzero points passing Ohm's law!
+    sweep_idx = {"n": 0}
+
+    def _wrong_grid_factory(_res, _to):
+        idx = sweep_idx["n"]
+        sweep_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _skewed_grid_read() -> str:
+            payload = orig_read()
+            if idx == 0 and "WDv" in payload:
+                tokens = ["000DI+0.000000E+00,000EI+0.000000E+00,  WDv+0.000000E+00"]
+                for step_i in range(1, 11):
+                    boundary = "E" if step_i == 10 else "W"
+                    tokens.append(
+                        f"000DI+5.000000E-05,000EI-5.000000E-05,  {boundary}Dv+0.050000E+00"
+                    )
+                return ",".join(tokens) + "\r\n"
+            if idx == 1 and "WDV" in payload:
+                tokens = ["NDI+0.000000E+00,NEI+0.000000E+00,WDV+0.000000E+00"]
+                for step_i in range(1, 11):
+                    boundary = "E" if step_i == 10 else "W"
+                    tokens.append(
+                        f"NDI+5.000000E-05,NEI-5.000000E-05,{boundary}DV+0.050000E+00"
+                    )
+                return ",".join(tokens) + "\r\n"
+            return payload
+
+        tr.read = _skewed_grid_read  # type: ignore[method-assign]
+        return tr
+
+    grid_rep = run_resistor_hil(
+        "MOCK::HIL_WRONG_GRID",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_wrong_grid",
+        transport_factory=_wrong_grid_factory,
+    )
+    assert grid_rep["overall_pass"] is False
+    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
+        chk = grid_rep["checks"][fmt_key]
+        assert chk["pointwise_passed_points"] == 10
+        assert chk["all_nonzero_within_tolerance"] is True
+        assert chk["grid_matched"] is False
+        assert chk["max_grid_error_v"] == pytest.approx(0.45, rel=1e-4)
+        assert chk["within_tolerance"] is False
+
+    # 2. Close failure injected ONLY on the active-abort subtest surfaces session_released=False
+    #    and fails active_abort_check + overall_pass while still confirming electrical safety.
+    abort_idx = {"n": 0}
+
+    def _fail_abort_close_factory(_res, _to):
+        idx = abort_idx["n"]
+        abort_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        faults = FaultInjectionConfig(fail_close=True) if idx == 3 else FaultInjectionConfig()
+        return MockVisaTransport(emu, faults=faults)
+
+    abort_close_rep = run_resistor_hil(
+        "MOCK::HIL_ABORT_CLOSE",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_abort_close",
+        transport_factory=_fail_abort_close_factory,
+    )
+    assert abort_close_rep["overall_pass"] is False
+    achk = abort_close_rep["checks"]["active_abort_check"]
+    assert achk["shutdown_confirmed"] is True
+    assert achk["session_released"] is False
+    assert achk["close_errors"]
+    assert achk["passed"] is False

@@ -10,6 +10,7 @@ from pyvar3.instruments.flex_parser import (
     StatusFlag,
     StepBoundary,
     decode_token,
+    describe_status_flags,
     parse_sweep_response,
 )
 
@@ -325,3 +326,124 @@ def test_b1500_channels_i_j_and_force_saturation_status_f(tmp_path):
     run_res = SweepEngine(backend).run(plan, tmp_path / "b1500_ij")
     assert run_res.final_state == "COMPLETED"
     assert run_res.completed_chunks == 1
+
+
+def test_malformed_or_sentinel_source_tokens_fail_completion_and_bit2_is_ambiguous(tmp_path):
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily, default_lab_e5270b_inventory
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.dataframe import build_chunk_dataframe
+    from pyvar3.storage.run_store import RunStore
+
+    # 1. Bit-2 ambiguity vs 1-char X/F certainty (Keysight B1500 Table 1-8).
+    tok_002 = decode_token("002AI+1.000000E-03", fmt=21)
+    assert tok_002.status_flags == StatusFlag.OSCILLATION_OR_FORCE_SATURATION
+    assert tok_002.status_flags == StatusFlag.OSCILLATING
+    assert tok_002.is_valid is False
+    assert tok_002.status_descriptions == ("oscillation or force saturation",)
+    assert describe_status_flags(tok_002.status_flags) == ("oscillation or force saturation",)
+
+    tok_x = decode_token("XAI+1.000000E-03", fmt=11)
+    assert tok_x.is_valid is False
+    assert tok_x.status_descriptions == ("oscillation",)
+
+    tok_f = decode_token("FAI+1.000000E-03", fmt=11)
+    assert tok_f.is_valid is False
+    assert tok_f.status_descriptions == ("force saturation",)
+
+    # 2. Numeric-status lowercase source token lacking W/E marker cannot complete sweep/archive.
+    schema_11pt = ExpectedSweepSchema(
+        fmt=21,
+        fmt_mode=1,
+        measured_channels=(4, 5),
+        measured_types={4: "I", 5: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=2,
+    )
+    raw_no_marker = (
+        "000DI+0.000000E+00,000EI+0.000000E+00,000Dv+0.000000E+00,"
+        "000DI+5.000000E-05,000EI-5.000000E-05,  EDv+0.050000E+00"
+    )
+    res_no_marker = parse_sweep_response(raw_no_marker, schema_11pt, expected_nub=6)
+    assert res_no_marker.is_complete is False
+    assert res_no_marker.points[0].is_complete is False
+    assert res_no_marker.points[0].source_value is None
+    assert res_no_marker.points[0].source_token is not None
+    assert any("W/E boundary marker" in a for a in res_no_marker.anomalies)
+
+    # 3. W/E source token carrying invalid-data sentinel fails completion and leaves setpoint NaN.
+    raw_sentinel_src = (
+        "000DI+0.000000E+00,000EI+0.000000E+00,  WDv+199.9999E+99,"
+        "000DI+5.000000E-05,000EI-5.000000E-05,  EDv+0.050000E+00"
+    )
+    res_sentinel = parse_sweep_response(raw_sentinel_src, schema_11pt, expected_nub=6)
+    assert res_sentinel.is_complete is False
+    assert res_sentinel.incomplete_reason == "auto_aborted_sentinel"
+    assert res_sentinel.points[0].is_complete is False
+    assert res_sentinel.points[0].source_value is None
+    assert res_sentinel.points[0].source_token is not None
+    assert res_sentinel.points[0].source_token.is_sentinel_overflow is True
+    assert res_sentinel.points[1].is_complete is True
+    assert res_sentinel.points[1].source_value == pytest.approx(0.05)
+
+    # build_chunk_dataframe must NOT fabricate inner_grid coordinate over invalid fmt_mode=1 source!
+    plan = ExperimentPlan(
+        name="bad_src_tok",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory(verified_via_discovery=True))
+    df_s = build_chunk_dataframe(
+        0, compiled.curves[0], compiled, res_sentinel, monotonic_s=0.1, timestamp_utc="now"
+    )
+    assert math.isnan(df_s["set_Force_V"].iloc[0])
+
+    # 4. End-to-end 11-point E5270B runs with tampered first source token MUST NOT finish CLEAN!
+    for case_name, bad_first_src in (
+        ("no_marker", "000Dv+0.000000E+00"),
+        ("sentinel_w", "  WDv+199.9999E+99"),
+    ):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _replace_first_source(_orig=orig_read, _rep=bad_first_src) -> str:
+            return _orig().replace("  WDv+0.000000E+00", _rep, 1)
+
+        tr.read = _replace_first_source  # type: ignore[method-assign]
+        backend = E5270BBackend(f"MOCK::BAD_SRC_{case_name}", transport_factory=lambda _r, _t: tr)
+        with pytest.raises(MeasurementAbortedError) as exc_info:
+            SweepEngine(backend).run(plan, tmp_path / f"bad_src_{case_name}")
+        rec = RunStore.recover(exc_info.value.run_dir)
+        assert rec.is_clean is False
+        assert rec.status["state"] == "ABORTED"

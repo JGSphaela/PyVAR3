@@ -142,11 +142,16 @@ class SweepEngine:
             last_instrument_errors: tuple[int, ...] = ()
             shutdown_report: ShutdownReport | None = None
             run_t0 = time.monotonic()
+            _max_shutdown_attempts = 2
+            shutdown_attempts = 0
 
-            def _execute_verified_shutdown(sd_reason: str) -> ShutdownReport:
-                nonlocal primary_exc
+            def _attempt_verified_shutdown(
+                sd_reason: str,
+            ) -> tuple[ShutdownReport, Exception | None]:
+                nonlocal shutdown_attempts
+                shutdown_attempts += 1
                 try:
-                    return self.backend.verified_safe_shutdown(sd_reason)
+                    return self.backend.verified_safe_shutdown(sd_reason), None
                 except Exception as sd_exc:
                     logger.critical("Safe shutdown raised unexpectedly: %s", sd_exc)
                     candidate = self.backend.session_unconfirmed_shutdown
@@ -171,19 +176,52 @@ class SweepEngine:
                     all_errs = tuple(
                         dict.fromkeys((*prev_errors, f"Safe shutdown failed: {sd_exc}"))
                     )
-                    if primary_exc is None:
-                        primary_exc = sd_exc
-                    return ShutdownReport(
-                        confirmed_safe=False,
-                        reason=sd_reason,
-                        steps_executed=prev_steps,
-                        lop_response=prev_lop,
-                        wz_response=prev_wz,
-                        err_response=prev_err,
-                        errors=all_errs,
-                        abort_escalated_to_device_clear=prev_dcl,
-                        abort_latency_s=prev_lat,
+                    return (
+                        ShutdownReport(
+                            confirmed_safe=False,
+                            reason=sd_reason,
+                            steps_executed=prev_steps,
+                            lop_response=prev_lop,
+                            wz_response=prev_wz,
+                            err_response=prev_err,
+                            errors=all_errs,
+                            abort_escalated_to_device_clear=prev_dcl,
+                            abort_latency_s=prev_lat,
+                        ),
+                        sd_exc,
                     )
+
+            def _ensure_verified_shutdown(
+                sd_reason: str,
+                *,
+                max_attempts: int = _max_shutdown_attempts,
+            ) -> ShutdownReport:
+                nonlocal primary_exc
+                attempts_here = 0
+                report: ShutdownReport | None = None
+                last_exc: Exception | None = None
+                while True:
+                    attempts_here += 1
+                    report, last_exc = _attempt_verified_shutdown(sd_reason)
+                    if report.confirmed_safe:
+                        return report
+                    if (
+                        not self.backend.session.is_open
+                        or attempts_here >= max_attempts
+                        or shutdown_attempts >= _max_shutdown_attempts
+                    ):
+                        break
+                    logger.warning(
+                        "Verified safe shutdown unconfirmed (%s); retrying (%d/%d): %s",
+                        sd_reason,
+                        shutdown_attempts + 1,
+                        _max_shutdown_attempts,
+                        "; ".join(report.errors) or report.reason,
+                    )
+                if last_exc is not None and primary_exc is None:
+                    primary_exc = last_exc
+                assert report is not None
+                return report
 
             try:
                 if token.mode != CancelMode.NONE:
@@ -274,12 +312,17 @@ class SweepEngine:
 
                                 # Safety FIRST on terminal acquisition: de-energize outputs
                                 # BEFORE blocking disk persistence or user observers.
-                                if (
-                                    acquisition_terminal
-                                    and shutdown_report is None
-                                    and self.backend.outputs_may_be_energized
+                                if acquisition_terminal and (
+                                    (
+                                        shutdown_report is None
+                                        and self.backend.outputs_may_be_energized
+                                    )
+                                    or (
+                                        shutdown_report is not None
+                                        and not shutdown_report.confirmed_safe
+                                    )
                                 ):
-                                    shutdown_report = _execute_verified_shutdown(
+                                    shutdown_report = _ensure_verified_shutdown(
                                         "abort" if aborted_flag else "normal_completion"
                                     )
 
@@ -305,7 +348,11 @@ class SweepEngine:
                                 # Durability BEFORE observers: commit chunk before callbacks.
                                 parsed_ok = outcome.parsed
                                 if parsed_ok.total_tokens_parsed > 0 or parsed_ok.anomalies:
-                                    if primary_exc is None:
+                                    commit_protected = primary_exc is not None or (
+                                        shutdown_report is not None
+                                        and not shutdown_report.confirmed_safe
+                                    )
+                                    if not commit_protected:
                                         receipt = store.commit_chunk(chunk)
                                         if receipt.is_complete:
                                             completed_chunks += 1
@@ -325,6 +372,31 @@ class SweepEngine:
                                                 curve.curve_index,
                                                 commit_exc,
                                             )
+
+                                # Recheck cancellation after commit BEFORE entering user observers.
+                                if not acquisition_terminal and token.mode != CancelMode.NONE:
+                                    aborted_flag = True
+                                    abort_mode = token.mode.value
+                                    acquisition_terminal = True
+                                    if self.backend.outputs_may_be_energized or (
+                                        shutdown_report is not None
+                                        and not shutdown_report.confirmed_safe
+                                    ):
+                                        shutdown_report = _ensure_verified_shutdown("abort")
+
+                                # Never enter user callbacks with an unresolved shutdown failure.
+                                if (
+                                    shutdown_report is not None
+                                    and not shutdown_report.confirmed_safe
+                                ):
+                                    logger.critical(
+                                        "Skipping observer callbacks on chunk %s because hardware "
+                                        "safe shutdown is unconfirmed: %s",
+                                        curve.curve_index,
+                                        "; ".join(shutdown_report.errors)
+                                        or shutdown_report.reason,
+                                    )
+                                    break
 
                                 # Observer errors must never block cleanup or corrupt RunStore.
                                 if on_chunk is not None:
@@ -346,11 +418,25 @@ class SweepEngine:
                                 ):
                                     aborted_flag = True
                                     abort_mode = token.mode.value
-                                    if (
-                                        shutdown_report is None
-                                        and self.backend.outputs_may_be_energized
+                                    acquisition_terminal = True
+                                    if self.backend.outputs_may_be_energized or (
+                                        shutdown_report is not None
+                                        and not shutdown_report.confirmed_safe
                                     ):
-                                        shutdown_report = _execute_verified_shutdown("abort")
+                                        shutdown_report = _ensure_verified_shutdown("abort")
+
+                                if (
+                                    shutdown_report is not None
+                                    and not shutdown_report.confirmed_safe
+                                ):
+                                    logger.critical(
+                                        "Skipping progress callback on chunk %s because hardware "
+                                        "safe shutdown is unconfirmed: %s",
+                                        curve.curve_index,
+                                        "; ".join(shutdown_report.errors)
+                                        or shutdown_report.reason,
+                                    )
+                                    break
 
                                 if on_progress is not None:
                                     try:
@@ -383,7 +469,12 @@ class SweepEngine:
             )
             if shutdown_report is None:
                 if self.backend.outputs_may_be_energized:
-                    shutdown_report = _execute_verified_shutdown(reason)
+                    shutdown_report = _ensure_verified_shutdown(reason)
+                elif (
+                    self.backend.session_unconfirmed_shutdown is not None
+                    and self.backend.session.is_open
+                ):
+                    shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
                 else:
                     latch_snap: SafetyLatchSnapshot | None = None
                     latch_read_exc: Exception | None = None
@@ -432,7 +523,7 @@ class SweepEngine:
                     else:
                         assert latch_snap is not None
                         if latch_snap.state == SafetyState.ENERGIZED:
-                            shutdown_report = _execute_verified_shutdown(reason)
+                            shutdown_report = _ensure_verified_shutdown(reason)
                         else:
                             has_new_report = (
                                 latch_snap.last_report is not None
@@ -468,6 +559,12 @@ class SweepEngine:
                                 shutdown_report = ShutdownReport(
                                     confirmed_safe=True, reason="never_energized"
                                 )
+            elif (
+                not shutdown_report.confirmed_safe
+                and self.backend.session.is_open
+                and shutdown_attempts < _max_shutdown_attempts
+            ):
+                shutdown_report = _ensure_verified_shutdown(reason)
 
             close_errors = tuple(self.backend.close())
 
@@ -542,6 +639,7 @@ class SweepEngine:
                     abort_readback_error=last_abort_readback_error,
                     auto_aborted_by_instrument=last_auto_aborted_by_instrument,
                     instrument_errors=last_instrument_errors,
+                    close_errors=close_errors,
                 )
                 if close_errors:
                     attach_exception_note(
@@ -549,10 +647,6 @@ class SweepEngine:
                         "VISA session release failed during run teardown: "
                         + "; ".join(close_errors),
                     )
-                    try:
-                        setattr(abort_exc, "close_errors", close_errors)
-                    except Exception:
-                        pass
                 raise abort_exc
 
             if not shutdown_report.confirmed_safe:

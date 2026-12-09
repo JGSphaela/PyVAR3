@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_pyvar3_state_dir(tmp_path_factory, monkeypatch) -> None:
-    """Isolate persisted SafetyLatch files in a dedicated dir outside each test's tmp_path."""
+def _isolate_pyvar3_state_dir(tmp_path_factory) -> Iterator[None]:
+    """Isolate persisted SafetyLatch files even if a test calls monkeypatch.undo()."""
     state_dir = tmp_path_factory.mktemp("pyvar3_state")
-    monkeypatch.setenv("PYVAR3_STATE_DIR", str(state_dir))
+    mp = pytest.MonkeyPatch()
+    mp.setenv("PYVAR3_STATE_DIR", str(state_dir))
+    try:
+        yield
+    finally:
+        mp.undo()

@@ -707,7 +707,7 @@ class FlexInstrumentEmulator:
         if self.fmt in (21, 25):
             wire_flags = flags & ~StatusFlag.FORCE_SATURATION
             if flags & StatusFlag.FORCE_SATURATION:
-                wire_flags |= StatusFlag.OSCILLATING
+                wire_flags |= StatusFlag.OSCILLATION_OR_FORCE_SATURATION
             eee = f"{int(wire_flags):03d}"
             num = "+199.9999E+99" if is_sentinel else self._format_num(value, digits=13)
             return f"{eee}{ch_char}{dtype}{num}"
@@ -715,7 +715,7 @@ class FlexInstrumentEmulator:
         if flags & (StatusFlag.ADC_OVERFLOW | StatusFlag.INVALID_DATA) or is_sentinel:
             a = "V"
             num = "+199.999E+99" if digits == 12 else "+199.9999E+99"
-        elif flags & StatusFlag.OSCILLATING:
+        elif flags & StatusFlag.OSCILLATION_OR_FORCE_SATURATION:
             a = "X"
             num = self._format_num(value, digits=digits)
         elif flags & StatusFlag.FORCE_SATURATION:

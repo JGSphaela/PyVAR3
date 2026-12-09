@@ -13,12 +13,14 @@ from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.base import BiasCommandSpec, ChannelSetupSpec, SweepExecutionConfig
 from pyvar3.instruments.capabilities import (
     CURRENT_RANGE_FULLSCALE_A,
+    FAMILY_COMPATIBLE_MODULE_TYPES,
     VOLTAGE_RANGE_FULLSCALE_V,
     ADCType,
     InstrumentFamily,
     MainframeInventory,
     SMUModuleType,
     SMUSlotCapability,
+    expected_slots_for_mainframe,
     max_sweep_steps_for_family,
 )
 from pyvar3.instruments.flex_parser import ExpectedSweepSchema
@@ -261,6 +263,24 @@ class PlanCompiler:
                 f"Plan targets {plan.instrument_family.value}, "
                 f"but inventory is {inventory.family.value}"
             )
+
+        max_slots = expected_slots_for_mainframe(inventory.family, inventory.model)
+        compatible_modules = FAMILY_COMPATIBLE_MODULE_TYPES[inventory.family]
+        for inv_slot, inv_cap in sorted(inventory.slots.items()):
+            if not (1 <= inv_slot <= max_slots):
+                errors.append(
+                    f"Inventory slot {inv_slot} is outside {inventory.family.value} "
+                    f"({inventory.model or 'default'}) frame range 1..{max_slots}"
+                )
+            if inv_cap.slot != inv_slot:
+                errors.append(
+                    f"Inventory slot key {inv_slot} does not match capability slot {inv_cap.slot}"
+                )
+            if inv_cap.module_type not in compatible_modules:
+                errors.append(
+                    f"Inventory slot {inv_slot} module {inv_cap.module_type.value} is "
+                    f"incompatible with {inventory.family.value}"
+                )
 
         # 1. Terminal uniqueness & slot existence checks.
         role_to_term = {}

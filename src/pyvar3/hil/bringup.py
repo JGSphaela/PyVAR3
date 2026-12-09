@@ -242,9 +242,10 @@ def run_resistor_hil(
     out_dir: str | Path = "hil_runs",
     tolerance_pct: float = 15.0,
     i_noise_floor_a: float = 1e-11,
+    voltage_tolerance_v: float | None = None,
     transport_factory=None,
 ) -> dict[str, Any]:
-    """Validate sweep precision, FMT 11/21 parsing, compliance flag, and abort shutdown."""
+    """Validate sweep precision, grid coverage, FMT 11/21 parsing, compliance, and abort."""
     if confirm_sacrificial_load is not True:
         raise ValueError(
             "Refusing live HIL stimulus without confirm_sacrificial_load=True. "
@@ -259,6 +260,23 @@ def run_resistor_hil(
         raise ValueError(f"i_noise_floor_a must be finite >= 0, got {i_noise_floor_a!r}")
     noise_floor_a = float(i_noise_floor_a)
     tight_icomp = _validate_resistor_test_bounds(expected_ohms, max_v, icomp_a)
+
+    steps = 11
+    step_v = max_v / (steps - 1)
+    if voltage_tolerance_v is not None:
+        if (
+            isinstance(voltage_tolerance_v, bool)
+            or not isinstance(voltage_tolerance_v, (int, float))
+            or not math.isfinite(float(voltage_tolerance_v))
+            or float(voltage_tolerance_v) < 0.0
+        ):
+            raise ValueError(
+                f"voltage_tolerance_v must be finite >= 0, got {voltage_tolerance_v!r}"
+            )
+        grid_tol_v = float(voltage_tolerance_v)
+    else:
+        grid_tol_v = min(max(1e-4, 1e-3 * max_v), 0.1 * step_v)
+    expected_grid = tuple(max_v * idx / (steps - 1) for idx in range(steps))
 
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -275,7 +293,7 @@ def run_resistor_hil(
             sense_slot=sense_slot,
             start_v=0.0,
             stop_v=max_v,
-            steps=11,
+            steps=steps,
             icomp_a=icomp_a,
             output_format=fmt,
             max_abs_v=max_v,
@@ -284,6 +302,30 @@ def run_resistor_hil(
         res = engine.run(plan, out_root)
         rec = RunStore.recover(res.run_dir)
         df = rec.dataframe
+
+        archive_clean = bool(rec.is_clean)
+        row_count_ok = len(df) == len(expected_grid)
+        order_ok = row_count_ok and df["point_index"].tolist() == list(range(len(expected_grid)))
+        if order_ok:
+            returned_v = df["set_Force_V"].tolist()
+            grid_finite = all(
+                not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+                for v in returned_v
+            )
+            if grid_finite:
+                max_grid_err_v = max(
+                    abs(float(v) - exp_v) for v, exp_v in zip(returned_v, expected_grid)
+                )
+                grid_matched = bool(max_grid_err_v <= grid_tol_v)
+            else:
+                max_grid_err_v = float("nan")
+                grid_matched = False
+        else:
+            max_grid_err_v = float("nan")
+            grid_matched = False
+
         # Check Ohm's law on nonzero voltages across BOTH Force and Return terminals.
         nz = df[df["set_Force_V"].abs() > 1e-6]
         if not nz.empty:
@@ -332,7 +374,10 @@ def run_resistor_hil(
             max_pt_rel_err_pct = float(force_pt_rel_err.max())
             max_ret_pt_rel_err_pct = float(ret_pt_rel_err.max())
             within_tol = bool(
-                rel_err_pct <= tolerance_pct
+                archive_clean
+                and grid_matched
+                and not res.close_errors
+                and rel_err_pct <= tolerance_pct
                 and ret_rel_err_pct <= tolerance_pct
                 and all_pts_within_tol
             )
@@ -350,6 +395,12 @@ def run_resistor_hil(
         checks[f"fmt_{fmt}_sweep"] = {
             "run_dir": str(res.run_dir),
             "rows": len(df),
+            "expected_rows": len(expected_grid),
+            "grid_tolerance_v": grid_tol_v,
+            "max_grid_error_v": max_grid_err_v,
+            "grid_matched": grid_matched,
+            "archive_clean": archive_clean,
+            "close_errors": list(res.close_errors),
             "nonzero_points": len(nz),
             "valid_force_points": valid_force_pts,
             "valid_return_points": valid_return_pts,
@@ -385,12 +436,20 @@ def run_resistor_hil(
         max_abs_i=tight_icomp,
     )
     comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
-    comp_df = RunStore.recover(comp_res.run_dir).dataframe
+    comp_rec = RunStore.recover(comp_res.run_dir)
+    comp_df = comp_rec.dataframe
     comp_hits = int(comp_df["comp_Force_I"].sum()) if not comp_df.empty else 0
     checks["compliance_flag_check"] = {
         "tight_icomp_a": tight_icomp,
         "compliance_points_detected": comp_hits,
-        "passed": comp_hits > 0 and comp_res.shutdown_report.confirmed_safe,
+        "archive_clean": comp_rec.is_clean,
+        "shutdown_confirmed": comp_res.shutdown_report.confirmed_safe,
+        "passed": bool(
+            comp_hits > 0
+            and comp_res.shutdown_report.confirmed_safe
+            and comp_rec.is_clean
+            and not comp_res.close_errors
+        ),
     }
 
     # 3. Deterministic in-flight active abort verification (triggered only after XE is in flight).
@@ -425,6 +484,7 @@ def run_resistor_hil(
     expected_points: int | None = None
     abort_readback_ok = False
     abort_readback_error: str | None = None
+    abort_close_errors: tuple[str, ...] = ()
     try:
         SweepEngine(backend_abort).run(
             abort_plan,
@@ -439,16 +499,19 @@ def run_resistor_hil(
         expected_points = exc.expected_points
         abort_readback_ok = exc.abort_readback_ok
         abort_readback_error = exc.abort_readback_error
+        abort_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
         if exc.shutdown_report is not None:
             abort_shutdown_ok = exc.shutdown_report.confirmed_safe
             abort_latency = exc.shutdown_report.abort_latency_s
             abort_escalated = exc.shutdown_report.abort_escalated_to_device_clear
 
+    abort_release_ok = len(abort_close_errors) == 0
     abort_passed = bool(
         xe_observed_in_flight
         and abort_caught
         and sweep_interrupted
         and abort_shutdown_ok
+        and abort_release_ok
         and (
             abort_escalated
             or (
@@ -469,12 +532,16 @@ def run_resistor_hil(
         "salvaged_points": salvaged_points,
         "expected_points": expected_points,
         "shutdown_confirmed": abort_shutdown_ok,
+        "session_released": abort_release_ok,
+        "close_errors": list(abort_close_errors),
         "abort_latency_s": abort_latency,
         "passed": abort_passed,
     }
 
     overall_pass = (
         all(checks[f"fmt_{f}_sweep"]["within_tolerance"] for f in formats)
+        and all(checks[f"fmt_{f}_sweep"]["grid_matched"] for f in formats)
+        and all(checks[f"fmt_{f}_sweep"]["archive_clean"] for f in formats)
         and all(checks[f"fmt_{f}_sweep"]["shutdown_confirmed"] for f in formats)
         and checks["compliance_flag_check"]["passed"]
         and checks["active_abort_check"]["passed"]

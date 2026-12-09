@@ -31,7 +31,12 @@ def build_chunk_dataframe_from_spec(
     rows: list[dict[str, Any]] = []
     for p in parsed.points:
         cmd_inner_v = p.source_value
-        if cmd_inner_v is None and 0 <= p.point_index < len(inner_grid):
+        if (
+            cmd_inner_v is None
+            and p.source_token is None
+            and parsed.schema.fmt_mode == 0
+            and 0 <= p.point_index < len(inner_grid)
+        ):
             cmd_inner_v = inner_grid[p.point_index]
 
         row: dict[str, Any] = {

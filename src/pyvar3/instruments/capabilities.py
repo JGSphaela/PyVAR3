@@ -356,6 +356,93 @@ ASU_ELIGIBLE_MODULE_TYPES: frozenset[SMUModuleType] = frozenset(
     }
 )
 
+FAMILY_COMPATIBLE_MODULE_TYPES: dict[InstrumentFamily, frozenset[SMUModuleType]] = {
+    InstrumentFamily.E5270B: frozenset(
+        {
+            SMUModuleType.E5281B,
+            SMUModuleType.E5287A,
+            SMUModuleType.E5280B,
+        }
+    ),
+    InstrumentFamily.B1500: frozenset(
+        {
+            SMUModuleType.B1517A,
+            SMUModuleType.B1511B,
+            SMUModuleType.B1510A,
+        }
+    ),
+}
+
+
+def expected_slots_for_mainframe(family: InstrumentFamily, model: str = "") -> int:
+    """Return physical slot count for ``(family, model)``."""
+    if family == InstrumentFamily.B1500:
+        return 10
+    model_upper = model.upper()
+    if "E5262" in model_upper or "E5263" in model_upper:
+        return 2
+    return 8
+
+
+def validate_manual_slots(
+    manual_slots: dict[int, SMUSlotCapability],
+    *,
+    family: InstrumentFamily,
+    expected_slots: int | None,
+    asu_slots: frozenset[int] = frozenset(),
+) -> dict[int, SMUSlotCapability]:
+    """Validate ``manual_slots`` against mainframe bounds, module family, and ASU rules."""
+    if not manual_slots:
+        raise ValueError("manual_slots fallback must define at least one SMU slot")
+
+    max_slots = (
+        expected_slots
+        if expected_slots is not None
+        else (10 if family == InstrumentFamily.B1500 else 8)
+    )
+    compatible = FAMILY_COMPATIBLE_MODULE_TYPES[family]
+    resolved_manual: dict[int, SMUSlotCapability] = {}
+    for slot_num, cap in sorted(manual_slots.items()):
+        if isinstance(slot_num, bool) or not isinstance(slot_num, int):
+            raise ValueError(f"Manual slot key must be an integer, got {slot_num!r}")
+        if not (1 <= slot_num <= max_slots):
+            raise ValueError(
+                f"Manual slot {slot_num} is outside {family.value} frame range 1..{max_slots}"
+            )
+        if not isinstance(cap, SMUSlotCapability):
+            raise ValueError(
+                f"Manual slot {slot_num} must be SMUSlotCapability, got {type(cap).__name__}"
+            )
+        if cap.slot != slot_num:
+            raise ValueError(
+                f"Manual slot key {slot_num} does not match capability slot {cap.slot}"
+            )
+        if cap.module_type not in compatible:
+            raise ValueError(
+                f"Module {cap.module_type.value} in slot {slot_num} is incompatible with "
+                f"{family.value} mainframe"
+            )
+        resolved_manual[slot_num] = cap
+
+    for slot_num in sorted(asu_slots):
+        cap = resolved_manual.get(slot_num)
+        if cap is None:
+            raise ValueError(
+                f"ASU cannot be attached to empty or missing slot {slot_num}"
+            )
+        if cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
+            raise ValueError(
+                f"ASU cannot be attached to {cap.module_type.value} in slot {slot_num}"
+            )
+        if not cap.has_verified_asu:
+            resolved_manual[slot_num] = build_slot_capability(
+                slot_num,
+                cap.module_type,
+                revision=cap.revision,
+                has_verified_asu=True,
+            )
+    return resolved_manual
+
 
 @dataclass(frozen=True)
 class ParsedUntInventory:
@@ -373,6 +460,7 @@ def parse_unt_inventory(
     mode: int = 1,
     asu_slots: frozenset[int] = frozenset(),
     expected_slots: int | None = None,
+    family: InstrumentFamily | None = None,
 ) -> ParsedUntInventory:
     """Parse ``UNT? 0`` or ``UNT? 1`` into supported, empty, and unsupported per-slot evidence.
 
@@ -422,6 +510,9 @@ def parse_unt_inventory(
             empty_slots.add(idx)
             continue
         if mod_type == SMUModuleType.UNKNOWN:
+            unsupported_slots[idx] = model_str
+            continue
+        if family is not None and mod_type not in FAMILY_COMPATIBLE_MODULE_TYPES[family]:
             unsupported_slots[idx] = model_str
             continue
         has_asu = idx in asu_slots
@@ -498,12 +589,7 @@ class MainframeInventory:
     def format_unt(self, mode: int = 1, max_slots: int | None = None) -> str:
         """Render a canonical ``UNT?`` response string for simulation/export."""
         if max_slots is None:
-            if self.family == InstrumentFamily.B1500:
-                max_slots = 10
-            elif "E5262" in self.model.upper() or "E5263" in self.model.upper():
-                max_slots = 2
-            else:
-                max_slots = 8
+            max_slots = expected_slots_for_mainframe(self.family, self.model)
         parts = []
         if mode == 1:
             parts.append(f"{self.model},{self.firmware}")
@@ -536,24 +622,38 @@ class MainframeInventory:
         if not isinstance(raw_slots, dict):
             raise ValueError("Inventory JSON 'slots' must be an object")
         family = InstrumentFamily(data["family"])
+        model = str(data["model"])
+        max_slots = expected_slots_for_mainframe(family, model)
+        compatible = FAMILY_COMPATIBLE_MODULE_TYPES[family]
         slots: dict[int, SMUSlotCapability] = {}
         for key, item in raw_slots.items():
             if not isinstance(item, dict):
                 raise ValueError(f"Inventory slot {key!r} must be an object")
             slot_num = int(key)
+            if not (1 <= slot_num <= max_slots):
+                raise ValueError(
+                    f"Inventory slot {slot_num} is outside {family.value} ({model}) "
+                    f"frame range 1..{max_slots}"
+                )
+            mod_type = SMUModuleType(item["module_type"])
+            if mod_type not in compatible:
+                raise ValueError(
+                    f"Inventory module {mod_type.value} in slot {slot_num} is incompatible "
+                    f"with {family.value}"
+                )
             has_asu = _strict_bool(
                 item.get("has_verified_asu", False),
                 field_name=f"slots[{key!r}].has_verified_asu",
             )
             slots[slot_num] = build_slot_capability(
                 slot_num,
-                SMUModuleType(item["module_type"]),
+                mod_type,
                 revision=str(item.get("revision", "")),
                 has_verified_asu=has_asu,
             )
         return cls(
             family=family,
-            model=str(data["model"]),
+            model=model,
             firmware=str(data.get("firmware", "")),
             raw_idn=str(data.get("raw_idn", "")),
             raw_unt=str(data.get("raw_unt", "")),

@@ -75,10 +75,117 @@ class RecoveryReport:
     committed_chunks: tuple[dict[str, Any], ...]
     dataframe: pd.DataFrame
     integrity_errors: tuple[str, ...] = field(default_factory=tuple)
+    status_valid: bool = True
 
     @property
     def is_clean(self) -> bool:
         return len(self.integrity_errors) == 0
+
+
+_VALID_STATUS_STATES = frozenset(
+    {"RUNNING", "COMPLETED", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
+)
+
+
+def _validate_status_metadata(
+    manifest: dict[str, Any],
+    status: dict[str, Any],
+    committed_records: Sequence[dict[str, Any]],
+    expected_total: int | None,
+) -> list[str]:
+    """Validate ``status.json`` identity, counts, and shutdown claims without losing rows."""
+    errors: list[str] = []
+
+    manifest_run_id = manifest.get("run_id")
+    if (
+        isinstance(manifest_run_id, str)
+        and manifest_run_id.strip()
+        and status.get("run_id") != manifest_run_id
+    ):
+        errors.append(
+            f"status.json run_id {status.get('run_id')!r} does not match manifest run_id "
+            f"{manifest_run_id!r}"
+        )
+
+    state = status.get("state")
+    if not isinstance(state, str) or state not in _VALID_STATUS_STATES:
+        errors.append(f"Invalid status.json state: {state!r}")
+    elif state == "RUNNING":
+        errors.append("status.json state is RUNNING (run was not finalized)")
+
+    if "expected_chunks" in status and expected_total is not None:
+        exp_c = status["expected_chunks"]
+        if isinstance(exp_c, bool) or not isinstance(exp_c, int) or exp_c != expected_total:
+            errors.append(
+                f"status.json expected_chunks {exp_c!r} != manifest total_curves {expected_total}"
+            )
+
+    actual_complete = sum(1 for r in committed_records if r.get("is_complete") is True)
+    actual_incomplete = len(committed_records) - actual_complete
+    actual_last_cid = committed_records[-1]["chunk_id"] if committed_records else None
+
+    if "completed_chunks" in status:
+        comp_c = status["completed_chunks"]
+        if isinstance(comp_c, bool) or not isinstance(comp_c, int) or comp_c != actual_complete:
+            errors.append(
+                f"status.json completed_chunks {comp_c!r} != committed complete chunks "
+                f"{actual_complete}"
+            )
+
+    if "incomplete_chunks" in status:
+        inc_c = status["incomplete_chunks"]
+        if isinstance(inc_c, bool) or not isinstance(inc_c, int) or inc_c != actual_incomplete:
+            errors.append(
+                f"status.json incomplete_chunks {inc_c!r} != committed incomplete chunks "
+                f"{actual_incomplete}"
+            )
+
+    if "last_chunk_id" in status:
+        last_cid = status["last_chunk_id"]
+        if (
+            last_cid is not None
+            and (isinstance(last_cid, bool) or not isinstance(last_cid, int))
+        ) or last_cid != actual_last_cid:
+            errors.append(
+                f"status.json last_chunk_id {last_cid!r} != committed last chunk "
+                f"{actual_last_cid!r}"
+            )
+
+    sd_rep = status.get("shutdown_report")
+    sd_confirmed: bool | None = None
+    if sd_rep is not None:
+        if not isinstance(sd_rep, dict):
+            errors.append(
+                f"Invalid status.json shutdown_report type: {type(sd_rep).__name__}"
+            )
+        else:
+            raw_conf = sd_rep.get("confirmed_safe")
+            if not isinstance(raw_conf, bool):
+                errors.append(
+                    f"Invalid status.json shutdown_report.confirmed_safe: {raw_conf!r}"
+                )
+            else:
+                sd_confirmed = raw_conf
+                if not sd_confirmed and state != "UNKNOWN_OUTPUT_STATE":
+                    errors.append(
+                        f"status.json claims {state} despite shutdown_report.confirmed_safe=False"
+                    )
+
+    if state == "COMPLETED":
+        if sd_confirmed is not True:
+            errors.append(
+                "status.json claims COMPLETED without verified shutdown_report.confirmed_safe=True"
+            )
+        if status.get("error") is not None:
+            errors.append(
+                f"status.json claims COMPLETED despite error={status.get('error')!r}"
+            )
+        if "close_errors" in status:
+            c_errs = status["close_errors"]
+            if not isinstance(c_errs, list) or len(c_errs) > 0:
+                errors.append(f"status.json claims COMPLETED despite close_errors={c_errs!r}")
+
+    return errors
 
 
 def _sanitize_slug(name: str) -> str:
@@ -1038,19 +1145,26 @@ class RunStore:
             raise StorageError(f"Corrupt manifest.json in {rdir}: {exc}") from exc
 
         status: dict[str, Any] = {}
+        status_loaded = False
+        status_errors: list[str] = []
         if status_path.is_file():
             try:
                 loaded_status = json.loads(status_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_status, dict):
                     status = loaded_status
+                    status_loaded = True
                 else:
-                    integrity_errors.append(
-                        f"Invalid status.json root type: {type(loaded_status).__name__}"
-                    )
+                    msg = f"Invalid status.json root type: {type(loaded_status).__name__}"
+                    status_errors.append(msg)
+                    integrity_errors.append(msg)
             except Exception as exc:
-                integrity_errors.append(f"Corrupt status.json: {exc}")
+                msg = f"Corrupt status.json: {exc}"
+                status_errors.append(msg)
+                integrity_errors.append(msg)
         else:
-            integrity_errors.append("Missing status.json checkpoint")
+            msg = "Missing status.json checkpoint"
+            status_errors.append(msg)
+            integrity_errors.append(msg)
 
         eff_plan = manifest.get("effective_plan")
         expected_total_raw = (
@@ -1634,8 +1748,21 @@ class RunStore:
                     f"0..{expected_total - 1}"
                 )
 
+        if status_loaded:
+            for st_err in _validate_status_metadata(
+                manifest, status, committed_records, expected_total
+            ):
+                if st_err not in status_errors:
+                    status_errors.append(st_err)
+                if st_err not in integrity_errors:
+                    integrity_errors.append(st_err)
+
         if status.get("state") == "COMPLETED" and integrity_errors:
-            integrity_errors.append("status.json claims COMPLETED despite integrity errors")
+            claim_err = "status.json claims COMPLETED despite integrity errors"
+            if claim_err not in status_errors:
+                status_errors.append(claim_err)
+            if claim_err not in integrity_errors:
+                integrity_errors.append(claim_err)
 
         return RecoveryReport(
             run_dir=rdir,
@@ -1644,4 +1771,5 @@ class RunStore:
             committed_chunks=tuple(committed_records),
             dataframe=df,
             integrity_errors=tuple(integrity_errors),
+            status_valid=(len(status_errors) == 0),
         )

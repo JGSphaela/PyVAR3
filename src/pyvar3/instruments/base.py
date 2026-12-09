@@ -18,14 +18,14 @@ from pyvar3.exceptions import (
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
-    ASU_ELIGIBLE_MODULE_TYPES,
     ADCType,
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
     SweepMode,
-    build_slot_capability,
+    expected_slots_for_mainframe,
     parse_unt_inventory,
+    validate_manual_slots,
 )
 from pyvar3.instruments.flex_parser import (
     FMT_COMMA_TERMINATED,
@@ -220,7 +220,6 @@ class SMUInstrumentBackend(ABC):
         return self.session.transport
 
     def connect(self) -> None:
-        self._session_unconfirmed_shutdown = None
         self.session.open()
         try:
             self.safety_latch.bind_canonical_resource(
@@ -230,6 +229,7 @@ class SMUInstrumentBackend(ABC):
         except Exception:
             self.session.close()
             raise
+        self._session_unconfirmed_shutdown = None
 
     def close(self) -> list[str]:
         return self.session.close()
@@ -267,24 +267,12 @@ class SMUInstrumentBackend(ABC):
                     self.family.value,
                     unt_unavailable_exc,
                 )
-                resolved_manual = dict(manual_slots)
-                for slot_num in sorted(asu_slots):
-                    cap = resolved_manual.get(slot_num)
-                    if cap is None:
-                        raise ValueError(
-                            f"ASU cannot be attached to empty or missing slot {slot_num}"
-                        )
-                    if cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
-                        raise ValueError(
-                            f"ASU cannot be attached to {cap.module_type.value} in slot {slot_num}"
-                        )
-                    if not cap.has_verified_asu:
-                        resolved_manual[slot_num] = build_slot_capability(
-                            slot_num,
-                            cap.module_type,
-                            revision=cap.revision,
-                            has_verified_asu=True,
-                        )
+                resolved_manual = validate_manual_slots(
+                    manual_slots,
+                    family=self.family,
+                    expected_slots=expected_slots,
+                    asu_slots=asu_slots,
+                )
                 return raw_unt, resolved_manual, False
             raise unt_unavailable_exc
 
@@ -303,6 +291,7 @@ class SMUInstrumentBackend(ABC):
             mode=1,
             asu_slots=frozenset(),
             expected_slots=expected_slots,
+            family=self.family,
         )
         if manual_slots is not None:
             conflict = False
@@ -348,6 +337,7 @@ class SMUInstrumentBackend(ABC):
                 mode=1,
                 asu_slots=asu_slots,
                 expected_slots=expected_slots,
+                family=self.family,
             )
         return raw_unt, parsed.supported_slots, True
 
@@ -1089,14 +1079,7 @@ class SMUInstrumentBackend(ABC):
             except Exception as exc:
                 errors.append(f"Shutdown *IDN? model identification failed: {exc}")
 
-        if self.family == InstrumentFamily.B1500:
-            expected_lop_slots = 10
-        elif detected_model is not None and (
-            "E5262" in detected_model.upper() or "E5263" in detected_model.upper()
-        ):
-            expected_lop_slots = 2
-        else:
-            expected_lop_slots = 8
+        expected_lop_slots = expected_slots_for_mainframe(self.family, detected_model or "")
 
         if check_lop:
             try:

@@ -991,9 +991,9 @@ def test_run_store_recovers_chunk0_via_canonical_manifest_header_and_quarantines
             raise OSError(errno.EIO, "Simulated raw chunk I/O error")
         return orig_read_bytes(self)
 
-    monkeypatch.setattr(Path, "read_bytes", _eio_read_bytes)
-    rec2 = RunStore.recover(res2.run_dir)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_bytes", _eio_read_bytes)
+        rec2 = RunStore.recover(res2.run_dir)
     assert rec2.is_clean is False
     assert len(rec2.dataframe) == 10
     assert any(
@@ -1066,3 +1066,77 @@ def test_run_store_rejects_damaged_journal_row_count_and_outer_coordinates(tmp_p
     assert any("Journal outer_coords for chunk 1" in e for e in rec_oc_raw.integrity_errors)
     chunk1_raw = rec_oc_raw.dataframe[rec_oc_raw.dataframe["chunk_id"] == 1]
     assert chunk1_raw["set_Sense_V"].unique().tolist() == [pytest.approx(0.1)]
+
+
+def test_run_store_and_export_reject_foreign_and_contradictory_status_metadata(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_a = SweepEngine(
+        E5270BBackend("MOCK::STATUS_A", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "run_a")
+    res_b = SweepEngine(
+        E5270BBackend("MOCK::STATUS_B", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "run_b")
+
+    orig_status_a_bytes = (res_a.run_dir / "status.json").read_bytes()
+    orig_status_b_bytes = (res_b.run_dir / "status.json").read_bytes()
+
+    # 1. Substituting status.json from another completed run preserves rows, flags run_id
+    #    mismatch (is_clean=False, status_valid=False), and export refuses COMPLETED attestation.
+    (res_a.run_dir / "status.json").write_bytes(orig_status_b_bytes)
+    rec_foreign = RunStore.recover(res_a.run_dir)
+    assert len(rec_foreign.dataframe) == 10
+    assert rec_foreign.is_clean is False
+    assert rec_foreign.status_valid is False
+    assert any("does not match manifest run_id" in e for e in rec_foreign.integrity_errors)
+
+    exp_foreign = export_derivative_csv(res_a.run_dir, tmp_path / "export_foreign.csv")
+    meta_foreign = json.loads(
+        next(
+            line.removeprefix("# manifest: ")
+            for line in exp_foreign.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# manifest: ")
+        )
+    )
+    assert meta_foreign["state"] == "UNVERIFIED"
+    assert meta_foreign["status_verified"] is False
+    assert meta_foreign["unverified_status_state"] == "COMPLETED"
+    assert meta_foreign["integrity_clean"] is False
+
+    # Restore clean status_a, then inject COMPLETED with shutdown_report.confirmed_safe=False.
+    (res_a.run_dir / "status.json").write_bytes(orig_status_a_bytes)
+    st_unsafe = json.loads(orig_status_a_bytes.decode("utf-8"))
+    st_unsafe["shutdown_report"]["confirmed_safe"] = False
+    (res_a.run_dir / "status.json").write_text(json.dumps(st_unsafe, indent=2), encoding="utf-8")
+
+    rec_unsafe = RunStore.recover(res_a.run_dir)
+    assert len(rec_unsafe.dataframe) == 10
+    assert rec_unsafe.is_clean is False
+    assert rec_unsafe.status_valid is False
+    assert any("confirmed_safe=False" in e for e in rec_unsafe.integrity_errors)
+
+    exp_unsafe = export_derivative_csv(res_a.run_dir, tmp_path / "export_unsafe.csv")
+    meta_unsafe = json.loads(
+        next(
+            line.removeprefix("# manifest: ")
+            for line in exp_unsafe.read_text(encoding="utf-8").splitlines()
+            if line.startswith("# manifest: ")
+        )
+    )
+    assert meta_unsafe["state"] == "UNVERIFIED"
+    assert meta_unsafe["status_verified"] is False
+    assert meta_unsafe["integrity_clean"] is False
+
+    # Also catch unfinalized RUNNING status and count mismatches.
+    st_running = json.loads(orig_status_a_bytes.decode("utf-8"))
+    st_running["state"] = "RUNNING"
+    st_running["completed_chunks"] = 1
+    (res_a.run_dir / "status.json").write_text(json.dumps(st_running, indent=2), encoding="utf-8")
+    rec_running = RunStore.recover(res_a.run_dir)
+    assert len(rec_running.dataframe) == 10
+    assert rec_running.is_clean is False
+    assert rec_running.status_valid is False
+    assert any("RUNNING" in e for e in rec_running.integrity_errors)
+    assert any("completed_chunks" in e for e in rec_running.integrity_errors)

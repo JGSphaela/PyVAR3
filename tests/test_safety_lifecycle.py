@@ -2685,11 +2685,12 @@ def test_sweep_engine_single_latch_snapshot_prevents_second_read_masking_setup_f
             raise OSError(errno.EIO, "Simulated unwind EIO")
         orig_sync2()
 
-    monkeypatch.setattr(b2, "initialize_session", _fail_setup2)
-    monkeypatch.setattr(b2.safety_latch, "_sync_from_disk_locked", _eio_on_unwind)
+    with monkeypatch.context() as mp:
+        mp.setattr(b2, "initialize_session", _fail_setup2)
+        mp.setattr(b2.safety_latch, "_sync_from_disk_locked", _eio_on_unwind)
 
-    with pytest.raises(InstrumentError, match="Simulated setup failure 2") as exc2:
-        SweepEngine(b2).run(_resistor_plan(), tmp_path / "single_snap_2")
+        with pytest.raises(InstrumentError, match="Simulated setup failure 2") as exc2:
+            SweepEngine(b2).run(_resistor_plan(), tmp_path / "single_snap_2")
 
     assert any("not confirmed" in n for n in getattr(exc2.value, "__notes__", []))
     assert {"IN", "CL", "CM 0"} <= {cmd for op, cmd in tr2.history if op == "WRITE"}
@@ -2698,7 +2699,6 @@ def test_sweep_engine_single_latch_snapshot_prevents_second_read_masking_setup_f
     status2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
     assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
     assert status2["shutdown_report"]["reason"] == "latch_read_error"
-    monkeypatch.undo()
     SafetyLatch("MOCK::SINGLE_SNAP_EIO").acknowledge_recovery("Test cleanup after single snap EIO")
 
 
@@ -2896,8 +2896,6 @@ def test_terminal_acquisition_shuts_down_before_blocked_observers_and_commit(tmp
         )
         return orig_commit(self, chunk)
 
-    monkeypatch.setattr(RunStore, "commit_chunk", _recording_commit)
-
     def _blocking_on_chunk1(_chunk):
         snapshots1.append(
             ("on_chunk", set(emu1.enabled_channels), emu1.handle_query("LOP?").strip())
@@ -2943,15 +2941,16 @@ def test_terminal_acquisition_shuts_down_before_blocked_observers_and_commit(tmp
         except BaseException as exc:
             exc_holder.append(exc)
 
-    th = threading.Thread(target=_runner)
-    th.start()
-    assert chunk_entered.wait(timeout=3.0)
-    # While observer is still blocked, outputs MUST already be disconnected!
-    assert emu1.enabled_channels == set()
-    assert emu1.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
-    release_cb.set()
-    th.join(timeout=3.0)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(RunStore, "commit_chunk", _recording_commit)
+        th = threading.Thread(target=_runner)
+        th.start()
+        assert chunk_entered.wait(timeout=3.0)
+        # While observer is still blocked, outputs MUST already be disconnected!
+        assert emu1.enabled_channels == set()
+        assert emu1.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        release_cb.set()
+        th.join(timeout=3.0)
 
     assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)
     assert exc_holder[0].shutdown_report.confirmed_safe is True
@@ -3041,20 +3040,20 @@ def test_reused_backend_unknown_latch_never_reuses_prior_safe_shutdown_report(
             raise PermissionError(errno.EACCES, "Simulated EACCES on latch dir")
         return orig_scandir(path)
 
-    monkeypatch.setattr(safety_mod.os, "scandir", _perm_scandir)
     orig_init = backend.initialize_session
 
     def _init_with_perm(**kwargs):
         inject["perm"] = True
         return orig_init(**kwargs)
 
-    monkeypatch.setattr(backend, "initialize_session", _init_with_perm)
+    with monkeypatch.context() as mp:
+        mp.setattr(safety_mod.os, "scandir", _perm_scandir)
+        mp.setattr(backend, "initialize_session", _init_with_perm)
 
-    with pytest.raises(SafetyLatchError, match="Simulated EACCES"):
-        SweepEngine(backend).run(_resistor_plan(), tmp_path / "run2")
+        with pytest.raises(SafetyLatchError, match="Simulated EACCES"):
+            SweepEngine(backend).run(_resistor_plan(), tmp_path / "run2")
 
     inject["perm"] = False
-    monkeypatch.undo()
     run2_dir = next((tmp_path / "run2").iterdir())
     status2 = json.loads((run2_dir / "status.json").read_text(encoding="utf-8"))
     assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
@@ -3072,12 +3071,12 @@ def test_reused_backend_unknown_latch_never_reuses_prior_safe_shutdown_report(
                 os.chmod(latch_dir, 0o111)
                 return orig_init(**kwargs)
 
-            monkeypatch.setattr(backend, "initialize_session", _chmod_init)
-            with pytest.raises(SafetyLatchError):
-                SweepEngine(backend).run(_resistor_plan(), tmp_path / "run3_posix")
+            with monkeypatch.context() as mp:
+                mp.setattr(backend, "initialize_session", _chmod_init)
+                with pytest.raises(SafetyLatchError):
+                    SweepEngine(backend).run(_resistor_plan(), tmp_path / "run3_posix")
         finally:
             os.chmod(latch_dir, 0o755)
-            monkeypatch.undo()
         run3_dir = next((tmp_path / "run3_posix").iterdir())
         status3 = json.loads((run3_dir / "status.json").read_text(encoding="utf-8"))
         assert status3["state"] == "UNKNOWN_OUTPUT_STATE"
@@ -3151,10 +3150,11 @@ def test_initialize_session_cleanup_latch_write_failure_preserves_original_setup
             )
         return orig_persist(state, reason)
 
-    monkeypatch.setattr(backend.safety_latch, "_persist_state_locked", _enospc_on_second_persist)
+    with monkeypatch.context() as mp:
+        mp.setattr(backend.safety_latch, "_persist_state_locked", _enospc_on_second_persist)
 
-    with pytest.raises(CommunicationLostError, match="BC") as exc_info:
-        SweepEngine(backend).run(_resistor_plan(), tmp_path / "setup_enospc")
+        with pytest.raises(CommunicationLostError, match="BC") as exc_info:
+            SweepEngine(backend).run(_resistor_plan(), tmp_path / "setup_enospc")
 
     notes = " | ".join(str(n) for n in getattr(exc_info.value, "__notes__", ()))
     assert "No space left on device" in notes
@@ -3167,7 +3167,6 @@ def test_initialize_session_cleanup_latch_write_failure_preserves_original_setup
     assert "CL failed" in sd_errs
     assert "No space left on device" in sd_errs
 
-    monkeypatch.undo()
     SafetyLatch(res).acknowledge_recovery("Test cleanup after setup enospc")
 
 
@@ -3240,3 +3239,396 @@ def test_visa_close_failure_surfaced_separately_from_electrical_safety(tmp_path)
         SweepEngine(b4).run(_resistor_plan(), tmp_path / "close_with_primary")
     assert getattr(exc4.value, "close_errors", ())
     assert emu4.enabled_channels == set()
+
+
+def test_cancel_during_nonterminal_commit_shuts_down_before_observers(tmp_path, monkeypatch):
+    from pyvar3.storage.run_store import RunStore
+
+    plan_2curve = ExperimentPlan(
+        name="two_curve_commit_cancel",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    orig_commit = RunStore.commit_chunk
+
+    for req_kind in ("active", "stop_after_curve"):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        backend = E5270BBackend(
+            f"MOCK::COMMIT_CANCEL_{req_kind}",
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        tok = CancellationToken()
+        observed: list[tuple[str, int, set[int], str, float]] = []
+
+        def _cancelling_commit(self, chunk, _t=tok, _e=emu, _k=req_kind):
+            receipt = orig_commit(self, chunk)
+            if chunk.chunk_id == 0:
+                # Right as first non-terminal commit completes, channels are still connected @ 0.1V
+                assert _e.enabled_channels == {4, 5}
+                assert _e.forced_voltages.get(5) == pytest.approx(0.1)
+                if _k == "active":
+                    _t.request_active_abort("Cancel right as commit 0 finishes")
+                else:
+                    _t.request_stop_after_curve("Stop right as commit 0 finishes")
+            return receipt
+
+        def _on_chunk(chunk):
+            observed.append(
+                (
+                    "on_chunk",
+                    chunk.chunk_id,
+                    set(emu.enabled_channels),
+                    emu.handle_query("LOP?").strip(),
+                    emu.forced_voltages.get(5, 0.0),
+                )
+            )
+
+        def _on_progress(cur, _tot, _el):
+            observed.append(
+                (
+                    "on_progress",
+                    cur,
+                    set(emu.enabled_channels),
+                    emu.handle_query("LOP?").strip(),
+                    emu.forced_voltages.get(5, 0.0),
+                )
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(RunStore, "commit_chunk", _cancelling_commit)
+            with pytest.raises(MeasurementAbortedError) as exc_info:
+                SweepEngine(backend).run(
+                    plan_2curve,
+                    tmp_path / f"commit_cancel_{req_kind}",
+                    cancel_token=tok,
+                    on_chunk=_on_chunk,
+                    on_progress=_on_progress,
+                )
+
+        assert exc_info.value.shutdown_report.confirmed_safe is True
+        assert observed == [
+            ("on_chunk", 0, set(), "LOP00,00,00,00,00,00,00,00", 0.0),
+            ("on_progress", 1, set(), "LOP00,00,00,00,00,00,00,00", 0.0),
+        ]
+        assert emu.enabled_channels == set()
+
+
+def test_terminal_shutdown_transient_cl_retries_and_persistent_skips_observers(tmp_path):
+    # 1. Transient failure on first shutdown CL on final curve:
+    #    bounded retry succeeds BEFORE on_chunk/on_progress enter, disconnecting outputs -> SAFE.
+    res1 = "MOCK::TERM_SD_TRANSIENT"
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1 = MockVisaTransport(emu1)
+    orig_write1 = tr1.write
+    cl_calls1 = {"n": 0}
+
+    def _fail_first_cl_only(cmd: str) -> None:
+        if cmd.strip().upper() == "CL":
+            cl_calls1["n"] += 1
+            if cl_calls1["n"] == 1:
+                raise TransportError("Transient CL failure on first shutdown attempt")
+        orig_write1(cmd)
+
+    tr1.write = _fail_first_cl_only  # type: ignore[method-assign]
+    b1 = E5270BBackend(res1, transport_factory=lambda _r, _t: tr1)
+    obs1: list[tuple[str, set[int], SafetyState, str]] = []
+    run_res1 = SweepEngine(b1).run(
+        _resistor_plan(),
+        tmp_path / "term_sd_transient",
+        on_chunk=lambda _c: obs1.append(
+            (
+                "on_chunk",
+                set(emu1.enabled_channels),
+                b1.safety_latch.state,
+                emu1.handle_query("LOP?").strip(),
+            )
+        ),
+        on_progress=lambda _cur, _tot, _el: obs1.append(
+            (
+                "on_progress",
+                set(emu1.enabled_channels),
+                b1.safety_latch.state,
+                emu1.handle_query("LOP?").strip(),
+            )
+        ),
+    )
+    assert cl_calls1["n"] == 2
+    assert run_res1.final_state == "COMPLETED"
+    assert run_res1.shutdown_report.confirmed_safe is True
+    assert b1.safety_latch.state == SafetyState.SAFE
+    assert obs1 == [
+        ("on_chunk", set(), SafetyState.SAFE, "LOP00,00,00,00,00,00,00,00"),
+        ("on_progress", set(), SafetyState.SAFE, "LOP00,00,00,00,00,00,00,00"),
+    ]
+
+    # 2. Persistent CL failure on final curve: retries once (2 total attempts), preserves chunk,
+    #    skips user callbacks completely, closes VISA, latches UNKNOWN_OUTPUT_STATE, raises!
+    res2 = "MOCK::TERM_SD_PERSIST"
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2, faults=FaultInjectionConfig(fail_shutdown_cmd_prefix="CL"))
+    orig_write2 = tr2.write
+    cl_calls2 = {"n": 0}
+
+    def _count_cl(cmd: str) -> None:
+        if cmd.strip().upper() == "CL":
+            cl_calls2["n"] += 1
+        orig_write2(cmd)
+
+    tr2.write = _count_cl  # type: ignore[method-assign]
+    b2 = E5270BBackend(res2, transport_factory=lambda _r, _t: tr2)
+    callback_entered: list[str] = []
+    with pytest.raises(ShutdownError, match="CL failed"):
+        SweepEngine(b2).run(
+            _resistor_plan(),
+            tmp_path / "term_sd_persist",
+            on_chunk=lambda _c: callback_entered.append("on_chunk"),
+            on_progress=lambda *_a: callback_entered.append("on_progress"),
+        )
+    assert cl_calls2["n"] == 2
+    assert callback_entered == []
+    assert tr2.closed is True
+    run_dir2 = next((tmp_path / "term_sd_persist").iterdir())
+    status2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
+    assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert status2["completed_chunks"] == 1
+    assert b2.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    SafetyLatch(res2).acknowledge_recovery("Test cleanup after persistent shutdown failure")
+
+    # 3. Transient CL failure inside initialize_session(reset_instrument=True) gets bounded
+    #    teardown retry while preserving the original setup error.
+    res3 = "MOCK::INIT_SD_TRANSIENT"
+    emu3 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr3 = MockVisaTransport(emu3)
+    orig_write3 = tr3.write
+    cl_calls3 = {"n": 0}
+
+    def _fail_rst_and_first_cl(cmd: str) -> None:
+        u = cmd.strip().upper()
+        if u == "*RST":
+            emu3.handle_write("CN 4,5")
+            raise InstrumentTimeoutError("Injected *RST failure")
+        if u == "CL":
+            cl_calls3["n"] += 1
+            if cl_calls3["n"] == 1:
+                raise TransportError("Transient CL failure in initialize_session")
+        orig_write3(cmd)
+
+    tr3.write = _fail_rst_and_first_cl  # type: ignore[method-assign]
+    b3 = E5270BBackend(res3, transport_factory=lambda _r, _t: tr3)
+    with pytest.raises(InstrumentTimeoutError, match="Injected \\*RST failure"):
+        SweepEngine(b3).run(_resistor_plan(), tmp_path / "init_sd_transient")
+    assert cl_calls3["n"] == 2
+    assert emu3.enabled_channels == set()
+    assert b3.safety_latch.state == SafetyState.SAFE
+
+
+def test_rejected_duplicate_connect_preserves_session_unconfirmed_shutdown():
+    from pyvar3.experiment.compiler import PlanCompiler
+
+    inv = default_lab_e5270b_inventory(verified_via_discovery=True)
+    compiled = PlanCompiler.compile(_resistor_plan(), inv)
+
+    res = "MOCK::DUP_CONNECT_UNCONFIRMED"
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    backend = E5270BBackend(
+        res, transport_factory=lambda _r, _t: MockVisaTransport(emu, faults=faults)
+    )
+    try:
+        with backend:
+            backend.initialize_session()
+            backend.configure_sweep(compiled.execution_config)
+            assert emu.enabled_channels == {4, 5}
+            rep = backend.verified_safe_shutdown("transient unconfirmed CL")
+            assert rep.confirmed_safe is False
+            assert backend.session_unconfirmed_shutdown is not None
+
+            # Rejected duplicate/nested connect() MUST NOT clear _session_unconfirmed_shutdown.
+            with pytest.raises(ResourceBusyError):
+                backend.connect()
+            with pytest.raises(ResourceBusyError):
+                with backend:
+                    pass
+            assert backend.session_unconfirmed_shutdown is not None
+
+            faults.fail_shutdown_cmd_prefix = None
+        # Outer __exit__() still retries CL and disconnects both channels!
+        assert emu.enabled_channels == set()
+        assert emu.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert backend.safety_latch.state == SafetyState.SAFE
+    finally:
+        SafetyLatch(res).acknowledge_recovery("Test cleanup after duplicate connect")
+
+
+def test_manual_inventory_fallback_validates_frame_slot_bounds_and_module_family():
+    from pyvar3.exceptions import PlanValidationError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.capabilities import MainframeInventory
+
+    def _no_unt_backend(family: InstrumentFamily, model: str, res_id: str):
+        inv = MainframeInventory(
+            family=family,
+            model=model,
+            firmware="B.01.00",
+            raw_idn=f"Agilent Technologies,{model},0,B.01.00",
+            raw_unt="",
+            slots={},
+            verified_via_discovery=False,
+        )
+        emu = FlexInstrumentEmulator(family=family, inventory=inv)
+        tr = MockVisaTransport(emu)
+        orig_q = tr.query
+
+        def _query_no_unt(cmd: str) -> str:
+            if cmd.strip().upper().startswith("UNT?"):
+                raise ProtocolError("UNT? unsupported")
+            return orig_q(cmd)
+
+        tr.query = _query_no_unt  # type: ignore[method-assign]
+        if family == InstrumentFamily.E5270B:
+            return E5270BBackend(res_id, transport_factory=lambda _r, _t: tr), tr
+        return B1500Backend(res_id, transport_factory=lambda _r, _t: tr), tr
+
+    # 1. E5270B (8 slots) rejects manual slots 9 and 10 and B15xx modules.
+    b_5270, tr_5270 = _no_unt_backend(InstrumentFamily.E5270B, "E5270B", "MOCK::MANUAL_5270")
+    b_5270.connect()
+    try:
+        with pytest.raises(ValueError, match="outside E5270B frame range 1..8"):
+            b_5270.discover_inventory(
+                manual_slots={
+                    9: build_slot_capability(9, SMUModuleType.E5287A),
+                    10: build_slot_capability(10, SMUModuleType.E5287A),
+                }
+            )
+        with pytest.raises(ValueError, match="incompatible with E5270B"):
+            b_5270.discover_inventory(
+                manual_slots={1: build_slot_capability(1, SMUModuleType.B1517A)}
+            )
+        with pytest.raises(ValueError, match="must define at least one SMU slot"):
+            b_5270.discover_inventory(manual_slots={})
+        with pytest.raises(ValueError, match="does not match capability slot"):
+            b_5270.discover_inventory(
+                manual_slots={1: build_slot_capability(2, SMUModuleType.E5287A)}
+            )
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE"))
+            for op, cmd in tr_5270.history
+        )
+    finally:
+        b_5270.close()
+
+    # 2. 2-slot E5262A and E5263A reject manual slots outside 1..2.
+    for model in ("E5262A", "E5263A"):
+        b_2, tr_2 = _no_unt_backend(InstrumentFamily.E5270B, model, f"MOCK::MANUAL_{model}")
+        b_2.connect()
+        try:
+            with pytest.raises(ValueError, match="outside E5270B frame range 1..2"):
+                b_2.discover_inventory(
+                    manual_slots={3: build_slot_capability(3, SMUModuleType.E5287A)}
+                )
+            inv_ok = b_2.discover_inventory(
+                manual_slots={
+                    1: build_slot_capability(1, SMUModuleType.E5287A),
+                    2: build_slot_capability(2, SMUModuleType.E5287A),
+                }
+            )
+            assert inv_ok.verified_via_discovery is False
+            assert sorted(inv_ok.slots) == [1, 2]
+            assert not any(
+                op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE"))
+                for op, cmd in tr_2.history
+            )
+        finally:
+            b_2.close()
+
+    # 3. B1500 rejects E528x modules in manual_slots and accepts slots 9/10 for B15xx.
+    b_1500, tr_1500 = _no_unt_backend(InstrumentFamily.B1500, "B1500A", "MOCK::MANUAL_B1500")
+    b_1500.connect()
+    try:
+        with pytest.raises(ValueError, match="incompatible with B1500"):
+            b_1500.discover_inventory(
+                manual_slots={1: build_slot_capability(1, SMUModuleType.E5287A)}
+            )
+        inv_b = b_1500.discover_inventory(
+            manual_slots={
+                9: build_slot_capability(9, SMUModuleType.B1517A),
+                10: build_slot_capability(10, SMUModuleType.B1511B),
+            }
+        )
+        assert sorted(inv_b.slots) == [9, 10]
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE"))
+            for op, cmd in tr_1500.history
+        )
+    finally:
+        b_1500.close()
+
+    # 4. PlanCompiler & MainframeInventory.from_dict enforce defense-in-depth too.
+    bad_e5270_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots={9: build_slot_capability(9, SMUModuleType.E5287A)},
+        verified_via_discovery=False,
+    )
+    bad_plan = ExperimentPlan(
+        name="bad_slot_9",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(TerminalMapping(role="Force", slot=9, measure_current=True),),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-3
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0},
+            max_abs_current_by_role={"Force": 1e-2},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(PlanValidationError, match="outside E5270B .* frame range 1..8"):
+        PlanCompiler.compile(bad_plan, bad_e5270_inv)
+    with pytest.raises(ValueError, match="outside E5270B .* frame range 1..8"):
+        MainframeInventory.from_dict(bad_e5270_inv.to_dict())
+
+    cross_family_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots={1: build_slot_capability(1, SMUModuleType.B1517A)},
+        verified_via_discovery=False,
+    )
+    with pytest.raises(ValueError, match="incompatible with E5270B"):
+        MainframeInventory.from_dict(cross_family_inv.to_dict())

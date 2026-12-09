@@ -12,12 +12,14 @@ from pyvar3.instruments.capabilities import (
     ADCType,
     InstrumentFamily,
     MainframeInventory,
+    ParsedUntInventory,
     SMUModuleType,
     SMUSlotCapability,
     SweepMode,
     build_slot_capability,
     default_b1500_inventory,
     default_lab_e5270b_inventory,
+    parse_unt_inventory,
     parse_unt_response,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
@@ -34,6 +36,7 @@ from pyvar3.instruments.safety import (
     CancellationToken,
     CancelMode,
     SafetyLatch,
+    SafetyLatchSnapshot,
     SafetyState,
     ShutdownReport,
 )
@@ -53,10 +56,12 @@ __all__ = [
     "ParsedPointRecord",
     "ParsedSweepResult",
     "ParsedToken",
+    "ParsedUntInventory",
     "SMUInstrumentBackend",
     "SMUModuleType",
     "SMUSlotCapability",
     "SafetyLatch",
+    "SafetyLatchSnapshot",
     "SafetyState",
     "ShutdownReport",
     "StatusFlag",
@@ -70,5 +75,6 @@ __all__ = [
     "default_b1500_inventory",
     "default_lab_e5270b_inventory",
     "parse_sweep_response",
+    "parse_unt_inventory",
     "parse_unt_response",
 ]

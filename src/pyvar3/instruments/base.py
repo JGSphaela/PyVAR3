@@ -13,15 +13,18 @@ from pyvar3.exceptions import (
     InstrumentError,
     InstrumentTimeoutError,
     ProtocolError,
+    ShutdownError,
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
+    ASU_ELIGIBLE_MODULE_TYPES,
     ADCType,
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
     SweepMode,
-    parse_unt_response,
+    build_slot_capability,
+    parse_unt_inventory,
 )
 from pyvar3.instruments.flex_parser import (
     FMT_COMMA_TERMINATED,
@@ -31,7 +34,13 @@ from pyvar3.instruments.flex_parser import (
     parse_sweep_response,
 )
 from pyvar3.instruments.resource_id import is_concrete_visa_resource, resolve_visa_identity
-from pyvar3.instruments.safety import CancellationToken, SafetyLatch, SafetyState, ShutdownReport
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    SafetyLatch,
+    SafetyState,
+    ShutdownReport,
+    attach_exception_note,
+)
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.transport import VisaTransport
 
@@ -234,10 +243,9 @@ class SMUInstrumentBackend(ABC):
         manual_slots: dict[int, SMUSlotCapability] | None = None,
         expected_slots: int | None = None,
     ) -> tuple[str, dict[int, SMUSlotCapability], bool]:
-        """Query live `UNT? 1` first; reject manual_slots conflict and validate ASU overrides."""
+        """Query live `UNT? 1`; preserve per-slot live evidence and reject conflicts."""
         raw_unt = ""
-        base_live_slots: dict[int, SMUSlotCapability] = {}
-        live_exc: Exception | None = None
+        unt_unavailable_exc: Exception | None = None
         try:
             raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
             codes = self._query_errors()
@@ -246,48 +254,93 @@ class SMUInstrumentBackend(ABC):
                     f"{self.family.value} reported errors during inventory query: {codes}",
                     error_codes=tuple(codes),
                 )
-            _, parsed_slots = parse_unt_response(
+            if not raw_unt:
+                raise ProtocolError(f"Empty {self.family.value} UNT? 1 response")
+        except Exception as exc:
+            unt_unavailable_exc = exc
+
+        if unt_unavailable_exc is not None:
+            if manual_slots is not None:
+                logger.warning(
+                    "Live UNT? 1 discovery failed for %s (%s); using manual_slots fallback",
+                    self.family.value,
+                    unt_unavailable_exc,
+                )
+                resolved_manual = dict(manual_slots)
+                for slot_num in sorted(asu_slots):
+                    cap = resolved_manual.get(slot_num)
+                    if cap is None:
+                        raise ValueError(
+                            f"ASU cannot be attached to empty or missing slot {slot_num}"
+                        )
+                    if cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
+                        raise ValueError(
+                            f"ASU cannot be attached to {cap.module_type.value} in slot {slot_num}"
+                        )
+                    if not cap.has_verified_asu:
+                        resolved_manual[slot_num] = build_slot_capability(
+                            slot_num,
+                            cap.module_type,
+                            revision=cap.revision,
+                            has_verified_asu=True,
+                        )
+                return raw_unt, resolved_manual, False
+            raise unt_unavailable_exc
+
+        # Live UNT? 1 returned a response: NEVER fall back to stale manual_slots once
+        # live per-slot hardware evidence is available.
+        parsed = parse_unt_inventory(
+            raw_unt,
+            mode=1,
+            asu_slots=frozenset(),
+            expected_slots=expected_slots,
+        )
+        if manual_slots is not None:
+            conflict = False
+            live_desc: dict[int, str] = {}
+            all_slots = sorted(
+                set(parsed.supported_slots) | set(manual_slots)
+            )
+            for slot_num in all_slots:
+                manual_cap = manual_slots.get(slot_num)
+                if slot_num in parsed.supported_slots:
+                    live_mod = parsed.supported_slots[slot_num].module_type.value
+                    live_desc[slot_num] = live_mod
+                    if manual_cap is None or manual_cap.module_type.value != live_mod:
+                        conflict = True
+                elif slot_num in parsed.unsupported_slots:
+                    live_desc[slot_num] = parsed.unsupported_slots[slot_num]
+                    conflict = True
+                else:
+                    live_desc[slot_num] = "empty"
+                    conflict = True
+            if conflict:
+                manual_map = {s: c.module_type.value for s, c in sorted(manual_slots.items())}
+                raise ProtocolError(
+                    f"Live UNT? 1 slot discovery {live_desc} conflicts with "
+                    f"manual_slots fallback {manual_map}"
+                )
+
+        if not parsed.supported_slots:
+            raise ProtocolError(
+                f"No SMU modules detected in {self.family.value} UNT? 1 response: {raw_unt!r}"
+            )
+
+        if parsed.unsupported_slots:
+            logger.warning(
+                "Ignoring unsupported/non-SMU module(s) in %s UNT? 1 response: %s",
+                self.family.value,
+                dict(sorted(parsed.unsupported_slots.items())),
+            )
+
+        if asu_slots:
+            parsed = parse_unt_inventory(
                 raw_unt,
                 mode=1,
-                asu_slots=frozenset(),
+                asu_slots=asu_slots,
                 expected_slots=expected_slots,
             )
-            if not parsed_slots:
-                raise ProtocolError(
-                    f"No SMU modules detected in {self.family.value} UNT? 1 response: {raw_unt!r}"
-                )
-            base_live_slots = parsed_slots
-        except Exception as exc:
-            live_exc = exc
-
-        if live_exc is None:
-            if manual_slots is not None:
-                live_map = {s: c.module_type.value for s, c in sorted(base_live_slots.items())}
-                manual_map = {s: c.module_type.value for s, c in sorted(manual_slots.items())}
-                if live_map != manual_map:
-                    raise ProtocolError(
-                        f"Live UNT? 1 slot discovery {live_map} conflicts with "
-                        f"manual_slots fallback {manual_map}"
-                    )
-            if asu_slots:
-                _, live_slots = parse_unt_response(
-                    raw_unt,
-                    mode=1,
-                    asu_slots=asu_slots,
-                    expected_slots=expected_slots,
-                )
-                return raw_unt, live_slots, True
-            return raw_unt, base_live_slots, True
-
-        if manual_slots is not None:
-            logger.warning(
-                "Live UNT? 1 discovery failed for %s (%s); using manual_slots fallback",
-                self.family.value,
-                live_exc,
-            )
-            return raw_unt, dict(manual_slots), False
-
-        raise live_exc
+        return raw_unt, parsed.supported_slots, True
 
     def _query_errors(self) -> list[int]:
         raw = self.transport.query(fc.cmd_query_error(0))
@@ -1066,7 +1119,7 @@ class SMUInstrumentBackend(ABC):
             latch_read_exc: Exception | None = None
             if not need_shutdown:
                 try:
-                    need_shutdown = self.safety_latch.state == SafetyState.ENERGIZED
+                    need_shutdown = self.safety_latch.snapshot().state == SafetyState.ENERGIZED
                 except Exception as exc:
                     latch_read_exc = exc
                     need_shutdown = self.session.is_open
@@ -1075,15 +1128,55 @@ class SMUInstrumentBackend(ABC):
                     "context manager exit" if latch_read_exc is None else "latch_read_error"
                 )
                 try:
-                    self.verified_safe_shutdown(sd_reason)
-                except Exception:
+                    report = self.verified_safe_shutdown(sd_reason)
+                except Exception as sd_exc:
                     if exc_type is None:
                         raise
                     logger.exception("Verified safe shutdown failed during __exit__")
+                    if exc_val is not None:
+                        attach_exception_note(
+                            exc_val,
+                            f"Safe shutdown raised during context exit: {sd_exc}",
+                        )
+                        try:
+                            setattr(exc_val, "shutdown_error", sd_exc)
+                        except Exception:
+                            pass
                     return
-                if latch_read_exc is not None and exc_type is None:
+                if not report.confirmed_safe:
+                    detail = "; ".join(report.errors) or report.reason
+                    msg = f"Hardware safe shutdown could not be verified on context exit: {detail}"
+                    if exc_type is None:
+                        if latch_read_exc is not None:
+                            raise ShutdownError(msg, shutdown_report=report) from latch_read_exc
+                        raise ShutdownError(msg, shutdown_report=report)
+                    logger.critical(msg)
+                    if exc_val is not None:
+                        attach_exception_note(exc_val, msg)
+                        try:
+                            setattr(exc_val, "shutdown_report", report)
+                        except Exception:
+                            pass
+                    return
+                if latch_read_exc is not None:
+                    if exc_type is None:
+                        raise latch_read_exc
+                    logger.critical(
+                        "Safety latch read failed during __exit__: %s", latch_read_exc
+                    )
+                    if exc_val is not None:
+                        attach_exception_note(
+                            exc_val,
+                            f"Safety latch read failed during context exit: {latch_read_exc}",
+                        )
+            elif latch_read_exc is not None:
+                if exc_type is None:
                     raise latch_read_exc
-            elif latch_read_exc is not None and exc_type is None:
-                raise latch_read_exc
+                logger.warning("Safety latch read failed during __exit__: %s", latch_read_exc)
+                if exc_val is not None:
+                    attach_exception_note(
+                        exc_val,
+                        f"Safety latch read failed during context exit: {latch_read_exc}",
+                    )
         finally:
             self.close()

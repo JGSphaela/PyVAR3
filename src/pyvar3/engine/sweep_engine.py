@@ -14,7 +14,14 @@ from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.instruments.base import SMUInstrumentBackend
 from pyvar3.instruments.capabilities import MainframeInventory, SMUSlotCapability
-from pyvar3.instruments.safety import CancellationToken, CancelMode, SafetyState, ShutdownReport
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    CancelMode,
+    SafetyLatchSnapshot,
+    SafetyState,
+    ShutdownReport,
+    attach_exception_note,
+)
 from pyvar3.storage.dataframe import build_chunk_dataframe
 from pyvar3.storage.run_store import RunStore, SweepChunk
 
@@ -110,6 +117,7 @@ class SweepEngine:
 
             # Validate & compile BEFORE sending any output-enabling commands!
             compiled = PlanCompiler.compile(plan, active_inventory)
+            prev_shutdown_report = self.backend.safety_latch.snapshot().last_report
             store = RunStore.create_run(out_dir, compiled, active_inventory, plan)
 
             completed_chunks = 0
@@ -125,7 +133,6 @@ class SweepEngine:
             last_abort_readback_error: str | None = None
             last_auto_aborted_by_instrument = False
             last_instrument_errors: tuple[int, ...] = ()
-            prev_shutdown_report = self.backend.safety_latch.last_report
             run_t0 = time.monotonic()
 
             try:
@@ -303,10 +310,10 @@ class SweepEngine:
                     if primary_exc is None:
                         primary_exc = sd_exc
             else:
-                latch_state: SafetyState | None = None
+                latch_snap: SafetyLatchSnapshot | None = None
                 latch_read_exc: Exception | None = None
                 try:
-                    latch_state = self.backend.safety_latch.state
+                    latch_snap = self.backend.safety_latch.snapshot()
                 except Exception as exc:
                     latch_read_exc = exc
 
@@ -347,32 +354,36 @@ class SweepEngine:
                         )
                     if primary_exc is None:
                         primary_exc = latch_read_exc
-                elif latch_state == SafetyState.ENERGIZED:
-                    try:
-                        shutdown_report = self.backend.verified_safe_shutdown(reason)
-                    except Exception as sd_exc:
-                        shutdown_report = ShutdownReport(
-                            confirmed_safe=False,
-                            reason=reason,
-                            errors=(f"Safe shutdown failed: {sd_exc}",),
-                        )
-                        if primary_exc is None:
-                            primary_exc = sd_exc
-                elif latch_state == SafetyState.UNKNOWN_OUTPUT_STATE or (
-                    primary_exc is not None
-                    and self.backend.safety_latch.last_report is not None
-                    and self.backend.safety_latch.last_report is not prev_shutdown_report
-                ):
-                    shutdown_report = self.backend.safety_latch.last_report or ShutdownReport(
-                        confirmed_safe=False,
-                        reason="unknown_output_state",
-                        errors=(
-                            self.backend.safety_latch.fault_reason
-                            or "Safety latch entered UNKNOWN_OUTPUT_STATE during run",
-                        ),
-                    )
                 else:
-                    shutdown_report = ShutdownReport(confirmed_safe=True, reason="never_energized")
+                    assert latch_snap is not None
+                    if latch_snap.state == SafetyState.ENERGIZED:
+                        try:
+                            shutdown_report = self.backend.verified_safe_shutdown(reason)
+                        except Exception as sd_exc:
+                            shutdown_report = ShutdownReport(
+                                confirmed_safe=False,
+                                reason=reason,
+                                errors=(f"Safe shutdown failed: {sd_exc}",),
+                            )
+                            if primary_exc is None:
+                                primary_exc = sd_exc
+                    elif latch_snap.state == SafetyState.UNKNOWN_OUTPUT_STATE or (
+                        primary_exc is not None
+                        and latch_snap.last_report is not None
+                        and latch_snap.last_report is not prev_shutdown_report
+                    ):
+                        shutdown_report = latch_snap.last_report or ShutdownReport(
+                            confirmed_safe=False,
+                            reason="unknown_output_state",
+                            errors=(
+                                latch_snap.fault_reason
+                                or "Safety latch entered UNKNOWN_OUTPUT_STATE during run",
+                            ),
+                        )
+                    else:
+                        shutdown_report = ShutdownReport(
+                            confirmed_safe=True, reason="never_energized"
+                        )
 
             if primary_exc is not None:
                 req_state = "FAILED"
@@ -399,6 +410,12 @@ class SweepEngine:
                     primary_exc = fin_exc
 
             if primary_exc is not None:
+                if not shutdown_report.confirmed_safe:
+                    detail = "; ".join(shutdown_report.errors) or shutdown_report.reason
+                    attach_exception_note(
+                        primary_exc,
+                        f"Hardware safe shutdown was not confirmed during run cleanup: {detail}",
+                    )
                 raise primary_exc
 
             if aborted_flag:

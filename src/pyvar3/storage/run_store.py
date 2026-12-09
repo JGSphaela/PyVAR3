@@ -558,32 +558,95 @@ def _rebuild_dataframe_from_raw(
     return pd.concat(frames, ignore_index=True), rebuild_errors
 
 
-_CSV_DELIM_RE = re.compile(rb'"|\r\n|\r|\n')
+_CSV_TOKEN_RE = re.compile(rb'"|,|\r\n|\r|\n')
+_PHYS_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
-def _split_csv_record_bytes(raw_bytes: bytes) -> list[bytes]:
+def _split_csv_record_bytes(
+    raw_bytes: bytes,
+    *,
+    start: int = 0,
+    max_records: int | None = None,
+) -> list[bytes]:
     """Split CSV bytes into logical RFC-4180 records without stripping newlines."""
-    if not raw_bytes:
+    n = len(raw_bytes)
+    if start >= n:
         return []
     records: list[bytes] = []
     in_quotes = False
-    start = 0
-    for match in _CSV_DELIM_RE.finditer(raw_bytes):
+    record_start = start
+    field_start = start
+    pos = start
+    while pos < n:
+        match = _CSV_TOKEN_RE.search(raw_bytes, pos)
+        if match is None:
+            break
         tok = match.group(0)
-        if tok == b'"':
-            in_quotes = not in_quotes
-        elif not in_quotes:
-            end = match.end()
-            records.append(raw_bytes[start:end])
-            start = end
-    if start < len(raw_bytes):
-        records.append(raw_bytes[start:])
+        tok_start = match.start()
+        tok_end = match.end()
+        if in_quotes:
+            if tok == b'"':
+                if tok_end < n and raw_bytes[tok_end : tok_end + 1] == b'"':
+                    pos = tok_end + 1
+                else:
+                    in_quotes = False
+                    field_start = -1
+                    pos = tok_end
+            else:
+                pos = tok_end
+        else:
+            if tok == b'"':
+                if tok_start == field_start:
+                    in_quotes = True
+                pos = tok_end
+            elif tok == b",":
+                field_start = tok_end
+                pos = tok_end
+            else:
+                records.append(raw_bytes[record_start:tok_end])
+                if max_records is not None and len(records) >= max_records:
+                    return records
+                record_start = tok_end
+                field_start = tok_end
+                pos = tok_end
+    if record_start < n and (max_records is None or len(records) < max_records):
+        records.append(raw_bytes[record_start:])
     return records
 
 
+def _split_physical_csv_lines(raw_bytes: bytes) -> list[bytes]:
+    """Split CSV bytes on physical line terminators while preserving line endings."""
+    if not raw_bytes:
+        return []
+    return _PHYS_LINE_RE.findall(raw_bytes)
+
+
+def _safe_csv_parse_row(rec_bytes: bytes) -> tuple[list[str] | None, str | None]:
+    """Decode and parse one CSV record without letting csv.Error escape."""
+    try:
+        row = next(csv.reader([rec_bytes.decode("utf-8", errors="replace")]), [])
+    except (csv.Error, ValueError) as exc:
+        return None, str(exc)
+    return row, None
+
+
 def _csv_first_field(rec_bytes: bytes) -> str | None:
-    row = next(csv.reader([rec_bytes.decode("utf-8", errors="replace")]), None)
-    return row[0] if row else None
+    row, err = _safe_csv_parse_row(rec_bytes)
+    return row[0] if err is None and row else None
+
+
+def _verify_csv_span_hash(
+    span_bytes: bytes,
+    expected_csv_sha: str,
+    candidate_headers: Sequence[bytes],
+) -> bytes | None:
+    """Return matched header bytes (`b""` for data-only match), or `None` on mismatch."""
+    for hdr in candidate_headers:
+        if hdr and hashlib.sha256(hdr + span_bytes).hexdigest() == expected_csv_sha:
+            return hdr
+    if hashlib.sha256(span_bytes).hexdigest() == expected_csv_sha:
+        return b""
+    return None
 
 
 def _csv_row_line(cols: Sequence[str]) -> bytes:
@@ -608,9 +671,9 @@ def _parse_csv_chunk_slice(
     if len(data_records) != rec_rows or rec_rows <= 0:
         return None, [f"CSV slice row count mismatch for chunk {cid}"]
 
-    first_fields = next(
-        csv.reader([data_records[0].decode("utf-8", errors="replace")]), []
-    )
+    first_fields, parse_err = _safe_csv_parse_row(data_records[0])
+    if parse_err is not None or first_fields is None:
+        return None, [f"Failed parsing CSV slice for chunk {cid}: {parse_err}"]
     use_header_bytes: bytes | None = None
     use_cols: list[str] = []
 
@@ -1060,19 +1123,36 @@ class RunStore:
 
         df = pd.DataFrame()
         csv_prefix_ok = False
+        raw_csv_bytes = b""
         raw_csv_records: list[bytes] = []
+        header_bytes: bytes | None = None
         header_cols: list[str] = []
+        header_parse_ok = False
         verified_csv_slices: dict[int, bytes] = {}
-        chunk0_csv_verified = False
+        csv_header_verified = False
 
-        if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
-            raw_csv_bytes = data_csv_path.read_bytes()
+        csv_has_bytes = False
+        csv_read_error = False
+        try:
+            csv_has_bytes = data_csv_path.is_file() and data_csv_path.stat().st_size > 0
+            if csv_has_bytes:
+                raw_csv_bytes = data_csv_path.read_bytes()
+        except OSError as exc:
+            integrity_errors.append(f"Failed reading data.csv: {exc}")
+            csv_read_error = True
+            csv_has_bytes = False
+            raw_csv_bytes = b""
+
+        if csv_has_bytes and raw_csv_bytes:
             raw_csv_records = _split_csv_record_bytes(raw_csv_bytes)
-            header_cols = (
-                next(csv.reader([raw_csv_records[0].decode("utf-8", errors="replace")]), [])
-                if raw_csv_records
-                else []
-            )
+            if raw_csv_records:
+                header_bytes = raw_csv_records[0]
+                parsed_hdr, hdr_err = _safe_csv_parse_row(header_bytes)
+                if hdr_err is not None or parsed_hdr is None:
+                    integrity_errors.append(f"Failed parsing data.csv header: {hdr_err}")
+                else:
+                    header_cols = parsed_hdr
+                    header_parse_ok = True
             status_dtypes: dict[str, Any] = {
                 col: str for col in header_cols if col.startswith("status_")
             }
@@ -1083,7 +1163,7 @@ class RunStore:
                     f"({expected_csv_rows}); recovering committed prefix"
                 )
 
-            csv_checksums_ok = True
+            csv_checksums_ok = header_parse_ok
             cursor = 0
             for idx, rec in enumerate(committed_records):
                 cid = int(rec["chunk_id"])
@@ -1115,14 +1195,17 @@ class RunStore:
                         csv_checksums_ok = False
                     elif cid in valid_domain_cids:
                         verified_csv_slices[cid] = data_only_slice
-                        if idx == 0:
-                            chunk0_csv_verified = True
+                        if idx == 0 and header_parse_ok:
+                            csv_header_verified = True
 
             # Relocate shifted SHA-256-verified CSV chunks by matching chunk_id rows.
+            candidate_headers = (
+                [header_bytes] if (header_parse_ok and header_bytes is not None) else []
+            )
             if not csv_checksums_ok and len(raw_csv_records) >= 2:
                 data_records = raw_csv_records[1:]
                 first_cols = [_csv_first_field(rec_b) for rec_b in data_records]
-                for idx, rec in enumerate(committed_records):
+                for rec in committed_records:
                     cid = int(rec["chunk_id"])
                     if cid not in valid_domain_cids or cid in verified_csv_slices:
                         continue
@@ -1138,13 +1221,85 @@ class RunStore:
                     for pos in range(0, len(data_records) - rec_rows + 1):
                         if not all(first_cols[j] == cid_str for j in range(pos, pos + rec_rows)):
                             continue
-                        span = data_records[pos : pos + rec_rows]
-                        payload = b"".join([raw_csv_records[0], *span] if idx == 0 else span)
-                        if hashlib.sha256(payload).hexdigest() == expected_csv_sha:
-                            verified_csv_slices[cid] = b"".join(span)
-                            if idx == 0:
-                                chunk0_csv_verified = True
+                        span_bytes = b"".join(data_records[pos : pos + rec_rows])
+                        matched_hdr = _verify_csv_span_hash(
+                            span_bytes, expected_csv_sha, candidate_headers
+                        )
+                        if matched_hdr is not None:
+                            verified_csv_slices[cid] = span_bytes
+                            if matched_hdr:
+                                csv_header_verified = True
                             break
+
+            # Physical-line resync fallback when an unmatched quote swallowed later records.
+            if not csv_checksums_ok:
+                need_resync = [
+                    rec
+                    for rec in committed_records
+                    if (
+                        int(rec["chunk_id"]) in valid_domain_cids
+                        and int(rec["chunk_id"]) not in verified_csv_slices
+                        and int(rec.get("row_count", 0)) > 0
+                        and isinstance(rec.get("csv_sha256"), str)
+                        and bool(rec.get("csv_sha256"))
+                    )
+                ]
+                if need_resync:
+                    phys_lines = _split_physical_csv_lines(raw_csv_bytes)
+                    phys_offsets: list[int] = []
+                    off = 0
+                    for pline in phys_lines:
+                        phys_offsets.append(off)
+                        off += len(pline)
+                    resync_headers: list[bytes] = list(candidate_headers)
+                    if phys_lines and phys_lines[0] not in resync_headers:
+                        resync_headers.append(phys_lines[0])
+                    for rec in need_resync:
+                        cid = int(rec["chunk_id"])
+                        rec_rows = int(rec.get("row_count", 0))
+                        expected_csv_sha = str(rec["csv_sha256"])
+                        cid_b = str(cid).encode("ascii")
+                        prefix_match = [
+                            line.startswith(cid_b + b",") or line.startswith(b'"' + cid_b + b'",')
+                            for line in phys_lines
+                        ]
+                        for pos, is_start in enumerate(prefix_match):
+                            if not is_start:
+                                continue
+                            span_bytes = b""
+                            matched_hdr: bytes | None = None
+                            if (
+                                pos + rec_rows <= len(phys_lines)
+                                and all(prefix_match[pos : pos + rec_rows])
+                            ):
+                                span_bytes = b"".join(phys_lines[pos : pos + rec_rows])
+                                matched_hdr = _verify_csv_span_hash(
+                                    span_bytes, expected_csv_sha, resync_headers
+                                )
+                            if matched_hdr is None:
+                                rec_list = _split_csv_record_bytes(
+                                    raw_csv_bytes,
+                                    start=phys_offsets[pos],
+                                    max_records=rec_rows,
+                                )
+                                if len(rec_list) == rec_rows:
+                                    cand_span = b"".join(rec_list)
+                                    if cand_span != span_bytes:
+                                        matched_hdr = _verify_csv_span_hash(
+                                            cand_span, expected_csv_sha, resync_headers
+                                        )
+                                        if matched_hdr is not None:
+                                            span_bytes = cand_span
+                            if matched_hdr is not None:
+                                verified_csv_slices[cid] = span_bytes
+                                if matched_hdr:
+                                    parsed_hdr, hdr_err = _safe_csv_parse_row(matched_hdr)
+                                    if hdr_err is None and parsed_hdr is not None:
+                                        header_bytes = matched_hdr
+                                        header_cols = parsed_hdr
+                                        header_parse_ok = True
+                                        csv_header_verified = True
+                                break
 
             if not csv_checksums_ok:
                 pass
@@ -1207,13 +1362,13 @@ class RunStore:
                     csv_prefix_ok = True
                 except Exception as exc:
                     integrity_errors.append(f"Failed reading data.csv header: {exc}")
-        elif expected_csv_rows > 0:
+        elif expected_csv_rows > 0 and not csv_read_error:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
         if expected_csv_rows > 0 and not csv_prefix_ok and (
             verified_csv_slices or verified_raw_by_cid
         ):
-            raw_header_bytes = raw_csv_records[0] if raw_csv_records else None
+            raw_header_bytes = header_bytes if header_parse_ok else None
             spec: RecoverySpec | None = None
             spec_error: str | None = None
             try:
@@ -1238,7 +1393,7 @@ class RunStore:
                         data_slice=verified_csv_slices[cid],
                         raw_header_bytes=raw_header_bytes,
                         raw_header_cols=header_cols,
-                        chunk0_csv_verified=chunk0_csv_verified,
+                        chunk0_csv_verified=csv_header_verified,
                         spec=spec,
                     )
                     if chunk_df is not None:

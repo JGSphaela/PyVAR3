@@ -348,21 +348,40 @@ def _normalize_module_type(model_token: str) -> SMUModuleType | None:
     return SMUModuleType.UNKNOWN
 
 
-def parse_unt_response(
+ASU_ELIGIBLE_MODULE_TYPES: frozenset[SMUModuleType] = frozenset(
+    {
+        SMUModuleType.E5287A,
+        SMUModuleType.B1517A,
+        SMUModuleType.B1511B,
+    }
+)
+
+
+@dataclass(frozen=True)
+class ParsedUntInventory:
+    """Per-slot live hardware evidence parsed from a syntactically valid ``UNT?`` reply."""
+
+    control_info: str
+    supported_slots: dict[int, SMUSlotCapability]
+    empty_slots: frozenset[int]
+    unsupported_slots: dict[int, str]
+
+
+def parse_unt_inventory(
     raw_unt: str,
     *,
     mode: int = 1,
     asu_slots: frozenset[int] = frozenset(),
     expected_slots: int | None = None,
-) -> tuple[str, dict[int, SMUSlotCapability]]:
-    """Parse ``UNT? 0`` or ``UNT? 1`` into ``(control_unit_info, slots)``.
+) -> ParsedUntInventory:
+    """Parse ``UNT? 0`` or ``UNT? 1`` into supported, empty, and unsupported per-slot evidence.
 
     E5260-90010 p. 4-128:
-      - ``UNT? 0`` returns 8 semicolon-separated ``model,rev`` entries (slots 1..8).
-      - ``UNT? 1`` prepends ``control_part,control_rev;`` before slot 1..8.
+      - ``UNT? 0`` returns slot ``model,rev`` entries (slots 1..N).
+      - ``UNT? 1`` prepends ``control_part,control_rev;`` before slots 1..N.
 
-    Note: ASU availability is NEVER inferred from ``E5287A``; callers must
-    explicitly supply confirmed ``asu_slots``.
+    Preserves known SMU identities and explicit empty slots even when other slots
+    contain unrecognized or non-SMU modules (for example B1520A/B1530A).
     """
     stripped = raw_unt.strip()
     if not stripped:
@@ -390,7 +409,9 @@ def parse_unt_response(
             f"Unexpected slot count ({len(slot_entries)}) in UNT? response: {raw_unt!r}"
         )
 
-    slots: dict[int, SMUSlotCapability] = {}
+    supported_slots: dict[int, SMUSlotCapability] = {}
+    empty_slots: set[int] = set()
+    unsupported_slots: dict[int, str] = {}
     for idx, entry in enumerate(slot_entries, start=1):
         match = _UNT_TOKEN_RE.match(entry)
         if not match:
@@ -398,24 +419,66 @@ def parse_unt_response(
         model_str, rev_str = match.group(1).strip(), match.group(2).strip()
         mod_type = _normalize_module_type(model_str)
         if mod_type is None:
+            empty_slots.add(idx)
             continue
         if mod_type == SMUModuleType.UNKNOWN:
-            raise ValueError(f"Unrecognized SMU model {model_str!r} in slot {idx}")
+            unsupported_slots[idx] = model_str
+            continue
         has_asu = idx in asu_slots
-        if has_asu and mod_type not in (
-            SMUModuleType.E5287A,
-            SMUModuleType.B1517A,
-            SMUModuleType.B1511B,
-        ):
+        if has_asu and mod_type not in ASU_ELIGIBLE_MODULE_TYPES:
             raise ValueError(f"ASU cannot be attached to {mod_type.value} in slot {idx}")
-        slots[idx] = build_slot_capability(
+        supported_slots[idx] = build_slot_capability(
             idx,
             mod_type,
             revision=rev_str,
             has_verified_asu=has_asu,
         )
 
-    return control_info, slots
+    for slot_num in sorted(asu_slots):
+        if slot_num in unsupported_slots:
+            raise ValueError(
+                f"ASU cannot be attached to unsupported module "
+                f"{unsupported_slots[slot_num]!r} in slot {slot_num}"
+            )
+        if slot_num not in supported_slots:
+            raise ValueError(f"ASU cannot be attached to empty or missing slot {slot_num}")
+
+    return ParsedUntInventory(
+        control_info=control_info,
+        supported_slots=supported_slots,
+        empty_slots=frozenset(empty_slots),
+        unsupported_slots=unsupported_slots,
+    )
+
+
+def parse_unt_response(
+    raw_unt: str,
+    *,
+    mode: int = 1,
+    asu_slots: frozenset[int] = frozenset(),
+    expected_slots: int | None = None,
+) -> tuple[str, dict[int, SMUSlotCapability]]:
+    """Parse ``UNT? 0`` or ``UNT? 1`` into ``(control_unit_info, slots)``.
+
+    E5260-90010 p. 4-128:
+      - ``UNT? 0`` returns 8 semicolon-separated ``model,rev`` entries (slots 1..8).
+      - ``UNT? 1`` prepends ``control_part,control_rev;`` before slot 1..8.
+
+    Note: ASU availability is NEVER inferred from ``E5287A``; callers must
+    explicitly supply confirmed ``asu_slots``.
+    """
+    parsed = parse_unt_inventory(
+        raw_unt,
+        mode=mode,
+        asu_slots=asu_slots,
+        expected_slots=expected_slots,
+    )
+    if parsed.unsupported_slots:
+        first_slot = sorted(parsed.unsupported_slots)[0]
+        raise ValueError(
+            f"Unrecognized SMU model {parsed.unsupported_slots[first_slot]!r} in slot {first_slot}"
+        )
+    return parsed.control_info, parsed.supported_slots
 
 
 @dataclass(frozen=True)

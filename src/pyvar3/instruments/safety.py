@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import stat
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -167,6 +168,28 @@ class ShutdownReport:
             abort_latency_s=abort_latency_s,
             timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
         )
+
+
+@dataclass(frozen=True)
+class SafetyLatchSnapshot:
+    """Atomic point-in-time view of SafetyLatch state from a single disk sync."""
+
+    state: SafetyState
+    last_report: ShutdownReport | None
+    fault_reason: str | None
+
+
+def attach_exception_note(exc: BaseException, note: str) -> None:
+    """Attach a diagnostic note without altering exception type or message."""
+    if hasattr(exc, "add_note"):
+        exc.add_note(note)  # type: ignore[attr-defined]
+        return
+    existing = list(getattr(exc, "__notes__", ()))
+    existing.append(note)
+    try:
+        setattr(exc, "__notes__", existing)
+    except Exception:
+        pass
 
 
 def _normalize_latch_resource(resource: str) -> str:
@@ -436,13 +459,29 @@ class SafetyLatch:
     ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
         if not self._persist or self._latch_file is None or self._latch_root is None:
             return []
+        has_self_latch = False
+        other_entries: list[Path] = []
+        try:
+            with os.scandir(self._latch_root) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    entry_path = self._latch_root / entry.name
+                    if entry_path == self._latch_file:
+                        has_self_latch = True
+                    else:
+                        other_entries.append(entry_path)
+        except FileNotFoundError as scan_exc:
+            try:
+                os.lstat(self._latch_root)
+            except FileNotFoundError:
+                return []
+            raise scan_exc
+
         candidates: list[Path] = []
-        if self._latch_file.is_file():
+        if has_self_latch:
             candidates.append(self._latch_file)
-        if self._latch_root.is_dir():
-            for entry in sorted(self._latch_root.glob("*.json")):
-                if entry != self._latch_file:
-                    candidates.append(entry)
+        candidates.extend(sorted(other_entries))
 
         matched: list[tuple[Path, dict[str, Any] | None, str | None]] = []
         for path in candidates:
@@ -605,8 +644,13 @@ class SafetyLatch:
                 else:
                     preserved.append((path, raw, parse_err))
 
-            if not markers and self._latch_file.exists():
-                clearable.append(self._latch_file)
+            if not markers:
+                try:
+                    os.lstat(self._latch_file)
+                except FileNotFoundError:
+                    pass
+                else:
+                    clearable.append(self._latch_file)
         except OSError as exc:
             raise SafetyLatchError(
                 f"Failed scanning safety latch directory {self._latch_root}: {exc}"
@@ -615,9 +659,10 @@ class SafetyLatch:
         unlinked_parents: set[Path] = set()
         for path in clearable:
             try:
-                if path.exists():
-                    path.unlink()
-                    unlinked_parents.add(path.parent)
+                path.unlink()
+                unlinked_parents.add(path.parent)
+            except FileNotFoundError:
+                pass
             except OSError as exc:
                 raise SafetyLatchError(
                     f"Failed clearing safety latch file {path}: {exc}"
@@ -630,6 +675,16 @@ class SafetyLatch:
                     f"Failed syncing safety latch directory {parent_dir}: {exc}"
                 ) from exc
         return preserved
+
+    def snapshot(self) -> SafetyLatchSnapshot:
+        """Synchronize once from disk and return an atomic view of latch state."""
+        with self._lock:
+            self._sync_from_disk_locked()
+            return SafetyLatchSnapshot(
+                state=self._state,
+                last_report=self._last_report,
+                fault_reason=self._fault_reason,
+            )
 
     @property
     def state(self) -> SafetyState:
@@ -667,9 +722,21 @@ class SafetyLatch:
                 raise SafetyLatchError(
                     f"Cannot energize {self.resource!r} while latched in UNKNOWN_OUTPUT_STATE"
                 )
-            needs_write = self._state != SafetyState.ENERGIZED or (
-                self._persist and self._latch_file is not None and not self._latch_file.is_file()
-            )
+            marker_missing = False
+            if self._persist and self._latch_file is not None:
+                try:
+                    st = os.stat(self._latch_file)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise SafetyLatchError(
+                            f"Safety latch path {self._latch_file} is not a regular file"
+                        )
+                except FileNotFoundError:
+                    marker_missing = True
+                except OSError as exc:
+                    raise SafetyLatchError(
+                        f"Failed inspecting safety marker {self._latch_file}: {exc}"
+                    ) from exc
+            needs_write = self._state != SafetyState.ENERGIZED or marker_missing
             if needs_write:
                 self._persist_state_locked(
                     SafetyState.ENERGIZED,
@@ -682,23 +749,37 @@ class SafetyLatch:
         with self._lock:
             if self._state != SafetyState.ENERGIZED:
                 return
-            if self._persist and self._latch_file is not None and self._latch_file.is_file():
+            if self._persist and self._latch_file is not None:
+                raw_text: str | None = None
                 try:
-                    loaded = json.loads(self._latch_file.read_text(encoding="utf-8"))
+                    raw_text = self._latch_file.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    raw_text = None
+                except OSError as exc:
+                    raise SafetyLatchError(
+                        f"Failed reading provisional safety marker {self._latch_file}: {exc}"
+                    ) from exc
+                if raw_text is not None:
+                    try:
+                        loaded = json.loads(raw_text)
+                    except Exception:
+                        loaded = None
                     if (
                         isinstance(loaded, dict)
                         and loaded.get("state") == SafetyState.ENERGIZED.value
                         and loaded.get("owner_id") == self._owner_id
                         and loaded.get("pid") == os.getpid()
                     ):
-                        self._latch_file.unlink()
-                        _fsync_directory(self._latch_file.parent)
-                except OSError as exc:
-                    raise SafetyLatchError(
-                        f"Failed clearing provisional safety marker {self._latch_file}: {exc}"
-                    ) from exc
-                except Exception:
-                    pass
+                        try:
+                            self._latch_file.unlink()
+                            _fsync_directory(self._latch_file.parent)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            raise SafetyLatchError(
+                                f"Failed clearing provisional safety marker "
+                                f"{self._latch_file}: {exc}"
+                            ) from exc
             self._state = SafetyState.SAFE
             self._fault_reason = None
             self._sync_from_disk_locked()

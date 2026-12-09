@@ -16,6 +16,7 @@ import pytest
 from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
+    InstrumentError,
     InstrumentTimeoutError,
     MeasurementAbortedError,
     ProtocolError,
@@ -471,7 +472,7 @@ def test_inventory_override_still_verifies_live_instrument_and_slots(tmp_path):
     )
 
 
-def test_pre_energize_marker_survives_subprocess_hard_exit_and_fails_closed(tmp_path):
+def test_pre_energize_marker_survives_subprocess_hard_exit_and_fails_closed(tmp_path, monkeypatch):
     resource = "MOCK::SUBPROC_HARD_EXIT"
     child_code = """
 import os, sys
@@ -549,11 +550,12 @@ SweepEngine(backend).run(plan, out_dir, on_xe_in_flight=_hard_exit)
     assert sd["confirmed_safe"] is True
     assert SafetyLatch(resource).state == SafetyState.SAFE
 
-    # Fail closed if pre-energize safety marker cannot be written to disk!
+    # Fail closed if latch root is not a directory OR pre-energize marker write fails!
     res_io = "MOCK::MARKER_WRITE_FAIL"
     bad_latch_dir = tmp_path / "not_a_directory"
     bad_latch_dir.write_text("file-blocking-mkdir", encoding="utf-8")
     bad_latch = SafetyLatch(res_io, state_dir=bad_latch_dir)
+    assert bad_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
     emu_io = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
@@ -564,11 +566,35 @@ SweepEngine(backend).run(plan, out_dir, on_xe_in_flight=_hard_exit)
         safety_latch=bad_latch,
         transport_factory=lambda _r, _t: t_io,
     )
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        SweepEngine(b_io).run(_resistor_plan(), tmp_path / "marker_dir_fail")
+    assert t_io.history == []
+
+    import pyvar3.instruments.safety as safety_mod
+
+    write_fail_dir = tmp_path / "write_fail_latch_dir"
+    write_fail_dir.mkdir()
+    write_fail_latch = SafetyLatch(res_io, state_dir=write_fail_dir)
+    assert write_fail_latch.state == SafetyState.SAFE
+    orig_replace = safety_mod.os.replace
+
+    def _fail_marker_replace(src, dst):
+        if Path(dst).parent == write_fail_dir:
+            raise OSError(errno.ENOSPC, "Simulated no space left for safety marker")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(safety_mod.os, "replace", _fail_marker_replace)
+    t_io2 = MockVisaTransport(emu_io)
+    b_io2 = E5270BBackend(
+        res_io,
+        safety_latch=write_fail_latch,
+        transport_factory=lambda _r, _t: t_io2,
+    )
     with pytest.raises(SafetyLatchError, match="Failed persisting safety marker"):
-        SweepEngine(b_io).run(_resistor_plan(), tmp_path / "marker_fail")
-    assert b_io.safety_latch.state != SafetyState.ENERGIZED
+        SweepEngine(b_io2).run(_resistor_plan(), tmp_path / "marker_write_fail")
+    assert b_io2.safety_latch.state != SafetyState.ENERGIZED
     assert not any(
-        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_io.history
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in t_io2.history
     )
 
 
@@ -2312,9 +2338,9 @@ def test_standalone_safe_shutdown_identifies_e526x_and_fails_closed_on_idn_fault
 def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_errors(
     tmp_path, monkeypatch
 ):
-    from pathlib import Path as _Path
+    import pyvar3.instruments.safety as safety_mod
 
-    # 1. SweepEngine cleanup still runs IN/CL/CM 0/LOP?/WZ?/ERR? when Path.is_file raises EIO.
+    # 1. SweepEngine cleanup still runs IN/CL/CM 0/LOP?/WZ?/ERR? when os.scandir raises EIO.
     emu1 = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
@@ -2324,15 +2350,15 @@ def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_error
     latch1_file = b1.safety_latch._latch_file
     assert latch1_file is not None
 
-    orig_is_file = _Path.is_file
-    state = {"inject_eio": False, "target": latch1_file}
+    orig_scandir = safety_mod.os.scandir
+    state = {"inject_eio": False, "target_dir": latch1_file.parent}
 
-    def _eio_is_file(self: Path) -> bool:
-        if state["inject_eio"] and self == state["target"]:
+    def _eio_scandir(path="."):
+        if state["inject_eio"] and Path(path) == state["target_dir"]:
             raise OSError(errno.EIO, "Simulated latch storage I/O error")
-        return orig_is_file(self)
+        return orig_scandir(path)
 
-    monkeypatch.setattr(_Path, "is_file", _eio_is_file)
+    monkeypatch.setattr(safety_mod.os, "scandir", _eio_scandir)
 
     with pytest.raises(SafetyLatchError, match="Simulated latch storage I/O error"):
         SweepEngine(b1).run(
@@ -2356,7 +2382,7 @@ def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_error
     state["inject_eio"] = False
     SafetyLatch("MOCK::LATCH_EIO_ENGINE").acknowledge_recovery("Test cleanup after EIO")
 
-    # 2. Context manager __exit__ also executes physical shutdown when Path.is_file raises EIO.
+    # 2. Context manager __exit__ also executes physical shutdown when os.scandir raises EIO.
     emu2 = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
@@ -2372,7 +2398,7 @@ def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_error
             b2.safety_latch.mark_energized()
             b2._outputs_may_be_energized = True
             tr2.write("CN 4,5")
-            state["target"] = latch2_file
+            state["target_dir"] = latch2_file.parent
             state["inject_eio"] = True
 
     state["inject_eio"] = False
@@ -2478,3 +2504,266 @@ def test_live_unt_module_mismatch_rejected_even_with_incompatible_asu_override(t
             backend2.discover_inventory(asu_slots=frozenset({2}))
     finally:
         backend2.close()
+
+
+def test_unreadable_latch_directory_fails_closed_and_preserves_blocking(tmp_path, monkeypatch):
+    import pyvar3.instruments.safety as safety_mod
+
+    state_dir = tmp_path / "perm_latches"
+    latch = SafetyLatch("GPIB0::17::INSTR", state_dir=state_dir)
+    assert latch._latch_root is not None
+    latch._latch_root.mkdir(parents=True, exist_ok=True)
+    alias_latch = SafetyLatch("AliasBench", state_dir=state_dir)
+    alias_latch.record_shutdown(
+        ShutdownReport(confirmed_safe=False, reason="abort", errors=("Prior power loss",))
+    )
+
+    assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        latch.assert_can_energize()
+
+    orig_scandir = safety_mod.os.scandir
+    scan_exc: BaseException | None = None
+
+    def _failing_scandir(path="."):
+        if scan_exc is not None and Path(path) == latch._latch_root:
+            raise scan_exc
+        return orig_scandir(path)
+
+    monkeypatch.setattr(safety_mod.os, "scandir", _failing_scandir)
+    for err in (
+        PermissionError(errno.EACCES, "Simulated unreadable latch dir"),
+        OSError(errno.EIO, "Simulated latch dir I/O failure"),
+    ):
+        scan_exc = err
+        assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+        with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+            latch.assert_can_energize()
+
+    scan_exc = None
+    assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        latch.assert_can_energize()
+
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        latch._latch_root.chmod(0o111)
+        try:
+            assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+            with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+                latch.assert_can_energize()
+        finally:
+            latch._latch_root.chmod(0o755)
+        assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+        with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+            latch.assert_can_energize()
+
+    # Non-directory latch root fails closed; genuinely absent latch root is SAFE.
+    file_root = tmp_path / "file_latch_root"
+    file_root.write_text("not a directory", encoding="utf-8")
+    assert SafetyLatch("GPIB0::17::INSTR", state_dir=file_root).state == (
+        SafetyState.UNKNOWN_OUTPUT_STATE
+    )
+    absent_root = tmp_path / "does_not_exist_yet"
+    assert SafetyLatch("GPIB0::17::INSTR", state_dir=absent_root).state == SafetyState.SAFE
+
+
+def test_backend_context_manager_raises_on_unconfirmed_shutdown_and_preserves_body_exception():
+    # 1. Clean context exit when shutdown fails to confirm (disconnect on CL) raises ShutdownError.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1 = MockVisaTransport(emu1)
+    b1 = E5270BBackend("MOCK::CTX_UNCONFIRMED_1", transport_factory=lambda _r, _t: tr1)
+
+    with pytest.raises(ShutdownError, match="could not be verified on context exit") as exc1:
+        with b1:
+            b1.initialize_session()
+            b1.safety_latch.mark_energized()
+            b1._outputs_may_be_energized = True
+            tr1.write("CN 4,5")
+            tr1.faults.disconnect_on_cmd_prefix = "CL"
+
+    assert exc1.value.shutdown_report is not None
+    assert exc1.value.shutdown_report.confirmed_safe is False
+    assert b1.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert tr1.closed is True
+    assert emu1.enabled_channels == {4, 5}
+    SafetyLatch("MOCK::CTX_UNCONFIRMED_1").acknowledge_recovery("Test cleanup after unconfirmed 1")
+
+    # 2. Body exception + unconfirmed shutdown preserves body exception and surfaces failure.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend("MOCK::CTX_UNCONFIRMED_2", transport_factory=lambda _r, _t: tr2)
+
+    with pytest.raises(RuntimeError, match="body boom") as exc2:
+        with b2:
+            b2.initialize_session()
+            b2.safety_latch.mark_energized()
+            b2._outputs_may_be_energized = True
+            tr2.write("CN 4,5")
+            tr2.faults.disconnect_on_cmd_prefix = "CL"
+            raise RuntimeError("body boom")
+
+    notes = getattr(exc2.value, "__notes__", [])
+    assert any("Hardware safe shutdown could not be verified" in n for n in notes)
+    rep2 = getattr(exc2.value, "shutdown_report", None)
+    assert rep2 is not None and rep2.confirmed_safe is False
+    assert b2.safety_latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert tr2.closed is True
+    SafetyLatch("MOCK::CTX_UNCONFIRMED_2").acknowledge_recovery("Test cleanup after unconfirmed 2")
+
+
+def test_sweep_engine_single_latch_snapshot_prevents_second_read_masking_setup_failure(
+    tmp_path, monkeypatch
+):
+    # 1. Pre-energization setup failure + simulated failure on any 2nd unwind latch sync:
+    #    single snapshot ensures original setup failure propagates and status.json is FAILED.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1 = MockVisaTransport(emu1)
+    b1 = E5270BBackend("MOCK::SINGLE_SNAP_OK", transport_factory=lambda _r, _t: tr1)
+    orig_sync = b1.safety_latch._sync_from_disk_locked
+    state1 = {"after_setup": False, "unwind_syncs": 0}
+
+    def _fail_setup(**_kwargs):
+        state1["after_setup"] = True
+        raise InstrumentError("Simulated setup failure", error_codes=(901,))
+
+    def _guarded_sync():
+        if state1["after_setup"]:
+            state1["unwind_syncs"] += 1
+            if state1["unwind_syncs"] >= 2:
+                raise OSError(errno.EIO, "Unexpected second unwind latch sync")
+        orig_sync()
+
+    monkeypatch.setattr(b1, "initialize_session", _fail_setup)
+    monkeypatch.setattr(b1.safety_latch, "_sync_from_disk_locked", _guarded_sync)
+
+    with pytest.raises(InstrumentError, match="Simulated setup failure"):
+        SweepEngine(b1).run(_resistor_plan(), tmp_path / "single_snap_1")
+
+    assert state1["unwind_syncs"] == 1
+    assert tr1.closed is True
+    run_dir1 = next((tmp_path / "single_snap_1").iterdir())
+    status1 = json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))
+    assert status1["state"] == "FAILED"
+    assert status1["shutdown_report"]["confirmed_safe"] is True
+    assert status1["error"] == "Simulated setup failure"
+
+    # 2. Even if the single unwind snapshot itself fails with EIO, original setup error
+    #    still propagates, physical safe shutdown still runs, and status.json is finalized.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend("MOCK::SINGLE_SNAP_EIO", transport_factory=lambda _r, _t: tr2)
+    state2 = {"after_setup": False}
+
+    def _fail_setup2(**_kwargs):
+        state2["after_setup"] = True
+        raise InstrumentError("Simulated setup failure 2", error_codes=(902,))
+
+    orig_sync2 = b2.safety_latch._sync_from_disk_locked
+
+    def _eio_on_unwind():
+        if state2["after_setup"]:
+            raise OSError(errno.EIO, "Simulated unwind EIO")
+        orig_sync2()
+
+    monkeypatch.setattr(b2, "initialize_session", _fail_setup2)
+    monkeypatch.setattr(b2.safety_latch, "_sync_from_disk_locked", _eio_on_unwind)
+
+    with pytest.raises(InstrumentError, match="Simulated setup failure 2") as exc2:
+        SweepEngine(b2).run(_resistor_plan(), tmp_path / "single_snap_2")
+
+    assert any("not confirmed" in n for n in getattr(exc2.value, "__notes__", []))
+    assert {"IN", "CL", "CM 0"} <= {cmd for op, cmd in tr2.history if op == "WRITE"}
+    assert tr2.closed is True
+    run_dir2 = next((tmp_path / "single_snap_2").iterdir())
+    status2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
+    assert status2["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert status2["shutdown_report"]["reason"] == "latch_read_error"
+    monkeypatch.undo()
+    SafetyLatch("MOCK::SINGLE_SNAP_EIO").acknowledge_recovery("Test cleanup after single snap EIO")
+
+
+def test_live_unt_per_slot_evidence_rejects_stale_manual_on_empty_or_mixed_unsupported():
+    from pyvar3.instruments.capabilities import MainframeInventory
+
+    stale_manual = {
+        2: build_slot_capability(2, SMUModuleType.B1511B, has_verified_asu=True),
+    }
+
+    # 1. Syntactically valid all-empty UNT? 1 MUST reject stale manual_slots.
+    emu_empty = FlexInstrumentEmulator(family=InstrumentFamily.B1500)
+    tr_empty = MockVisaTransport(emu_empty)
+    orig_q_empty = tr_empty.query
+    empty_unt = "B1500A,A.01.00;" + ";".join(["0,0"] * 10)
+    tr_empty.query = (  # type: ignore[method-assign]
+        lambda cmd: empty_unt if cmd.strip().upper().startswith("UNT?") else orig_q_empty(cmd)
+    )
+    b_empty = B1500Backend("MOCK::B1500_ALL_EMPTY", transport_factory=lambda _r, _t: tr_empty)
+    b_empty.connect()
+    try:
+        with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+            b_empty.discover_inventory(asu_slots=frozenset({2}), manual_slots=stale_manual)
+        with pytest.raises(ProtocolError, match="No SMU modules detected"):
+            b_empty.discover_inventory()
+    finally:
+        b_empty.close()
+
+    # 2. Mixed live UNT? 1 (slot 2 = B1510A, slot 3 = unsupported B1520A) rejects stale
+    #    manual B1511B+ASU while preserving live B1510A + explicit empty slots when consistent.
+    mixed_unt = (
+        "B1500A,A.01.00;0,0;B1510A,0;B1520A,0;" + ";".join(["0,0"] * 7)
+    )
+    mixed_inv = MainframeInventory(
+        family=InstrumentFamily.B1500,
+        model="B1500A",
+        firmware="A.01.00",
+        raw_idn="Keysight Technologies,B1500A,0,A.01.00",
+        raw_unt=mixed_unt,
+        slots={2: build_slot_capability(2, SMUModuleType.B1510A)},
+        verified_via_discovery=True,
+    )
+    emu_mixed = FlexInstrumentEmulator(family=InstrumentFamily.B1500, inventory=mixed_inv)
+    tr_mixed = MockVisaTransport(emu_mixed)
+    orig_q_mixed = tr_mixed.query
+    tr_mixed.query = (  # type: ignore[method-assign]
+        lambda cmd: mixed_unt if cmd.strip().upper().startswith("UNT?") else orig_q_mixed(cmd)
+    )
+    b_mixed = B1500Backend("MOCK::B1500_MIXED_UNSUP", transport_factory=lambda _r, _t: tr_mixed)
+    b_mixed.connect()
+    try:
+        with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+            b_mixed.discover_inventory(asu_slots=frozenset({2}), manual_slots=stale_manual)
+        with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+            b_mixed.discover_inventory(
+                manual_slots={
+                    2: build_slot_capability(2, SMUModuleType.B1510A),
+                    3: build_slot_capability(3, SMUModuleType.B1511B),
+                }
+            )
+        inv_ok = b_mixed.discover_inventory()
+        assert inv_ok.verified_via_discovery is True
+        assert sorted(inv_ok.slots) == [2]
+        assert inv_ok.slots[2].module_type == SMUModuleType.B1510A
+        inv_match = b_mixed.discover_inventory(
+            manual_slots={2: build_slot_capability(2, SMUModuleType.B1510A)}
+        )
+        assert inv_match.verified_via_discovery is True
+        with pytest.raises(ValueError, match="ASU cannot be attached to B1510A"):
+            b_mixed.discover_inventory(asu_slots=frozenset({2}))
+        with pytest.raises(ValueError, match="unsupported module 'B1520A' in slot 3"):
+            b_mixed.discover_inventory(asu_slots=frozenset({3}))
+        with pytest.raises(ValueError, match="empty or missing slot 1"):
+            b_mixed.discover_inventory(asu_slots=frozenset({1}))
+    finally:
+        b_mixed.close()

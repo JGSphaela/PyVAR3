@@ -810,3 +810,123 @@ def test_run_store_recovery_matrix_shifted_missing_sha_untrusted_header_ids_and_
     assert rec5.is_clean is True
     assert len(rec5.dataframe) == 10
     assert "set_For\nce_V" in rec5.dataframe.columns
+
+
+def test_run_store_recovers_stray_quote_unmatched_quote_missing_first_journal_and_oversized_hdr(
+    tmp_path,
+):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    # Case A (Windows inline): mid-field stray quote (`0",`) in CSV with both raw chunks intact
+    # must NOT raise csv.Error during relocation and MUST recover all 10 rows.
+    res_a = SweepEngine(
+        E5270BBackend(
+            "MOCK::STRAY_MIDQUOTE",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "case_a_stray_midquote")
+    clean_a = RunStore.recover(res_a.run_dir)
+    csv_a = (res_a.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    assert csv_a[1].startswith(b"0,")
+    csv_a[1] = b'0",' + csv_a[1][2:]
+    (res_a.run_dir / "data.csv").write_bytes(b"".join(csv_a))
+
+    rec_a = RunStore.recover(res_a.run_dir)
+    assert rec_a.is_clean is False
+    assert len(rec_a.dataframe) == 10
+    assert rec_a.dataframe["chunk_id"].tolist() == [0] * 5 + [1] * 5
+    assert rec_a.dataframe["meas_Force_I_A"].tolist() == (
+        clean_a.dataframe["meas_Force_I_A"].tolist()
+    )
+    assert any("CSV SHA-256 mismatch for chunk 0" in e for e in rec_a.integrity_errors)
+
+    # Case B: field-boundary unmatched quote in chunk 0 CSV + damaged raw chunk 1 MUST still
+    # recover all 10 rows (5 from raw chunk 0 + 5 from hash-verified physical-resynced CSV 1).
+    res_b = SweepEngine(
+        E5270BBackend(
+            "MOCK::UNMATCHED_QUOTE",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "case_b_unmatched_quote")
+    clean_b = RunStore.recover(res_b.run_dir)
+    csv_b = (res_b.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv_b[1] = b'0,"corrupt_' + csv_b[1][2:]
+    (res_b.run_dir / "data.csv").write_bytes(b"".join(csv_b))
+    (res_b.run_dir / "raw" / "chunk_000001.txt").write_bytes(b"CORRUPT_RAW_1\r\n")
+
+    rec_b = RunStore.recover(res_b.run_dir)
+    assert rec_b.is_clean is False
+    assert len(rec_b.dataframe) == 10
+    assert rec_b.dataframe["chunk_id"].tolist() == [0] * 5 + [1] * 5
+    assert rec_b.dataframe["status_Force_I"].tolist() == ["000"] * 10
+    assert rec_b.dataframe["meas_Force_I_A"].tolist() == (
+        clean_b.dataframe["meas_Force_I_A"].tolist()
+    )
+    assert any(
+        "1 verified CSV chunk(s), 1 verified raw chunk file(s)" in e
+        for e in rec_b.integrity_errors
+    )
+
+    # Case B2: unmatched quote inside the CSV header itself + damaged raw chunk 1 -> 10/10 rows.
+    csv_b2 = (res_b.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv_b2[0] = b'chunk_id,"unterminated_hdr_' + csv_b2[0].split(b",", 1)[1]
+    clean_b_row0 = (res_a.run_dir / "data.csv").read_bytes().splitlines(keepends=True)[1]
+    assert clean_b_row0.startswith(b"0")
+    (res_b.run_dir / "data.csv").write_bytes(b"".join([csv_b2[0], clean_b_row0, *csv_b[2:]]))
+    rec_b2 = RunStore.recover(res_b.run_dir)
+    assert rec_b2.is_clean is False
+    assert len(rec_b2.dataframe) == 10
+    assert rec_b2.dataframe["meas_Force_I_A"].tolist() == clean_b.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+
+    # Case C: missing first journal entry (chunk 0) + damaged raw chunk 1 + intact data.csv ->
+    # recovers chunk 1's 5 hash-verified CSV rows via manifest schema, and refuses if no manifest.
+    res_c = SweepEngine(
+        E5270BBackend("MOCK::MISSING_JNL0", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case_c_missing_jnl0")
+    clean_c = RunStore.recover(res_c.run_dir)
+    j_lines_c = (res_c.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(j_lines_c) == 2
+    (res_c.run_dir / "chunks.jsonl").write_text(j_lines_c[1] + "\n", encoding="utf-8")
+    (res_c.run_dir / "raw" / "chunk_000001.txt").unlink()
+
+    rec_c = RunStore.recover(res_c.run_dir)
+    assert rec_c.is_clean is False
+    assert len(rec_c.dataframe) == 5
+    assert rec_c.dataframe["chunk_id"].tolist() == [1] * 5
+    assert rec_c.dataframe["meas_Force_I_A"].tolist() == clean_c.dataframe[
+        clean_c.dataframe["chunk_id"] == 1
+    ]["meas_Force_I_A"].tolist()
+    assert any("1 verified CSV chunk(s)" in e for e in rec_c.integrity_errors)
+
+    # Without manifest.json, unauthenticated header + missing chunk 0 refuses CSV chunk 1.
+    m_c = json.loads((res_c.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    m_c.pop("requested_plan", None)
+    (res_c.run_dir / "manifest.json").write_text(json.dumps(m_c, indent=2), encoding="utf-8")
+    rec_c_nom = RunStore.recover(res_c.run_dir)
+    assert len(rec_c_nom.dataframe) == 0
+    assert any("column schema cannot be verified" in e for e in rec_c_nom.integrity_errors)
+
+    # Case D: oversized (>128 KiB) corrupt CSV header does NOT raise and recovers raw chunks.
+    res_d = SweepEngine(
+        E5270BBackend(
+            "MOCK::OVERSIZED_HDR",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "case_d_oversized_hdr")
+    clean_d = RunStore.recover(res_d.run_dir)
+    csv_d = (res_d.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv_d[0] = (b"X" * 200_000) + b"," + csv_d[0]
+    (res_d.run_dir / "data.csv").write_bytes(b"".join(csv_d))
+
+    rec_d = RunStore.recover(res_d.run_dir)
+    assert rec_d.is_clean is False
+    assert len(rec_d.dataframe) == 10
+    assert rec_d.dataframe["meas_Force_I_A"].tolist() == (
+        clean_d.dataframe["meas_Force_I_A"].tolist()
+    )
+    assert any("Failed parsing data.csv header:" in e for e in rec_d.integrity_errors)

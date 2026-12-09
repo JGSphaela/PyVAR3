@@ -11,7 +11,7 @@ import pytest
 
 import pyvar3
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError, StorageError
+from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError, StorageError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -632,3 +632,181 @@ def test_run_store_recovers_valid_copy_per_chunk_under_mixed_csv_and_raw_corrupt
         "1 verified CSV chunk(s), 1 verified raw chunk file(s)" in e
         for e in rec2.integrity_errors
     )
+
+
+def test_run_store_recovery_matrix_shifted_missing_sha_untrusted_header_ids_and_multiline(
+    tmp_path,
+):
+    import csv
+    import hashlib
+    import io
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    # (1) Missing/deleted row in chunk 0 CSV + corrupt raw chunk 1 -> relocates hash-verified
+    #     chunk 1 CSV slice and recovers all 10 rows (5 verified raw + 5 verified CSV).
+    res1 = SweepEngine(
+        E5270BBackend("MOCK::SHIFTED_CSV", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case1_shifted")
+    clean1 = RunStore.recover(res1.run_dir)
+    csv1_lines = (res1.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    del csv1_lines[1]  # delete first row of chunk 0 so chunk 1 shifts earlier
+    (res1.run_dir / "data.csv").write_bytes(b"".join(csv1_lines))
+    (res1.run_dir / "raw" / "chunk_000001.txt").write_bytes(b"CORRUPT_RAW_1\r\n")
+
+    rec1 = RunStore.recover(res1.run_dir)
+    assert rec1.is_clean is False
+    assert len(rec1.dataframe) == 10
+    assert rec1.dataframe["chunk_id"].tolist() == [0] * 5 + [1] * 5
+    assert rec1.dataframe["status_Force_I"].tolist() == ["000"] * 10
+    assert rec1.dataframe["meas_Force_I_A"].tolist() == clean1.dataframe["meas_Force_I_A"].tolist()
+    assert any(
+        "1 verified CSV chunk(s), 1 verified raw chunk file(s)" in e
+        for e in rec1.integrity_errors
+    )
+
+    # (2) Missing csv_sha256 + altered CSV '999' + damaged raw 1 -> only chunk 0 verified raw;
+    #     unchecksummed '999' row MUST NOT enter dataframe or be labeled verified.
+    res2 = SweepEngine(
+        E5270BBackend("MOCK::MISSING_SHA", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case2_missing_sha")
+    (res2.run_dir / "raw" / "chunk_000001.txt").write_bytes(b"CORRUPT_RAW_1\r\n")
+    csv2_lines = (res2.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv2_lines[1] = csv2_lines[1].replace(b",000,", b",777,", 1)  # corrupt chunk 0 CSV too
+    csv2_lines[6] = csv2_lines[6].replace(b",000,", b",999,", 1)  # tamper unchecksummed chunk 1
+    (res2.run_dir / "data.csv").write_bytes(b"".join(csv2_lines))
+    jsonl2 = [
+        json.loads(line)
+        for line in (res2.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    jsonl2[1].pop("csv_sha256", None)
+    (res2.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in jsonl2) + "\n", encoding="utf-8"
+    )
+
+    rec2 = RunStore.recover(res2.run_dir)
+    assert rec2.is_clean is False
+    assert len(rec2.dataframe) == 5
+    assert rec2.dataframe["chunk_id"].tolist() == [0] * 5
+    assert "999" not in rec2.dataframe["status_Force_I"].tolist()
+    assert any("Missing csv_sha256 for chunk 1" in e for e in rec2.integrity_errors)
+    assert any("1 verified raw chunk file(s)" in e for e in rec2.integrity_errors)
+    assert not any("verified CSV chunk" in e for e in rec2.integrity_errors)
+
+    # (3) Mutated header + missing requested_plan + damaged raw 1 -> refuses unverified labels.
+    res3 = SweepEngine(
+        E5270BBackend("MOCK::BAD_HDR", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case3_bad_header")
+    (res3.run_dir / "raw" / "chunk_000001.txt").write_bytes(b"CORRUPT_RAW_1\r\n")
+    csv3_lines = (res3.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv3_lines[0] = csv3_lines[0].replace(b"meas_Force_I_A", b"meas_OTHER_I_A", 1)
+    (res3.run_dir / "data.csv").write_bytes(b"".join(csv3_lines))
+    m3 = json.loads((res3.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    m3.pop("requested_plan", None)
+    (res3.run_dir / "manifest.json").write_text(json.dumps(m3, indent=2), encoding="utf-8")
+
+    rec3 = RunStore.recover(res3.run_dir)
+    assert rec3.is_clean is False
+    assert len(rec3.dataframe) == 0
+    assert "meas_OTHER_I_A" not in rec3.dataframe.columns
+    assert any("column schema cannot be verified" in e for e in rec3.integrity_errors)
+    assert not any("verified CSV chunk" in e for e in rec3.integrity_errors)
+
+    # (4) Journal chunk_id mutated [0, 9] vs CSV [0, 1] -> flags domain/ID mismatch, keeps chunk 0.
+    res4 = SweepEngine(
+        E5270BBackend("MOCK::BAD_CID", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case4_bad_cid")
+    jsonl4 = [
+        json.loads(line)
+        for line in (res4.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    jsonl4[1]["chunk_id"] = 9
+    (res4.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in jsonl4) + "\n", encoding="utf-8"
+    )
+    rec4 = RunStore.recover(res4.run_dir)
+    assert rec4.is_clean is False
+    assert len(rec4.dataframe) == 5
+    assert rec4.dataframe["chunk_id"].tolist() == [0] * 5
+    assert any("out of expected range" in e for e in rec4.integrity_errors)
+    assert any("Missing committed chunk_id(s) [1]" in e for e in rec4.integrity_errors)
+
+    # Also verify CSV chunk_id vs journal chunk_id mismatch even with recomputed csv_sha256.
+    res4b = SweepEngine(
+        E5270BBackend("MOCK::BAD_CSV_CID", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case4b_bad_csv_cid")
+    clean4b = RunStore.recover(res4b.run_dir)
+    csv4b = (res4b.run_dir / "data.csv").read_bytes().splitlines(keepends=True)
+    csv4b[6] = b"2," + csv4b[6].split(b",", 1)[1]
+    (res4b.run_dir / "data.csv").write_bytes(b"".join(csv4b))
+    j4b = [
+        json.loads(line)
+        for line in (res4b.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    j4b[1]["csv_sha256"] = hashlib.sha256(b"".join(csv4b[6:11])).hexdigest()
+    (res4b.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in j4b) + "\n", encoding="utf-8"
+    )
+    rec4b = RunStore.recover(res4b.run_dir)
+    assert rec4b.is_clean is False
+    assert any("CSV chunk_id mismatch for journal chunk 1" in e for e in rec4b.integrity_errors)
+    assert len(rec4b.dataframe) == 10
+    assert rec4b.dataframe["meas_Force_I_A"].tolist() == clean4b.dataframe[
+        "meas_Force_I_A"
+    ].tolist()
+
+    # (5) Multiline terminal role rejected upfront, while RFC-4180 multiline CSV headers frame ok.
+    bad_dict = _plan_2d().to_dict()
+    bad_dict["terminals"][0]["role"] = "Gate\n1"
+    with pytest.raises(PlanValidationError, match="newlines or control characters"):
+        ExperimentPlan.from_dict(bad_dict)
+
+    bad_plan = ExperimentPlan(
+        name="bad_multiline_role",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Gate\n1", slot=4, measure_current=True),
+            TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate\n1", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Sense", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate\n1": 1.0, "Sense": 1.0},
+            max_abs_current_by_role={"Gate\n1": 0.02, "Sense": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(PlanValidationError, match="newlines or control characters"):
+        PlanCompiler.compile(bad_plan, default_lab_e5270b_inventory())
+
+    # Simulate an archived CSV with a RFC-4180 quoted multiline header and verify exact framing.
+    res5 = SweepEngine(
+        E5270BBackend("MOCK::RFC4180_HDR", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(_plan_2d(), tmp_path / "case5_rfc4180")
+    raw5 = (res5.run_dir / "data.csv").read_bytes()
+    lines5 = raw5.splitlines(keepends=True)
+    hdr_fields5 = next(csv.reader([lines5[0].decode("utf-8")]))
+    hdr_fields5[5] = "set_For\nce_V"
+    buf5 = io.StringIO()
+    csv.writer(buf5, lineterminator="\n").writerow(hdr_fields5)
+    new_hdr5 = buf5.getvalue().encode("utf-8")
+    (res5.run_dir / "data.csv").write_bytes(b"".join([new_hdr5, *lines5[1:]]))
+    jsonl5 = [
+        json.loads(line)
+        for line in (res5.run_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    jsonl5[0]["csv_sha256"] = hashlib.sha256(b"".join([new_hdr5, *lines5[1:6]])).hexdigest()
+    (res5.run_dir / "chunks.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in jsonl5) + "\n", encoding="utf-8"
+    )
+    rec5 = RunStore.recover(res5.run_dir)
+    assert rec5.is_clean is True
+    assert len(rec5.dataframe) == 10
+    assert "set_For\nce_V" in rec5.dataframe.columns

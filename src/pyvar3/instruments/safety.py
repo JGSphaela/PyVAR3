@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import math
 import os
 import threading
 import uuid
@@ -119,19 +120,51 @@ class ShutdownReport:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ShutdownReport:
+        if not isinstance(data, dict):
+            raise ValueError(f"last_report must be an object, got {type(data).__name__}")
+        steps_raw = data.get("steps_executed")
+        if steps_raw is None:
+            steps_executed: tuple[str, ...] = ()
+        elif isinstance(steps_raw, (list, tuple)):
+            steps_executed = tuple(str(s) for s in steps_raw)
+        else:
+            raise ValueError(
+                f"last_report.steps_executed must be a list or null, got {type(steps_raw).__name__}"
+            )
+        errors_raw = data.get("errors")
+        if errors_raw is None:
+            errors: tuple[str, ...] = ()
+        elif isinstance(errors_raw, (list, tuple)):
+            errors = tuple(str(e) for e in errors_raw)
+        else:
+            raise ValueError(
+                f"last_report.errors must be a list or null, got {type(errors_raw).__name__}"
+            )
         lat = data.get("abort_latency_s")
+        if lat is None:
+            abort_latency_s: float | None = None
+        elif (
+            isinstance(lat, bool)
+            or not isinstance(lat, (int, float))
+            or not math.isfinite(float(lat))
+        ):
+            raise ValueError(
+                f"last_report.abort_latency_s must be finite or null, got {lat!r}"
+            )
+        else:
+            abort_latency_s = float(lat)
         return cls(
             confirmed_safe=bool(data.get("confirmed_safe", False)),
             reason=str(data.get("reason", "")),
-            steps_executed=tuple(str(s) for s in data.get("steps_executed", ())),
+            steps_executed=steps_executed,
             lop_response=data.get("lop_response"),
             wz_response=data.get("wz_response"),
             err_response=data.get("err_response"),
-            errors=tuple(str(e) for e in data.get("errors", ())),
+            errors=errors,
             abort_escalated_to_device_clear=bool(
                 data.get("abort_escalated_to_device_clear", False)
             ),
-            abort_latency_s=float(lat) if lat is not None else None,
+            abort_latency_s=abort_latency_s,
             timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
         )
 
@@ -430,7 +463,15 @@ class SafetyLatch:
     def _sync_from_disk_locked(self) -> None:
         if not self._persist or self._latch_file is None:
             return
-        markers = self._matching_disk_markers_locked()
+        try:
+            markers = self._matching_disk_markers_locked()
+        except OSError as exc:
+            self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            self._fault_reason = (
+                f"Failed reading safety latch state for {self.resource!r} "
+                f"({self._latch_root}): {exc}"
+            )
+            return
         if not markers:
             if self._unpersisted_fault_reason is not None:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
@@ -493,7 +534,12 @@ class SafetyLatch:
                         raw.get("fault_reason") or "Unverified previous shutdown"
                     )
                 if isinstance(raw.get("last_report"), dict):
-                    self._last_report = ShutdownReport.from_dict(raw["last_report"])
+                    try:
+                        self._last_report = ShutdownReport.from_dict(raw["last_report"])
+                    except Exception as exc:
+                        self._fault_reason = (
+                            f"Corrupt safety latch file {path} (invalid last_report): {exc}"
+                        )
                 return
 
         if active_owner_only:
@@ -547,19 +593,24 @@ class SafetyLatch:
     ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
         if not self._persist or self._latch_file is None:
             return []
-        markers = self._matching_disk_markers_locked()
-        clearable: list[Path] = []
-        preserved: list[tuple[Path, dict[str, Any] | None, str | None]] = []
-        for path, raw, parse_err in markers:
-            if self._can_clear_marker_locked(
-                path, raw, parse_err, explicit_offline=explicit_offline
-            ):
-                clearable.append(path)
-            else:
-                preserved.append((path, raw, parse_err))
+        try:
+            markers = self._matching_disk_markers_locked()
+            clearable: list[Path] = []
+            preserved: list[tuple[Path, dict[str, Any] | None, str | None]] = []
+            for path, raw, parse_err in markers:
+                if self._can_clear_marker_locked(
+                    path, raw, parse_err, explicit_offline=explicit_offline
+                ):
+                    clearable.append(path)
+                else:
+                    preserved.append((path, raw, parse_err))
 
-        if not markers and self._latch_file.exists():
-            clearable.append(self._latch_file)
+            if not markers and self._latch_file.exists():
+                clearable.append(self._latch_file)
+        except OSError as exc:
+            raise SafetyLatchError(
+                f"Failed scanning safety latch directory {self._latch_root}: {exc}"
+            ) from exc
 
         unlinked_parents: set[Path] = set()
         for path in clearable:
@@ -656,7 +707,17 @@ class SafetyLatch:
         with self._lock:
             self._last_report = report
             if report.confirmed_safe:
-                preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                try:
+                    preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                except SafetyLatchError as exc:
+                    detail = str(exc)
+                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                    self._fault_reason = detail
+                    self._unpersisted_fault_reason = detail
+                    self._audit_log.append(
+                        f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {report.timestamp_utc}"
+                    )
+                    raise
                 self._unpersisted_fault_reason = None
                 self._state = SafetyState.SAFE
                 self._fault_reason = None
@@ -700,7 +761,14 @@ class SafetyLatch:
         if not note:
             raise ValueError("Operator recovery note must be non-empty")
         with self._lock:
-            preserved = self._clear_persisted_fault_locked(explicit_offline=True)
+            try:
+                preserved = self._clear_persisted_fault_locked(explicit_offline=True)
+            except SafetyLatchError as exc:
+                detail = str(exc)
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = detail
+                self._unpersisted_fault_reason = detail
+                raise
             self._unpersisted_fault_reason = None
             self._state = SafetyState.SAFE
             self._fault_reason = None

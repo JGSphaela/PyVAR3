@@ -824,7 +824,19 @@ def test_capture_golden_propagates_unsafe_shutdown_and_unexpected_abort(tmp_path
     assert SafetyLatch("MOCK::GOLD_FAIL_SD").state == SafetyState.UNKNOWN_OUTPUT_STATE
     SafetyLatch("MOCK::GOLD_FAIL_SD").acknowledge_recovery("Cleared after verifying fault latch")
 
-    # 2. If compliance_auto_abort fails to abort (open circuit), must raise ProtocolError!
+    # 2. If compliance_auto_abort (scenario 6) fails to abort, must raise ProtocolError!
+    no_abort_idx = {"n": 0}
+
+    def _open_on_7th_factory(_res, _to):
+        idx = no_abort_idx["n"]
+        no_abort_idx["n"] += 1
+        dut = (
+            OpenCircuitDUT(leakage_a=1e-12)
+            if idx == 6
+            else ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0)
+        )
+        return MockVisaTransport(FlexInstrumentEmulator(family=InstrumentFamily.E5270B, dut=dut))
+
     gold_no_abort = tmp_path / "gold_open"
     with pytest.raises(ProtocolError, match="expected compliance auto-abort"):
         run_capture_golden(
@@ -837,12 +849,7 @@ def test_capture_golden_propagates_unsafe_shutdown_and_unexpected_abort(tmp_path
             max_v=0.5,
             icomp_a=0.01,
             confirm_sacrificial_load=True,
-            transport_factory=lambda _r, _t: MockVisaTransport(
-                FlexInstrumentEmulator(
-                    family=InstrumentFamily.E5270B,
-                    dut=OpenCircuitDUT(leakage_a=1e-12),
-                )
-            ),
+            transport_factory=_open_on_7th_factory,
         )
     assert not (gold_no_abort / "golden_index.json").exists()
 
@@ -1600,3 +1607,64 @@ def test_capture_golden_rejects_corrupt_raw_bytes_even_when_csv_intact(tmp_path,
                 transport_factory=_clean_factory,
             )
         assert not tamper_dest.exists()
+
+
+def test_capture_golden_requires_compliance_evidence_in_compliance_no_abort(tmp_path):
+    import hashlib
+
+    # Negative control: open circuit on compliance_no_abort (no compliance bits in FMT 21) MUST
+    # fail fail-closed and refuse to publish golden_index.json!
+    neg_call = {"n": 0}
+
+    def _open_on_compliance_no_abort_factory(_res, _to):
+        idx = neg_call["n"]
+        neg_call["n"] += 1
+        dut = (
+            OpenCircuitDUT(leakage_a=1e-12)
+            if idx == 5
+            else ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0)
+        )
+        return MockVisaTransport(FlexInstrumentEmulator(family=InstrumentFamily.E5270B, dut=dut))
+
+    neg_dest = tmp_path / "gold_missing_comp"
+    with pytest.raises(ProtocolError, match="expected compliance status evidence"):
+        run_capture_golden(
+            "MOCK::GOLD_NEG_COMP",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=neg_dest,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_open_on_compliance_no_abort_factory,
+        )
+    assert not neg_dest.exists()
+
+    # Positive control: real compliance on 1 kOhm resistor succeeds and records compliance_points.
+    pos_dest = tmp_path / "gold_pos_comp"
+    run_capture_golden(
+        "MOCK::GOLD_POS_COMP",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        out_dir=pos_dest,
+        expected_ohms=1000.0,
+        max_v=0.5,
+        icomp_a=0.01,
+        confirm_sacrificial_load=True,
+        transport_factory=lambda _r, _t: MockVisaTransport(
+            FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+        ),
+    )
+    idx = json.loads((pos_dest / "golden_index.json").read_text(encoding="utf-8"))
+    comp_entry = idx["cases"]["compliance_no_abort"]
+    assert comp_entry["compliance_points"] > 0
+    assert (
+        hashlib.sha256((pos_dest / comp_entry["raw_file"]).read_bytes()).hexdigest()
+        == comp_entry["raw_sha256"]
+    )

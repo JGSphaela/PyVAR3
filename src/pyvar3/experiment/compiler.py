@@ -272,6 +272,11 @@ class PlanCompiler:
             if not term.role.strip():
                 errors.append("Terminal role must be non-empty")
                 continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in term.role):
+                errors.append(
+                    f"Terminal role {term.role!r} must not contain newlines or control characters"
+                )
+                continue
             if term.role in role_to_term:
                 errors.append(f"Duplicate terminal role {term.role!r}")
                 continue

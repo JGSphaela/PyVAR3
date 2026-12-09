@@ -558,6 +558,34 @@ def _rebuild_dataframe_from_raw(
     return pd.concat(frames, ignore_index=True), rebuild_errors
 
 
+_CSV_DELIM_RE = re.compile(rb'"|\r\n|\r|\n')
+
+
+def _split_csv_record_bytes(raw_bytes: bytes) -> list[bytes]:
+    """Split CSV bytes into logical RFC-4180 records without stripping newlines."""
+    if not raw_bytes:
+        return []
+    records: list[bytes] = []
+    in_quotes = False
+    start = 0
+    for match in _CSV_DELIM_RE.finditer(raw_bytes):
+        tok = match.group(0)
+        if tok == b'"':
+            in_quotes = not in_quotes
+        elif not in_quotes:
+            end = match.end()
+            records.append(raw_bytes[start:end])
+            start = end
+    if start < len(raw_bytes):
+        records.append(raw_bytes[start:])
+    return records
+
+
+def _csv_first_field(rec_bytes: bytes) -> str | None:
+    row = next(csv.reader([rec_bytes.decode("utf-8", errors="replace")]), None)
+    return row[0] if row else None
+
+
 def _csv_row_line(cols: Sequence[str]) -> bytes:
     buf = io.StringIO()
     csv.writer(buf, lineterminator="\n").writerow(cols)
@@ -573,15 +601,15 @@ def _parse_csv_chunk_slice(
     chunk0_csv_verified: bool,
     spec: RecoverySpec | None,
 ) -> tuple[pd.DataFrame | None, list[str]]:
-    """Parse one committed chunk's CSV data slice using a verified or canonical header."""
+    """Parse one committed chunk's CSV data slice using an authenticated header."""
     cid = int(rec["chunk_id"])
     rec_rows = int(rec.get("row_count", 0))
-    data_lines = data_slice.splitlines(keepends=True)
-    if len(data_lines) != rec_rows or rec_rows <= 0:
+    data_records = _split_csv_record_bytes(data_slice)
+    if len(data_records) != rec_rows or rec_rows <= 0:
         return None, [f"CSV slice row count mismatch for chunk {cid}"]
 
     first_fields = next(
-        csv.reader([data_lines[0].decode("utf-8", errors="replace")]), []
+        csv.reader([data_records[0].decode("utf-8", errors="replace")]), []
     )
     use_header_bytes: bytes | None = None
     use_cols: list[str] = []
@@ -595,23 +623,19 @@ def _parse_csv_chunk_slice(
         use_cols = raw_header_cols
     elif spec is not None:
         expected_cols = _expected_chunk_columns(rec, spec)
-        if expected_cols is not None:
-            if (
-                raw_header_bytes is not None
-                and raw_header_cols == expected_cols
-                and len(first_fields) == len(expected_cols)
-            ):
+        if expected_cols is not None and len(first_fields) == len(expected_cols):
+            if raw_header_bytes is not None and raw_header_cols == expected_cols:
                 use_header_bytes = raw_header_bytes
                 use_cols = raw_header_cols
-            elif len(first_fields) == len(expected_cols):
+            else:
                 use_header_bytes = _csv_row_line(expected_cols)
                 use_cols = expected_cols
-    elif raw_header_bytes is not None and len(first_fields) == len(raw_header_cols):
-        use_header_bytes = raw_header_bytes
-        use_cols = raw_header_cols
 
     if use_header_bytes is None:
-        return None, [f"No valid CSV header matches committed chunk {cid}"]
+        return None, [
+            f"Chunk {cid} CSV bytes matched csv_sha256, but column schema cannot be verified "
+            "(unauthenticated header and unavailable manifest schema)"
+        ]
 
     status_dtypes: dict[str, Any] = {col: str for col in use_cols if col.startswith("status_")}
     slice_text = (use_header_bytes + data_slice).decode("utf-8", errors="replace")
@@ -623,6 +647,13 @@ def _parse_csv_chunk_slice(
         return None, [
             f"Recovered CSV slice for chunk {cid} yielded {len(chunk_df)}/{rec_rows} row(s)"
         ]
+    if "chunk_id" not in chunk_df.columns:
+        return None, [f"Recovered CSV slice for chunk {cid} missing chunk_id column"]
+    bad_ids = [
+        val for val in chunk_df["chunk_id"].tolist() if isinstance(val, bool) or val != cid
+    ]
+    if bad_ids:
+        return None, [f"CSV chunk_id mismatch for journal chunk {cid}: found {bad_ids!r}"]
     return chunk_df, []
 
 
@@ -891,10 +922,24 @@ class RunStore:
         else:
             integrity_errors.append("Missing status.json checkpoint")
 
+        eff_plan = manifest.get("effective_plan")
+        expected_total_raw = (
+            eff_plan.get("total_curves") if isinstance(eff_plan, dict) else None
+        )
+        expected_total = (
+            expected_total_raw
+            if not isinstance(expected_total_raw, bool)
+            and isinstance(expected_total_raw, int)
+            and expected_total_raw >= 0
+            else None
+        )
+
         rdir_resolved = rdir.resolve()
         committed_records: list[dict[str, Any]] = []
+        valid_domain_cids: set[int] = set()
         verified_raw_by_cid: dict[int, Path] = {}
         seen_ids: set[int] = set()
+        prev_cid: int | None = None
         expected_csv_rows = 0
 
         if chunks_path.is_file():
@@ -965,6 +1010,27 @@ class RunStore:
                 is_complete = bool(rec.get("is_complete", False))
 
                 seen_ids.add(cid)
+                cid_in_domain = expected_total is None or cid < expected_total
+                if not cid_in_domain:
+                    integrity_errors.append(
+                        f"Committed chunk_id {cid} out of expected range 0..{expected_total - 1}"
+                    )
+                else:
+                    valid_domain_cids.add(cid)
+                if prev_cid is not None and cid < prev_cid:
+                    integrity_errors.append(
+                        f"Out-of-order committed chunk_id {cid} after {prev_cid}"
+                    )
+                prev_cid = cid
+
+                raw_rel_norm = raw_rel.replace("\\", "/")
+                raw_name_match = re.fullmatch(r"raw/chunk_(\d+)\.txt", raw_rel_norm)
+                raw_file_matches_cid = True
+                if raw_name_match is not None and int(raw_name_match.group(1)) != cid:
+                    integrity_errors.append(
+                        f"Committed raw_file {raw_rel!r} does not match chunk_id {cid}"
+                    )
+                    raw_file_matches_cid = False
 
                 raw_verified = False
                 if not raw_file.is_file():
@@ -977,7 +1043,7 @@ class RunStore:
                             f"Raw SHA-256 mismatch for chunk {cid}: "
                             f"expected {expected_sha}, got {actual_sha}"
                         )
-                    else:
+                    elif cid_in_domain and raw_file_matches_cid:
                         raw_verified = True
 
                 if not is_complete:
@@ -994,24 +1060,23 @@ class RunStore:
 
         df = pd.DataFrame()
         csv_prefix_ok = False
-        raw_csv_line_bytes: list[bytes] = []
+        raw_csv_records: list[bytes] = []
         header_cols: list[str] = []
         verified_csv_slices: dict[int, bytes] = {}
-        unchecksummed_csv_slices: dict[int, bytes] = {}
         chunk0_csv_verified = False
 
         if data_csv_path.is_file() and data_csv_path.stat().st_size > 0:
             raw_csv_bytes = data_csv_path.read_bytes()
-            raw_csv_line_bytes = raw_csv_bytes.splitlines(keepends=True)
+            raw_csv_records = _split_csv_record_bytes(raw_csv_bytes)
             header_cols = (
-                next(csv.reader([raw_csv_line_bytes[0].decode("utf-8", errors="replace")]), [])
-                if raw_csv_line_bytes
+                next(csv.reader([raw_csv_records[0].decode("utf-8", errors="replace")]), [])
+                if raw_csv_records
                 else []
             )
             status_dtypes: dict[str, Any] = {
                 col: str for col in header_cols if col.startswith("status_")
             }
-            actual_data_lines = max(0, len(raw_csv_line_bytes) - 1)
+            actual_data_lines = max(0, len(raw_csv_records) - 1)
             if actual_data_lines != expected_csv_rows:
                 integrity_errors.append(
                     f"data.csv row count ({actual_data_lines}) != committed row total "
@@ -1024,7 +1089,7 @@ class RunStore:
                 cid = int(rec["chunk_id"])
                 rec_rows = int(rec.get("row_count", 0))
                 need_lines = rec_rows + (1 if idx == 0 else 0)
-                chunk_slice = raw_csv_line_bytes[cursor : cursor + need_lines]
+                chunk_slice = raw_csv_records[cursor : cursor + need_lines]
                 cursor += need_lines
                 if len(chunk_slice) != need_lines:
                     integrity_errors.append(
@@ -1035,7 +1100,12 @@ class RunStore:
                     break
                 data_only_slice = b"".join(chunk_slice[1:] if idx == 0 else chunk_slice)
                 expected_csv_sha = rec.get("csv_sha256")
-                if isinstance(expected_csv_sha, str) and expected_csv_sha:
+                if not isinstance(expected_csv_sha, str) or not expected_csv_sha:
+                    integrity_errors.append(
+                        f"Missing csv_sha256 for chunk {cid}; CSV slice cannot be hash-verified"
+                    )
+                    csv_checksums_ok = False
+                else:
                     actual_csv_sha = hashlib.sha256(b"".join(chunk_slice)).hexdigest()
                     if actual_csv_sha != expected_csv_sha:
                         integrity_errors.append(
@@ -1043,24 +1113,86 @@ class RunStore:
                             f"expected {expected_csv_sha}, got {actual_csv_sha}"
                         )
                         csv_checksums_ok = False
-                    else:
+                    elif cid in valid_domain_cids:
                         verified_csv_slices[cid] = data_only_slice
                         if idx == 0:
                             chunk0_csv_verified = True
-                else:
-                    unchecksummed_csv_slices[cid] = data_only_slice
+
+            # Relocate shifted SHA-256-verified CSV chunks by matching chunk_id rows.
+            if not csv_checksums_ok and len(raw_csv_records) >= 2:
+                data_records = raw_csv_records[1:]
+                first_cols = [_csv_first_field(rec_b) for rec_b in data_records]
+                for idx, rec in enumerate(committed_records):
+                    cid = int(rec["chunk_id"])
+                    if cid not in valid_domain_cids or cid in verified_csv_slices:
+                        continue
+                    rec_rows = int(rec.get("row_count", 0))
+                    expected_csv_sha = rec.get("csv_sha256")
+                    if (
+                        rec_rows <= 0
+                        or not isinstance(expected_csv_sha, str)
+                        or not expected_csv_sha
+                    ):
+                        continue
+                    cid_str = str(cid)
+                    for pos in range(0, len(data_records) - rec_rows + 1):
+                        if not all(first_cols[j] == cid_str for j in range(pos, pos + rec_rows)):
+                            continue
+                        span = data_records[pos : pos + rec_rows]
+                        payload = b"".join([raw_csv_records[0], *span] if idx == 0 else span)
+                        if hashlib.sha256(payload).hexdigest() == expected_csv_sha:
+                            verified_csv_slices[cid] = b"".join(span)
+                            if idx == 0:
+                                chunk0_csv_verified = True
+                            break
 
             if not csv_checksums_ok:
                 pass
-            elif expected_csv_rows > 0 and len(raw_csv_line_bytes) >= 2:
-                prefix_text = b"".join(raw_csv_line_bytes[: 1 + expected_csv_rows]).decode(
+            elif expected_csv_rows > 0 and len(raw_csv_records) >= 2:
+                prefix_text = b"".join(raw_csv_records[: 1 + expected_csv_rows]).decode(
                     "utf-8", errors="replace"
                 )
                 try:
                     prefix_df = pd.read_csv(io.StringIO(prefix_text), dtype=status_dtypes)
                     if len(prefix_df) == expected_csv_rows:
-                        df = prefix_df
-                        csv_prefix_ok = True
+                        id_mismatch = False
+                        offset = 0
+                        has_chunk_col = "chunk_id" in prefix_df.columns
+                        for rec in committed_records:
+                            cid = int(rec["chunk_id"])
+                            rec_rows = int(rec.get("row_count", 0))
+                            if cid not in valid_domain_cids:
+                                id_mismatch = True
+                                verified_csv_slices.pop(cid, None)
+                            elif rec_rows > 0:
+                                if not has_chunk_col:
+                                    integrity_errors.append(
+                                        f"data.csv missing chunk_id column for chunk {cid}"
+                                    )
+                                    id_mismatch = True
+                                    verified_csv_slices.pop(cid, None)
+                                else:
+                                    slice_ids = (
+                                        prefix_df["chunk_id"]
+                                        .iloc[offset : offset + rec_rows]
+                                        .tolist()
+                                    )
+                                    bad_ids = [
+                                        val
+                                        for val in slice_ids
+                                        if isinstance(val, bool) or val != cid
+                                    ]
+                                    if bad_ids:
+                                        integrity_errors.append(
+                                            f"CSV chunk_id mismatch for journal chunk {cid}: "
+                                            f"found {bad_ids!r}"
+                                        )
+                                        id_mismatch = True
+                                        verified_csv_slices.pop(cid, None)
+                            offset += rec_rows
+                        if not id_mismatch:
+                            df = prefix_df
+                            csv_prefix_ok = True
                     else:
                         integrity_errors.append(
                             f"Committed CSV prefix yielded {len(prefix_df)}/{expected_csv_rows} "
@@ -1068,9 +1200,9 @@ class RunStore:
                         )
                 except Exception as exc:
                     integrity_errors.append(f"Failed parsing committed data.csv prefix: {exc}")
-            elif expected_csv_rows == 0 and raw_csv_line_bytes:
+            elif expected_csv_rows == 0 and raw_csv_records:
                 try:
-                    header_text = raw_csv_line_bytes[0].decode("utf-8", errors="replace")
+                    header_text = raw_csv_records[0].decode("utf-8", errors="replace")
                     df = pd.read_csv(io.StringIO(header_text), dtype=status_dtypes)
                     csv_prefix_ok = True
                 except Exception as exc:
@@ -1079,9 +1211,9 @@ class RunStore:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
         if expected_csv_rows > 0 and not csv_prefix_ok and (
-            verified_csv_slices or verified_raw_by_cid or unchecksummed_csv_slices
+            verified_csv_slices or verified_raw_by_cid
         ):
-            raw_header_bytes = raw_csv_line_bytes[0] if raw_csv_line_bytes else None
+            raw_header_bytes = raw_csv_records[0] if raw_csv_records else None
             spec: RecoverySpec | None = None
             spec_error: str | None = None
             try:
@@ -1096,7 +1228,7 @@ class RunStore:
             for rec in committed_records:
                 cid = int(rec["chunk_id"])
                 rec_rows = int(rec.get("row_count", 0))
-                if rec_rows == 0:
+                if rec_rows == 0 or cid not in valid_domain_cids:
                     continue
 
                 chunk_df: pd.DataFrame | None = None
@@ -1130,19 +1262,6 @@ class RunStore:
                             frames.append(rebuilt_chunk)
                             recovered_raw_chunks += 1
 
-                if chunk_df is None and cid in unchecksummed_csv_slices:
-                    chunk_df, _ = _parse_csv_chunk_slice(
-                        rec=rec,
-                        data_slice=unchecksummed_csv_slices[cid],
-                        raw_header_bytes=raw_header_bytes,
-                        raw_header_cols=header_cols,
-                        chunk0_csv_verified=chunk0_csv_verified,
-                        spec=spec,
-                    )
-                    if chunk_df is not None:
-                        frames.append(chunk_df)
-                        recovered_csv_chunks += 1
-
             if frames:
                 df = pd.concat(frames, ignore_index=True)
                 if recovered_csv_chunks > 0 and recovered_raw_chunks > 0:
@@ -1162,16 +1281,20 @@ class RunStore:
                         "verified CSV chunk(s)"
                     )
 
-        eff_plan = manifest.get("effective_plan")
-        expected_total = eff_plan.get("total_curves") if isinstance(eff_plan, dict) else None
         if (
-            not isinstance(expected_total, bool)
-            and isinstance(expected_total, int)
+            expected_total is not None
             and len(committed_records) != expected_total
         ):
             integrity_errors.append(
                 f"Incomplete run: {len(committed_records)}/{expected_total} chunks committed"
             )
+        elif expected_total is not None and len(committed_records) == expected_total:
+            missing_ids = sorted(set(range(expected_total)) - seen_ids)
+            if missing_ids:
+                integrity_errors.append(
+                    f"Missing committed chunk_id(s) {missing_ids} for expected range "
+                    f"0..{expected_total - 1}"
+                )
 
         if status.get("state") == "COMPLETED" and integrity_errors:
             integrity_errors.append("status.json claims COMPLETED despite integrity errors")

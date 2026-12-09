@@ -262,30 +262,117 @@ class SweepEngine:
                 primary_exc = exc
                 logger.error("SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc)
 
-            # ALWAYS perform verified safe shutdown when outputs may have been energized.
-            latch_state = self.backend.safety_latch.state
-            if latch_state == SafetyState.ENERGIZED or self.backend.outputs_may_be_energized:
-                reason = (
-                    "exception"
-                    if primary_exc is not None
-                    else ("abort" if aborted_flag else "normal_completion")
-                )
-                shutdown_report = self.backend.verified_safe_shutdown(reason)
-            elif latch_state == SafetyState.UNKNOWN_OUTPUT_STATE or (
-                primary_exc is not None
-                and self.backend.safety_latch.last_report is not None
-                and self.backend.safety_latch.last_report is not prev_shutdown_report
-            ):
-                shutdown_report = self.backend.safety_latch.last_report or ShutdownReport(
-                    confirmed_safe=False,
-                    reason="unknown_output_state",
-                    errors=(
-                        self.backend.safety_latch.fault_reason
-                        or "Safety latch entered UNKNOWN_OUTPUT_STATE during run",
-                    ),
-                )
+            # ALWAYS perform verified safe shutdown when outputs may have been energized,
+            # WITHOUT gating on persistent latch disk reads first.
+            reason = (
+                "exception"
+                if primary_exc is not None
+                else ("abort" if aborted_flag else "normal_completion")
+            )
+            if self.backend.outputs_may_be_energized:
+                try:
+                    shutdown_report = self.backend.verified_safe_shutdown(reason)
+                except Exception as sd_exc:
+                    logger.critical("Safe shutdown raised unexpectedly: %s", sd_exc)
+                    prev = getattr(self.backend.safety_latch, "_last_report", None)
+                    prev_steps = prev.steps_executed if isinstance(prev, ShutdownReport) else ()
+                    prev_lop = prev.lop_response if isinstance(prev, ShutdownReport) else None
+                    prev_wz = prev.wz_response if isinstance(prev, ShutdownReport) else None
+                    prev_err = prev.err_response if isinstance(prev, ShutdownReport) else None
+                    prev_errors = prev.errors if isinstance(prev, ShutdownReport) else ()
+                    prev_dcl = (
+                        prev.abort_escalated_to_device_clear
+                        if isinstance(prev, ShutdownReport)
+                        else False
+                    )
+                    prev_lat = prev.abort_latency_s if isinstance(prev, ShutdownReport) else None
+                    all_errs = tuple(
+                        dict.fromkeys((*prev_errors, f"Safe shutdown failed: {sd_exc}"))
+                    )
+                    shutdown_report = ShutdownReport(
+                        confirmed_safe=False,
+                        reason=reason,
+                        steps_executed=prev_steps,
+                        lop_response=prev_lop,
+                        wz_response=prev_wz,
+                        err_response=prev_err,
+                        errors=all_errs,
+                        abort_escalated_to_device_clear=prev_dcl,
+                        abort_latency_s=prev_lat,
+                    )
+                    if primary_exc is None:
+                        primary_exc = sd_exc
             else:
-                shutdown_report = ShutdownReport(confirmed_safe=True, reason="never_energized")
+                latch_state: SafetyState | None = None
+                latch_read_exc: Exception | None = None
+                try:
+                    latch_state = self.backend.safety_latch.state
+                except Exception as exc:
+                    latch_read_exc = exc
+
+                if latch_read_exc is not None:
+                    logger.critical(
+                        "Failed reading safety latch state on open session (%s); "
+                        "attempting physical safe shutdown",
+                        latch_read_exc,
+                    )
+                    try:
+                        sd_rep = self.backend.verified_safe_shutdown("latch_read_error")
+                    except Exception as sd_exc:
+                        shutdown_report = ShutdownReport(
+                            confirmed_safe=False,
+                            reason="latch_read_error",
+                            errors=(
+                                f"Failed reading safety latch: {latch_read_exc}",
+                                f"Safe shutdown failed: {sd_exc}",
+                            ),
+                        )
+                    else:
+                        shutdown_report = (
+                            sd_rep
+                            if not sd_rep.confirmed_safe
+                            else ShutdownReport(
+                                confirmed_safe=False,
+                                reason="latch_read_error",
+                                steps_executed=sd_rep.steps_executed,
+                                lop_response=sd_rep.lop_response,
+                                wz_response=sd_rep.wz_response,
+                                err_response=sd_rep.err_response,
+                                errors=(f"Failed reading safety latch: {latch_read_exc}",),
+                                abort_escalated_to_device_clear=(
+                                    sd_rep.abort_escalated_to_device_clear
+                                ),
+                                abort_latency_s=sd_rep.abort_latency_s,
+                            )
+                        )
+                    if primary_exc is None:
+                        primary_exc = latch_read_exc
+                elif latch_state == SafetyState.ENERGIZED:
+                    try:
+                        shutdown_report = self.backend.verified_safe_shutdown(reason)
+                    except Exception as sd_exc:
+                        shutdown_report = ShutdownReport(
+                            confirmed_safe=False,
+                            reason=reason,
+                            errors=(f"Safe shutdown failed: {sd_exc}",),
+                        )
+                        if primary_exc is None:
+                            primary_exc = sd_exc
+                elif latch_state == SafetyState.UNKNOWN_OUTPUT_STATE or (
+                    primary_exc is not None
+                    and self.backend.safety_latch.last_report is not None
+                    and self.backend.safety_latch.last_report is not prev_shutdown_report
+                ):
+                    shutdown_report = self.backend.safety_latch.last_report or ShutdownReport(
+                        confirmed_safe=False,
+                        reason="unknown_output_state",
+                        errors=(
+                            self.backend.safety_latch.fault_reason
+                            or "Safety latch entered UNKNOWN_OUTPUT_STATE during run",
+                        ),
+                    )
+                else:
+                    shutdown_report = ShutdownReport(confirmed_safe=True, reason="never_energized")
 
             if primary_exc is not None:
                 req_state = "FAILED"

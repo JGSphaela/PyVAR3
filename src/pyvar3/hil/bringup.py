@@ -35,9 +35,10 @@ from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.flex_parser import parse_sweep_response
 from pyvar3.instruments.safety import CancellationToken, _fsync_directory, default_state_root
 from pyvar3.instruments.session import CrossProcessResourceLock, TimeoutPolicy
-from pyvar3.storage.run_store import RunStore, _atomic_write_text
+from pyvar3.storage.run_store import RunStore, _atomic_write_text, _build_recovery_spec
 
 
 def _make_backend(
@@ -716,8 +717,30 @@ def run_capture_golden(
     dest_abs = dest.resolve()
 
     scenarios = [
-        ("normal_linear_fmt21", 21, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
-        ("normal_linear_fmt11", 11, 0.0, max_v, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
+        (
+            "normal_linear_fmt21",
+            21,
+            0.0,
+            max_v,
+            11,
+            icomp_a,
+            SweepMode.LINEAR_SINGLE,
+            True,
+            False,
+            False,
+        ),
+        (
+            "normal_linear_fmt11",
+            11,
+            0.0,
+            max_v,
+            11,
+            icomp_a,
+            SweepMode.LINEAR_SINGLE,
+            True,
+            False,
+            False,
+        ),
         (
             "single_point",
             21,
@@ -728,9 +751,32 @@ def run_capture_golden(
             SweepMode.LINEAR_SINGLE,
             True,
             False,
+            False,
         ),
-        ("reverse_linear", 21, max_v, 0.0, 11, icomp_a, SweepMode.LINEAR_SINGLE, True, False),
-        ("double_sweep", 21, 0.0, max_v, 6, icomp_a, SweepMode.LINEAR_DOUBLE, True, False),
+        (
+            "reverse_linear",
+            21,
+            max_v,
+            0.0,
+            11,
+            icomp_a,
+            SweepMode.LINEAR_SINGLE,
+            True,
+            False,
+            False,
+        ),
+        (
+            "double_sweep",
+            21,
+            0.0,
+            max_v,
+            6,
+            icomp_a,
+            SweepMode.LINEAR_DOUBLE,
+            True,
+            False,
+            False,
+        ),
         (
             "compliance_no_abort",
             21,
@@ -741,6 +787,7 @@ def run_capture_golden(
             SweepMode.LINEAR_SINGLE,
             False,
             False,
+            True,
         ),
         (
             "compliance_auto_abort",
@@ -752,6 +799,7 @@ def run_capture_golden(
             SweepMode.LINEAR_SINGLE,
             True,
             True,
+            False,
         ),
     ]
 
@@ -778,6 +826,7 @@ def run_capture_golden(
                 mode,
                 auto_abort,
                 expect_auto_abort,
+                expect_compliance,
             ) in scenarios:
                 backend = _make_backend(resource, family, transport_factory=transport_factory)
                 plan = _resistor_plan(
@@ -905,6 +954,25 @@ def run_capture_golden(
                         f"zero rows (raw_bytes={len(raw_bytes)}, rows={len(rec.dataframe)}, "
                         f"expected_rows={expected_rows!r})"
                     )
+
+                _, _, _, rec_schema, _ = _build_recovery_spec(rec.manifest)
+                parsed_raw = parse_sweep_response(raw_bytes.decode("utf-8"), rec_schema)
+                raw_comp_hits = sum(
+                    1
+                    for pt in parsed_raw.points
+                    if (tok := pt.measurements.get(force_slot)) is not None and tok.compliance_hit
+                )
+                df_comp_hits = (
+                    int(rec.dataframe["comp_Force_I"].sum())
+                    if "comp_Force_I" in rec.dataframe.columns
+                    else 0
+                )
+                if expect_compliance and (raw_comp_hits == 0 or df_comp_hits == 0):
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} expected compliance status evidence on "
+                        f"Force slot {force_slot}, but found 0 compliance points"
+                    )
+
                 (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
                 index["cases"][label] = {
                     "fmt": fmt,
@@ -915,6 +983,7 @@ def run_capture_golden(
                     "instrument_errors": list(instrument_errors),
                     "shutdown_confirmed": True,
                     "rows": len(rec.dataframe),
+                    "compliance_points": raw_comp_hits,
                     "raw_file": f"{label}.raw.txt",
                     "raw_sha256": actual_sha,
                 }

@@ -188,8 +188,13 @@ class TerminalMapping:
             adc = ADCType(adc_raw)
         except ValueError as exc:
             raise PlanValidationError([f"{ctx}.adc_type invalid: {adc_raw}"]) from exc
+        role = _req_str(d, "role", ctx)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in role):
+            raise PlanValidationError(
+                [f"{ctx}.role {role!r} must not contain newlines or control characters"]
+            )
         return cls(
-            role=_req_str(d, "role", ctx),
+            role=role,
             slot=_req_int(d, "slot", ctx),
             measure_current=_req_bool(d, "measure_current", ctx, default=True),
             measure_voltage=_req_bool(d, "measure_voltage", ctx, default=False),

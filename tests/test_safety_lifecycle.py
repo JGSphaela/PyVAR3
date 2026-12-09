@@ -1,5 +1,6 @@
 """Fault-injection and safety lifecycle tests (Issues #5 & #12)."""
 
+import errno
 import json
 import os
 import subprocess
@@ -2306,3 +2307,174 @@ def test_standalone_safe_shutdown_identifies_e526x_and_fails_closed_on_idn_fault
     assert rep_bad_8["confirmed_safe"] is False
     assert rep_bad_8["latch_state"] == "UNKNOWN_OUTPUT_STATE"
     assert any("expected 8 slot statuses" in err for err in rep_bad_8["errors"])
+
+
+def test_physical_shutdown_executes_when_latch_read_fails_with_eio_or_null_errors(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path as _Path
+
+    # 1. SweepEngine cleanup still runs IN/CL/CM 0/LOP?/WZ?/ERR? when Path.is_file raises EIO.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1 = MockVisaTransport(emu1)
+    b1 = E5270BBackend("MOCK::LATCH_EIO_ENGINE", transport_factory=lambda _r, _t: tr1)
+    latch1_file = b1.safety_latch._latch_file
+    assert latch1_file is not None
+
+    orig_is_file = _Path.is_file
+    state = {"inject_eio": False, "target": latch1_file}
+
+    def _eio_is_file(self: Path) -> bool:
+        if state["inject_eio"] and self == state["target"]:
+            raise OSError(errno.EIO, "Simulated latch storage I/O error")
+        return orig_is_file(self)
+
+    monkeypatch.setattr(_Path, "is_file", _eio_is_file)
+
+    with pytest.raises(SafetyLatchError, match="Simulated latch storage I/O error"):
+        SweepEngine(b1).run(
+            _resistor_plan(),
+            tmp_path / "eio_engine",
+            on_chunk=lambda _c: state.__setitem__("inject_eio", True),
+        )
+
+    assert emu1.enabled_channels == set()
+    assert emu1.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+    writes1 = [cmd for op, cmd in tr1.history if op == "WRITE"]
+    assert {"IN", "CL", "CM 0"} <= set(writes1)
+    run_dir1 = next((tmp_path / "eio_engine").iterdir())
+    status1 = json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))
+    assert status1["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert status1["shutdown_report"]["confirmed_safe"] is False
+    assert {"IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"} <= set(
+        status1["shutdown_report"]["steps_executed"]
+    )
+
+    state["inject_eio"] = False
+    SafetyLatch("MOCK::LATCH_EIO_ENGINE").acknowledge_recovery("Test cleanup after EIO")
+
+    # 2. Context manager __exit__ also executes physical shutdown when Path.is_file raises EIO.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend("MOCK::LATCH_EIO_CTX", transport_factory=lambda _r, _t: tr2)
+    latch2_file = b2.safety_latch._latch_file
+    assert latch2_file is not None
+
+    with pytest.raises(SafetyLatchError, match="Simulated latch storage I/O error"):
+        with b2:
+            b2.initialize_session()
+            b2.safety_latch.mark_energized()
+            b2._outputs_may_be_energized = True
+            tr2.write("CN 4,5")
+            state["target"] = latch2_file
+            state["inject_eio"] = True
+
+    state["inject_eio"] = False
+    assert emu2.enabled_channels == set()
+    assert emu2.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+    assert tr2.closed is True
+    writes2 = [cmd for op, cmd in tr2.history if op == "WRITE"]
+    assert {"IN", "CL", "CM 0"} <= set(writes2)
+    SafetyLatch("MOCK::LATCH_EIO_CTX").acknowledge_recovery("Test cleanup after ctx EIO")
+
+    # 3. Persisted marker with null errors/steps in last_report latches cleanly without TypeError.
+    res_null = "MOCK::NULL_ERRORS_MARKER"
+    null_latch = SafetyLatch(res_null)
+    assert null_latch._latch_file is not None
+    null_latch._latch_file.parent.mkdir(parents=True, exist_ok=True)
+    null_latch._latch_file.write_text(
+        json.dumps(
+            {
+                "resource": res_null,
+                "normalized_resource": res_null,
+                "state": "UNKNOWN_OUTPUT_STATE",
+                "fault_reason": "Prior unverified shutdown",
+                "last_report": {
+                    "confirmed_safe": False,
+                    "reason": "abort",
+                    "errors": None,
+                    "steps_executed": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = SafetyLatch(res_null)
+    assert loaded.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert loaded.last_report is not None
+    assert loaded.last_report.errors == ()
+    assert loaded.last_report.steps_executed == ()
+    loaded.acknowledge_recovery("Cleared null-errors test marker")
+
+
+def test_live_unt_module_mismatch_rejected_even_with_incompatible_asu_override(tmp_path):
+    from pyvar3.instruments.capabilities import MainframeInventory
+
+    live_inv = MainframeInventory(
+        family=InstrumentFamily.B1500,
+        model="B1500A",
+        firmware="A.01.00",
+        raw_idn="Keysight Technologies,B1500A,0,A.01.00",
+        raw_unt=(
+            "B1500A,A.01.00;B1517A,0;B1510A,0;" + ";".join(["0,0"] * 8)
+        ),
+        slots={
+            1: build_slot_capability(1, SMUModuleType.B1517A),
+            2: build_slot_capability(2, SMUModuleType.B1510A),
+        },
+        verified_via_discovery=True,
+    )
+    stale_manual_slots = {
+        1: build_slot_capability(1, SMUModuleType.B1517A),
+        2: build_slot_capability(2, SMUModuleType.B1511B, has_verified_asu=True),
+    }
+
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.B1500, inventory=live_inv)
+    tr = MockVisaTransport(emu)
+    plan_ri8 = ExperimentPlan(
+        name="b1500_stale_manual_asu",
+        instrument_family=InstrumentFamily.B1500,
+        terminals=(
+            TerminalMapping(role="Force", slot=2, measure_current=True, current_range_code=-8),
+            TerminalMapping(role="Return", slot=1, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=5, current_compliance_a=1e-4
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    backend = B1500Backend("MOCK::B1500_ASU_CONFLICT", transport_factory=lambda _r, _t: tr)
+    with pytest.raises(ProtocolError, match="conflicts with manual_slots"):
+        SweepEngine(backend).run(
+            plan_ri8,
+            tmp_path / "asu_conflict",
+            asu_slots=frozenset({2}),
+            manual_slots=stale_manual_slots,
+        )
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE")) for op, cmd in tr.history
+    )
+
+    # Matching manual_slots (or None) still rejects invalid ASU attachment to B1510A.
+    backend2 = B1500Backend(
+        "MOCK::B1500_ASU_INVALID",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend2.connect()
+    try:
+        with pytest.raises(ValueError, match="ASU cannot be attached to B1510A"):
+            backend2.discover_inventory(asu_slots=frozenset({2}))
+    finally:
+        backend2.close()

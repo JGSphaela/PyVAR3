@@ -45,6 +45,7 @@ from pyvar3.instruments.safety import (
     SafetyState,
     ShutdownReport,
     _defer_sigint_during_shutdown,
+    _SigintDeferState,
     attach_exception_note,
 )
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
@@ -222,6 +223,7 @@ class SMUInstrumentBackend(ABC):
         ] = []
         self._deferred_shutdown_logs: list[tuple[int, str, tuple[Any, ...]]] = []
         self._last_shutdown_interrupted: BaseException | None = None
+        self._last_shutdown_sigint_state: _SigintDeferState | None = None
         self._deferred_shutdown_depth: int = 0
 
     @contextmanager
@@ -1200,6 +1202,7 @@ class SMUInstrumentBackend(ABC):
         flush_logs = not defer_side_effects
         reraise_interrupt = not defer_side_effects
         self._last_shutdown_interrupted = None
+        self._last_shutdown_sigint_state = None
         synthetic_ki: KeyboardInterrupt | None = None
         report: ShutdownReport | None = None
 
@@ -1496,9 +1499,12 @@ class SMUInstrumentBackend(ABC):
                             ),
                         )
 
+            if sigint_state.received:
+                self._last_shutdown_sigint_state = sigint_state
+
             if synthetic_ki is not None:
                 self._last_shutdown_interrupted = synthetic_ki
-            elif sigint_state.received:
+            elif sigint_state.received and sigint_state.is_default_handler:
                 self._last_shutdown_interrupted = KeyboardInterrupt(
                     "SIGINT received during verified_safe_shutdown; electrical disconnect completed"
                 )
@@ -1507,22 +1513,34 @@ class SMUInstrumentBackend(ABC):
                 self._flush_deferred_logs()
 
         assert report is not None
-        if (
-            reraise_interrupt
-            and not sigint_state.nested
-            and self._last_shutdown_interrupted is not None
-        ):
-            inter_exc = self._last_shutdown_interrupted
-            attach_exception_note(
-                inter_exc,
-                "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
-                f"confirmed_safe={report.confirmed_safe}",
-            )
-            try:
-                setattr(inter_exc, "shutdown_report", report)
-            except Exception:
-                pass
-            raise inter_exc
+        if reraise_interrupt and not sigint_state.nested:
+            if self._last_shutdown_interrupted is not None:
+                inter_exc = self._last_shutdown_interrupted
+                attach_exception_note(
+                    inter_exc,
+                    "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
+                    f"confirmed_safe={report.confirmed_safe}",
+                )
+                try:
+                    setattr(inter_exc, "shutdown_report", report)
+                except Exception:
+                    pass
+                raise inter_exc
+            if sigint_state.received and not sigint_state.is_default_handler:
+                try:
+                    sigint_state.replay_deferred()
+                except BaseException as sig_exc:
+                    self._last_shutdown_interrupted = sig_exc
+                    attach_exception_note(
+                        sig_exc,
+                        "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
+                        f"confirmed_safe={report.confirmed_safe}",
+                    )
+                    try:
+                        setattr(sig_exc, "shutdown_report", report)
+                    except Exception:
+                        pass
+                    raise
         return report
 
     def __enter__(self) -> SMUInstrumentBackend:
@@ -1680,6 +1698,34 @@ class SMUInstrumentBackend(ABC):
                         "KeyboardInterrupt/SIGINT received during context exit safe shutdown",
                     )
             elif interrupted:
+                if (
+                    exit_sigint_received
+                    and exit_synthetic_ki is None
+                    and self._last_shutdown_interrupted is None
+                    and not exit_sigint.is_default_handler
+                ):
+                    try:
+                        exit_sigint.replay_deferred()
+                    except BaseException as sig_exc:
+                        attach_exception_note(
+                            sig_exc,
+                            "VISA session release failed during context exit: "
+                            + "; ".join(close_errors),
+                        )
+                        try:
+                            setattr(sig_exc, "close_errors", close_errors)
+                        except Exception:
+                            pass
+                        raise
+                    err = TransportError(
+                        "Hardware safe shutdown verified, but releasing the VISA resource failed: "
+                        + "; ".join(close_errors)
+                    )
+                    try:
+                        setattr(err, "close_errors", close_errors)
+                    except Exception:
+                        pass
+                    raise err
                 inter_exc: BaseException = exit_synthetic_ki or KeyboardInterrupt(
                     "SIGINT received during context exit safe shutdown; "
                     "electrical disconnect completed"
@@ -1689,6 +1735,10 @@ class SMUInstrumentBackend(ABC):
                     "VISA session release failed during context exit: "
                     + "; ".join(close_errors),
                 )
+                try:
+                    setattr(inter_exc, "close_errors", close_errors)
+                except Exception:
+                    pass
                 raise inter_exc
             else:
                 err = TransportError(
@@ -1707,6 +1757,21 @@ class SMUInstrumentBackend(ABC):
                     "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
                     "electrical disconnect completed",
                 )
+            elif (
+                exit_sigint_received
+                and exit_synthetic_ki is None
+                and self._last_shutdown_interrupted is None
+                and not exit_sigint.is_default_handler
+            ):
+                try:
+                    exit_sigint.replay_deferred()
+                except BaseException as sig_exc:
+                    attach_exception_note(
+                        sig_exc,
+                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
+                        "electrical disconnect completed",
+                    )
+                    raise
             else:
                 raise (
                     exit_synthetic_ki

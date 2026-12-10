@@ -185,6 +185,23 @@ class _SigintDeferState:
     active: bool = False
     nested: bool = False
     received: bool = False
+    prev_handler: Any = None
+
+    @property
+    def is_default_handler(self) -> bool:
+        """Return True if the deferred handler is Python's default SIGINT handler."""
+        return self.prev_handler is signal.default_int_handler
+
+    def replay_deferred(self) -> None:
+        """Replay a captured SIGINT after the deferred boundary restores prev_handler."""
+        if not self.received or self.nested:
+            return
+        if self.prev_handler is None or self.prev_handler == signal.SIG_IGN:
+            return
+        if self.prev_handler is signal.default_int_handler:
+            raise KeyboardInterrupt("SIGINT received during deferred shutdown scope")
+        if self.prev_handler == signal.SIG_DFL or callable(self.prev_handler):
+            signal.raise_signal(signal.SIGINT)
 
 
 _SIGINT_DEFER_DEPTH = 0
@@ -193,7 +210,7 @@ _SIGINT_DEFER_RECEIVED = False
 
 @contextmanager
 def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
-    """Defer default SIGINT delivery on the main thread during bounded safe shutdown."""
+    """Defer SIGINT delivery on the main thread during bounded safe shutdown."""
     global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
 
     state = _SigintDeferState()
@@ -217,13 +234,21 @@ def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
         yield state
         return
 
-    if prev_handler is not signal.default_int_handler:
+    if (
+        prev_handler is None
+        or prev_handler == signal.SIG_IGN
+        or getattr(prev_handler, "_pyvar3_sigint_bridge", False)
+    ):
+        yield state
+        return
+    if prev_handler != signal.SIG_DFL and not callable(prev_handler):
         yield state
         return
 
     _SIGINT_DEFER_RECEIVED = False
     _SIGINT_DEFER_DEPTH = 1
     state.active = True
+    state.prev_handler = prev_handler
 
     def _on_deferred_sigint(_signum: int, _frame: Any) -> None:
         global _SIGINT_DEFER_RECEIVED
@@ -241,13 +266,15 @@ def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
     try:
         yield state
     finally:
-        state.received = _SIGINT_DEFER_RECEIVED
-        _SIGINT_DEFER_RECEIVED = False
-        _SIGINT_DEFER_DEPTH = 0
         try:
-            signal.signal(signal.SIGINT, prev_handler)
-        except Exception:
-            pass
+            try:
+                signal.signal(signal.SIGINT, prev_handler)
+            except Exception:
+                pass
+            state.received = _SIGINT_DEFER_RECEIVED
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
 
 
 class SigintCancellationBridge:
@@ -385,6 +412,7 @@ class SigintCancellationBridge:
                 except OSError:
                     pass
 
+        _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
         self._prev_handler = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, _on_sigint)
         return self

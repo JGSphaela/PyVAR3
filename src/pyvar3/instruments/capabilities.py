@@ -104,6 +104,44 @@ VOLTAGE_RESOLUTION_BY_FULLSCALE_V: tuple[tuple[float, float], ...] = (
     (200.0, 10e-3),
 )
 
+_STD_100V_V_RESOLUTIONS: tuple[tuple[float, float], ...] = (
+    (0.5, 25e-6),
+    (2.0, 100e-6),
+    (5.0, 250e-6),
+    (20.0, 1e-3),
+    (40.0, 2e-3),
+    (100.0, 5e-3),
+)
+_HPSMU_200V_V_RESOLUTIONS: tuple[tuple[float, float], ...] = (
+    (2.0, 100e-6),
+    (20.0, 1e-3),
+    (40.0, 2e-3),
+    (100.0, 5e-3),
+    (200.0, 10e-3),
+)
+VOLTAGE_RESOLUTIONS_BY_MODULE: dict[SMUModuleType, tuple[tuple[float, float], ...]] = {
+    SMUModuleType.E5281B: _STD_100V_V_RESOLUTIONS,
+    SMUModuleType.E5287A: _STD_100V_V_RESOLUTIONS,
+    SMUModuleType.B1511B: _STD_100V_V_RESOLUTIONS,
+    SMUModuleType.B1517A: _STD_100V_V_RESOLUTIONS,
+    SMUModuleType.E5280B: _HPSMU_200V_V_RESOLUTIONS,
+    SMUModuleType.B1510A: _HPSMU_200V_V_RESOLUTIONS,
+}
+
+
+def voltage_resolutions_for_module(
+    module_type: SMUModuleType | str | None,
+) -> tuple[tuple[float, float], ...] | None:
+    """Return ordered ``(full_scale_v, resolution_v)`` DAC table for ``module_type``."""
+    if module_type is None:
+        return None
+    mod = (
+        module_type
+        if isinstance(module_type, SMUModuleType)
+        else SMUModuleType(str(module_type))
+    )
+    return VOLTAGE_RESOLUTIONS_BY_MODULE.get(mod)
+
 # Current range code (magnitude) -> nominal full-scale magnitude in amps (Table 4-3 / 4-5).
 CURRENT_RANGE_FULLSCALE_A: dict[int, float] = {
     8: 1e-12,   # 1 pA (E5287A / B1517A / B1511B + verified ASU only)
@@ -274,15 +312,33 @@ class SMUSlotCapability:
             return 0.05
         return 0.02
 
-    def voltage_resolution_v(self, abs_voltage_v: float) -> float:
-        """Return voltage DAC resolution (V) for the minimum range covering ``abs_voltage_v``."""
+    def voltage_resolution_v(
+        self,
+        abs_voltage_v: float,
+        *,
+        source_range_code: int = 0,
+    ) -> float:
+        """Return voltage DAC resolution (V) for the supported range covering ``abs_voltage_v``."""
+        supported_fs = {
+            VOLTAGE_RANGE_FULLSCALE_V[code]
+            for code in self.valid_v_source_ranges
+            if code > 0 and code in VOLTAGE_RANGE_FULLSCALE_V
+        }
+        range_floor_v = (
+            VOLTAGE_RANGE_FULLSCALE_V.get(abs(source_range_code), 0.0)
+            if source_range_code != 0
+            else 0.0
+        )
+        eff_v = max(abs(float(abs_voltage_v)), range_floor_v)
         for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
             if full_scale > self.max_voltage_v:
                 break
-            if abs_voltage_v <= full_scale:
+            if supported_fs and full_scale not in supported_fs:
+                continue
+            if eff_v <= full_scale:
                 return res
         raise ValueError(
-            f"Voltage {abs_voltage_v} V exceeds {self.module_type.value} limit "
+            f"Voltage {eff_v} V exceeds {self.module_type.value} limit "
             f"{self.max_voltage_v} V"
         )
 

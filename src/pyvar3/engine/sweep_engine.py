@@ -28,6 +28,7 @@ from pyvar3.instruments.safety import (
     SafetyLatchSnapshot,
     SafetyState,
     ShutdownReport,
+    _defer_sigint_during_shutdown,
     attach_exception_note,
 )
 from pyvar3.storage.dataframe import build_chunk_dataframe
@@ -229,6 +230,8 @@ class SweepCallbackQueue:
 
     def __init__(self) -> None:
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._run_lock = threading.Lock()
+        self._active_run = False
 
     def emit_chunk(self, chunk: SweepChunk) -> None:
         """Enqueue a ``SweepChunk`` notification without blocking the caller."""
@@ -309,79 +312,157 @@ class SweepCallbackQueue:
         **run_kwargs: Any,
     ) -> RunResult:
         """Execute ``engine.run()`` on a dedicated VISA worker and run callbacks here."""
-        if engine.backend.session.is_open:
-            raise ValueError(
-                "SweepCallbackQueue.run_on_worker requires an unconnected backend so "
-                "the VISA worker exclusively owns the session"
-            )
-        token = cancel_token or CancellationToken()
-        caller_ctx = contextvars.copy_context()
-        local_observer_errors: list[str] = []
-
-        def _visa_worker() -> None:
-            res: RunResult | None = None
-            exc: BaseException | None = None
-            try:
-                res = engine.run(
-                    plan,
-                    out_dir,
-                    cancel_token=token,
-                    on_chunk=(self.emit_chunk if on_chunk is not None else None),
-                    on_progress=(self.emit_progress if on_progress is not None else None),
-                    on_xe_in_flight=(
-                        self.emit_xe_in_flight if on_xe_in_flight is not None else None
-                    ),
-                    **run_kwargs,
+        with self._run_lock:
+            if self._active_run:
+                raise RuntimeError(
+                    "SweepCallbackQueue.run_on_worker() does not allow concurrent active runs"
                 )
-            except BaseException as worker_exc:
-                exc = worker_exc
-            finally:
-                self._queue.put(("_done", (res, exc)))
+            self._active_run = True
 
-        worker = threading.Thread(
-            target=lambda: caller_ctx.run(_visa_worker),
-            name="pyvar3-visa-worker",
-            daemon=True,
-        )
-        worker.start()
-
-        done_result: tuple[RunResult | None, BaseException | None] | None = None
         try:
-            while True:
-                while True:
-                    try:
-                        kind, payload = self._queue.get(timeout=0.025)
-                        break
-                    except queue.Empty:
-                        continue
-                if kind == "_done":
-                    done_result = payload
-                    break
-                self._dispatch_item(
-                    kind,
-                    payload,
-                    on_chunk=on_chunk,
-                    on_progress=on_progress,
-                    on_xe_in_flight=on_xe_in_flight,
-                    observer_errors=local_observer_errors,
+            if engine.backend.session.is_open:
+                raise ValueError(
+                    "SweepCallbackQueue.run_on_worker requires an unconnected backend so "
+                    "the VISA worker exclusively owns the session"
                 )
-        except KeyboardInterrupt:
-            token.request_active_abort("KeyboardInterrupt")
-            worker.join()
-            raise
+            token = cancel_token or CancellationToken()
+            caller_ctx = contextvars.copy_context()
+            local_observer_errors: list[str] = []
+            run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+            done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
 
-        worker.join()
-        assert done_result is not None
-        res, exc = done_result
-        if exc is not None:
-            raise exc
-        assert res is not None
-        if local_observer_errors:
-            return replace(
-                res,
-                observer_errors=res.observer_errors + tuple(local_observer_errors),
+            def _emit_local_chunk(ch: SweepChunk) -> None:
+                run_queue.put(("chunk", ch))
+
+            def _emit_local_progress(completed: int, total: int, elapsed_s: float) -> None:
+                run_queue.put(("progress", (completed, total, elapsed_s)))
+
+            def _emit_local_xe() -> None:
+                run_queue.put(("xe_in_flight", None))
+
+            def _visa_worker() -> None:
+                res: RunResult | None = None
+                exc: BaseException | None = None
+                try:
+                    res = engine.run(
+                        plan,
+                        out_dir,
+                        cancel_token=token,
+                        on_chunk=(_emit_local_chunk if on_chunk is not None else None),
+                        on_progress=(_emit_local_progress if on_progress is not None else None),
+                        on_xe_in_flight=(
+                            _emit_local_xe if on_xe_in_flight is not None else None
+                        ),
+                        **run_kwargs,
+                    )
+                except BaseException as worker_exc:
+                    exc = worker_exc
+                finally:
+                    done_box[0] = (res, exc)
+                    run_queue.put(("_done", None))
+
+            worker = threading.Thread(
+                target=lambda: caller_ctx.run(_visa_worker),
+                name="pyvar3-visa-worker",
+                daemon=True,
             )
-        return res
+            worker.start()
+
+            def _abort_worker_nonblocking(reason_str: str) -> None:
+                _changed, listeners = token._transition_active_abort(reason_str)
+                if listeners:
+                    threading.Thread(
+                        target=CancellationToken._invoke_listeners,
+                        args=(listeners,),
+                        name="pyvar3-abort-listeners",
+                        daemon=True,
+                    ).start()
+
+            coordinator_exc: BaseException | None = None
+            join_sigint_received = False
+            try:
+                while True:
+                    while True:
+                        try:
+                            kind, payload = run_queue.get(timeout=0.025)
+                            break
+                        except queue.Empty:
+                            continue
+                    if kind == "_done":
+                        break
+                    self._dispatch_item(
+                        kind,
+                        payload,
+                        on_chunk=on_chunk,
+                        on_progress=on_progress,
+                        on_xe_in_flight=on_xe_in_flight,
+                        observer_errors=local_observer_errors,
+                    )
+            except BaseException as exc:
+                coordinator_exc = exc
+                raise
+            finally:
+                if coordinator_exc is not None or worker.is_alive():
+                    _abort_worker_nonblocking(
+                        type(coordinator_exc).__name__
+                        if coordinator_exc is not None
+                        else "Coordinator exited"
+                    )
+                with _defer_sigint_during_shutdown() as join_sigint:
+                    while worker.is_alive():
+                        try:
+                            worker.join(timeout=0.05)
+                        except KeyboardInterrupt:
+                            _abort_worker_nonblocking("KeyboardInterrupt")
+                join_sigint_received = join_sigint.received
+                if coordinator_exc is not None:
+                    if done_box[0] is not None:
+                        _w_res, w_exc = done_box[0]
+                        if w_exc is not None and not isinstance(w_exc, MeasurementAbortedError):
+                            attach_exception_note(
+                                coordinator_exc,
+                                f"VISA worker error during abort cleanup: {w_exc}",
+                            )
+                    if join_sigint_received:
+                        attach_exception_note(
+                            coordinator_exc,
+                            "SIGINT received while awaiting VISA worker safe shutdown",
+                        )
+
+            assert done_box[0] is not None
+            res, exc = done_box[0]
+            if exc is not None:
+                if join_sigint_received:
+                    attach_exception_note(
+                        exc,
+                        "SIGINT received while awaiting VISA worker safe shutdown",
+                    )
+                raise exc
+            if join_sigint_received:
+                inter_exc = KeyboardInterrupt(
+                    "SIGINT received while awaiting VISA worker safe shutdown"
+                )
+                if res is not None:
+                    attach_exception_note(
+                        inter_exc,
+                        f"Measurement run finished in {res.run_dir} with confirmed safe shutdown",
+                    )
+                    try:
+                        setattr(inter_exc, "run_dir", res.run_dir)
+                        setattr(inter_exc, "shutdown_report", res.shutdown_report)
+                    except Exception:
+                        pass
+                raise inter_exc
+            assert res is not None
+            if local_observer_errors:
+                return replace(
+                    res,
+                    observer_errors=res.observer_errors + tuple(local_observer_errors),
+                )
+            return res
+        finally:
+            with self._run_lock:
+                self._active_run = False
 
 
 class SweepEngine:
@@ -466,16 +547,41 @@ class SweepEngine:
             in_flight_hooks: list[
                 tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
             ] = []
+            deferred_logs: list[tuple[int, str, tuple[Any, ...]]] = []
+            teardown_interrupt: BaseException | None = None
+
+            def _flush_all_logs() -> None:
+                for level, msg, args in deferred_logs:
+                    try:
+                        logger.log(level, msg, *args)
+                    except Exception:
+                        pass
+                deferred_logs.clear()
+                self.backend._flush_deferred_logs()
 
             def _attempt_verified_shutdown(
                 sd_reason: str,
             ) -> tuple[ShutdownReport, Exception | None]:
-                nonlocal shutdown_attempts
+                nonlocal shutdown_attempts, teardown_interrupt
                 shutdown_attempts += 1
                 try:
-                    return self.backend.verified_safe_shutdown(sd_reason), None
+                    with self.backend._deferred_shutdown_scope():
+                        sd_res = self.backend.verified_safe_shutdown(sd_reason)
+                    if (
+                        self.backend.last_shutdown_interrupted is not None
+                        and teardown_interrupt is None
+                    ):
+                        teardown_interrupt = self.backend.last_shutdown_interrupted
+                    return sd_res, None
                 except Exception as sd_exc:
-                    logger.critical("Safe shutdown raised unexpectedly: %s", sd_exc)
+                    if (
+                        self.backend.last_shutdown_interrupted is not None
+                        and teardown_interrupt is None
+                    ):
+                        teardown_interrupt = self.backend.last_shutdown_interrupted
+                    deferred_logs.append(
+                        (logging.CRITICAL, "Safe shutdown raised unexpectedly: %s", (sd_exc,))
+                    )
                     candidate = self.backend.session_unconfirmed_shutdown
                     if candidate is None:
                         raw_prev = getattr(self.backend.safety_latch, "_last_report", None)
@@ -533,12 +639,17 @@ class SweepEngine:
                         or shutdown_attempts >= _max_shutdown_attempts
                     ):
                         break
-                    logger.warning(
-                        "Verified safe shutdown unconfirmed (%s); retrying (%d/%d): %s",
-                        sd_reason,
-                        shutdown_attempts + 1,
-                        _max_shutdown_attempts,
-                        "; ".join(report.errors) or report.reason,
+                    deferred_logs.append(
+                        (
+                            logging.WARNING,
+                            "Verified safe shutdown unconfirmed (%s); retrying (%d/%d): %s",
+                            (
+                                sd_reason,
+                                shutdown_attempts + 1,
+                                _max_shutdown_attempts,
+                                "; ".join(report.errors) or report.reason,
+                            ),
+                        )
                     )
                 if last_exc is not None and primary_exc is None:
                     primary_exc = last_exc
@@ -727,11 +838,13 @@ class SweepEngine:
                                                 else:
                                                     incomplete_chunks += 1
                                             except Exception as commit_exc:
-                                                logger.exception(
-                                                    "Failed committing terminal chunk %s after "
-                                                    "shutdown failure: %s",
-                                                    curve.curve_index,
-                                                    commit_exc,
+                                                deferred_logs.append(
+                                                    (
+                                                        logging.ERROR,
+                                                        "Failed committing terminal chunk %s "
+                                                        "after shutdown failure: %s",
+                                                        (curve.curve_index, commit_exc),
+                                                    )
                                                 )
 
                                     # Recheck cancellation after commit BEFORE entering observers.
@@ -742,12 +855,17 @@ class SweepEngine:
                                         shutdown_report is not None
                                         and not shutdown_report.confirmed_safe
                                     ):
-                                        logger.critical(
-                                            "Skipping observer callbacks on chunk %s because "
-                                            "hardware safe shutdown is unconfirmed: %s",
-                                            curve.curve_index,
-                                            "; ".join(shutdown_report.errors)
-                                            or shutdown_report.reason,
+                                        deferred_logs.append(
+                                            (
+                                                logging.CRITICAL,
+                                                "Skipping observer callbacks on chunk %s because "
+                                                "hardware safe shutdown is unconfirmed: %s",
+                                                (
+                                                    curve.curve_index,
+                                                    "; ".join(shutdown_report.errors)
+                                                    or shutdown_report.reason,
+                                                ),
+                                            )
                                         )
                                         break
 
@@ -785,12 +903,17 @@ class SweepEngine:
                                         shutdown_report is not None
                                         and not shutdown_report.confirmed_safe
                                     ):
-                                        logger.critical(
-                                            "Skipping progress callback on chunk %s because "
-                                            "hardware safe shutdown is unconfirmed: %s",
-                                            curve.curve_index,
-                                            "; ".join(shutdown_report.errors)
-                                            or shutdown_report.reason,
+                                        deferred_logs.append(
+                                            (
+                                                logging.CRITICAL,
+                                                "Skipping progress callback on chunk %s because "
+                                                "hardware safe shutdown is unconfirmed: %s",
+                                                (
+                                                    curve.curve_index,
+                                                    "; ".join(shutdown_report.errors)
+                                                    or shutdown_report.reason,
+                                                ),
+                                            )
                                         )
                                         break
 
@@ -829,119 +952,171 @@ class SweepEngine:
 
                 except BaseException as exc:
                     primary_exc = exc
-                    logger.error(
-                        "SweepEngine run %s aborted by exception: %s", store.run_dir.name, exc
+                    deferred_logs.append(
+                        (
+                            logging.ERROR,
+                            "SweepEngine run %s aborted by exception: %s",
+                            (store.run_dir.name, exc),
+                        )
                     )
             finally:
                 in_flight_hooks.extend(self.backend.consume_pending_in_flight_hooks())
 
-            # ALWAYS perform verified safe shutdown FIRST (before joining any background worker),
-            # WITHOUT gating on persistent latch disk reads first.
+            # ALWAYS perform verified safe shutdown FIRST (before logging or joining workers),
+            # tolerating SIGINT / KeyboardInterrupt so outputs disconnect cleanly.
             reason = (
                 "exception"
                 if primary_exc is not None
                 else ("abort" if aborted_flag else "normal_completion")
             )
-            if shutdown_report is None:
-                if self.backend.outputs_may_be_energized:
-                    shutdown_report = _ensure_verified_shutdown(reason)
-                elif (
-                    self.backend.session_unconfirmed_shutdown is not None
-                    and self.backend.session.is_open
-                ):
-                    shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
-                else:
-                    latch_snap: SafetyLatchSnapshot | None = None
-                    latch_read_exc: Exception | None = None
-                    try:
-                        latch_snap = self.backend.safety_latch.snapshot()
-                    except Exception as exc:
-                        latch_read_exc = exc
+            close_errors: tuple[str, ...] = ()
 
-                    if latch_read_exc is not None:
-                        logger.critical(
-                            "Failed reading safety latch state on open session (%s); "
-                            "attempting physical safe shutdown",
-                            latch_read_exc,
-                        )
+            def _run_electrical_teardown() -> None:
+                nonlocal shutdown_report, primary_exc, teardown_interrupt
+                if shutdown_report is None:
+                    if self.backend.outputs_may_be_energized:
+                        shutdown_report = _ensure_verified_shutdown(reason)
+                    elif (
+                        self.backend.session_unconfirmed_shutdown is not None
+                        and self.backend.session.is_open
+                    ):
+                        shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
+                    else:
+                        latch_snap: SafetyLatchSnapshot | None = None
+                        latch_read_exc: Exception | None = None
                         try:
-                            sd_rep = self.backend.verified_safe_shutdown("latch_read_error")
-                        except Exception as sd_exc:
-                            shutdown_report = ShutdownReport(
-                                confirmed_safe=False,
-                                reason="latch_read_error",
-                                errors=(
-                                    f"Failed reading safety latch: {latch_read_exc}",
-                                    f"Safe shutdown failed: {sd_exc}",
-                                ),
+                            latch_snap = self.backend.safety_latch.snapshot()
+                        except KeyboardInterrupt as ki:
+                            if teardown_interrupt is None:
+                                teardown_interrupt = ki
+                            latch_read_exc = RuntimeError(
+                                f"Safety latch snapshot interrupted: {ki}"
                             )
-                        else:
-                            shutdown_report = (
-                                sd_rep
-                                if not sd_rep.confirmed_safe
-                                else ShutdownReport(
-                                    confirmed_safe=False,
-                                    reason="latch_read_error",
-                                    steps_executed=sd_rep.steps_executed,
-                                    lop_response=sd_rep.lop_response,
-                                    wz_response=sd_rep.wz_response,
-                                    err_response=sd_rep.err_response,
-                                    errors=(f"Failed reading safety latch: {latch_read_exc}",),
-                                    abort_escalated_to_device_clear=(
-                                        sd_rep.abort_escalated_to_device_clear
-                                    ),
-                                    abort_latency_s=sd_rep.abort_latency_s,
+                        except Exception as exc:
+                            latch_read_exc = exc
+
+                        if latch_read_exc is not None:
+                            deferred_logs.append(
+                                (
+                                    logging.CRITICAL,
+                                    "Failed reading safety latch state on open session (%s); "
+                                    "attempting physical safe shutdown",
+                                    (latch_read_exc,),
                                 )
                             )
-                        if primary_exc is None:
-                            primary_exc = latch_read_exc
-                    else:
-                        assert latch_snap is not None
-                        if latch_snap.state == SafetyState.ENERGIZED:
-                            shutdown_report = _ensure_verified_shutdown(reason)
-                        else:
-                            has_new_report = (
-                                latch_snap.last_report is not None
-                                and latch_snap.last_report is not prev_shutdown_report
-                            )
-                            unconfirmed_cur = self.backend.session_unconfirmed_shutdown
-                            if latch_snap.state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                            try:
+                                with self.backend._deferred_shutdown_scope():
+                                    sd_rep = self.backend.verified_safe_shutdown("latch_read_error")
                                 if (
-                                    unconfirmed_cur is not None
-                                    and not unconfirmed_cur.confirmed_safe
+                                    self.backend.last_shutdown_interrupted is not None
+                                    and teardown_interrupt is None
                                 ):
-                                    shutdown_report = unconfirmed_cur
-                                elif (
-                                    has_new_report
-                                    and latch_snap.last_report is not None
-                                    and not latch_snap.last_report.confirmed_safe
-                                ):
+                                    teardown_interrupt = self.backend.last_shutdown_interrupted
+                            except Exception as sd_exc:
+                                shutdown_report = ShutdownReport(
+                                    confirmed_safe=False,
+                                    reason="latch_read_error",
+                                    errors=(
+                                        f"Failed reading safety latch: {latch_read_exc}",
+                                        f"Safe shutdown failed: {sd_exc}",
+                                    ),
+                                )
+                            else:
+                                shutdown_report = (
+                                    sd_rep
+                                    if not sd_rep.confirmed_safe
+                                    else ShutdownReport(
+                                        confirmed_safe=False,
+                                        reason="latch_read_error",
+                                        steps_executed=sd_rep.steps_executed,
+                                        lop_response=sd_rep.lop_response,
+                                        wz_response=sd_rep.wz_response,
+                                        err_response=sd_rep.err_response,
+                                        errors=(
+                                            f"Failed reading safety latch: {latch_read_exc}",
+                                        ),
+                                        abort_escalated_to_device_clear=(
+                                            sd_rep.abort_escalated_to_device_clear
+                                        ),
+                                        abort_latency_s=sd_rep.abort_latency_s,
+                                    )
+                                )
+                            if primary_exc is None:
+                                primary_exc = latch_read_exc
+                        else:
+                            assert latch_snap is not None
+                            if latch_snap.state == SafetyState.ENERGIZED:
+                                shutdown_report = _ensure_verified_shutdown(reason)
+                            else:
+                                has_new_report = (
+                                    latch_snap.last_report is not None
+                                    and latch_snap.last_report is not prev_shutdown_report
+                                )
+                                unconfirmed_cur = self.backend.session_unconfirmed_shutdown
+                                if latch_snap.state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                                    if (
+                                        unconfirmed_cur is not None
+                                        and not unconfirmed_cur.confirmed_safe
+                                    ):
+                                        shutdown_report = unconfirmed_cur
+                                    elif (
+                                        has_new_report
+                                        and latch_snap.last_report is not None
+                                        and not latch_snap.last_report.confirmed_safe
+                                    ):
+                                        shutdown_report = latch_snap.last_report
+                                    else:
+                                        shutdown_report = ShutdownReport(
+                                            confirmed_safe=False,
+                                            reason="unknown_output_state",
+                                            errors=(
+                                                latch_snap.fault_reason
+                                                or "Safety latch entered UNKNOWN_OUTPUT_STATE "
+                                                "during run",
+                                            ),
+                                        )
+                                elif primary_exc is not None and has_new_report:
+                                    assert latch_snap.last_report is not None
                                     shutdown_report = latch_snap.last_report
                                 else:
                                     shutdown_report = ShutdownReport(
-                                        confirmed_safe=False,
-                                        reason="unknown_output_state",
-                                        errors=(
-                                            latch_snap.fault_reason
-                                            or "Safety latch entered UNKNOWN_OUTPUT_STATE "
-                                            "during run",
-                                        ),
+                                        confirmed_safe=True, reason="never_energized"
                                     )
-                            elif primary_exc is not None and has_new_report:
-                                assert latch_snap.last_report is not None
-                                shutdown_report = latch_snap.last_report
-                            else:
-                                shutdown_report = ShutdownReport(
-                                    confirmed_safe=True, reason="never_energized"
-                                )
-            elif (
-                not shutdown_report.confirmed_safe
-                and self.backend.session.is_open
-                and shutdown_attempts < _max_shutdown_attempts
-            ):
-                shutdown_report = _ensure_verified_shutdown(reason)
+                elif (
+                    not shutdown_report.confirmed_safe
+                    and self.backend.session.is_open
+                    and shutdown_attempts < _max_shutdown_attempts
+                ):
+                    shutdown_report = _ensure_verified_shutdown(reason)
 
-            close_errors = tuple(self.backend.close())
+            with _defer_sigint_during_shutdown() as teardown_sigint:
+                try:
+                    _run_electrical_teardown()
+                except KeyboardInterrupt as ki:
+                    if teardown_interrupt is None:
+                        teardown_interrupt = ki
+                    if (
+                        shutdown_report is None or not shutdown_report.confirmed_safe
+                    ) and self.backend.session.is_open:
+                        shutdown_report = _ensure_verified_shutdown(reason)
+                    elif shutdown_report is None:
+                        shutdown_report = ShutdownReport(
+                            confirmed_safe=False,
+                            reason=reason,
+                            errors=(f"Shutdown interrupted by KeyboardInterrupt: {ki}",),
+                        )
+
+                try:
+                    close_errors = tuple(self.backend.close())
+                except KeyboardInterrupt as ki:
+                    if teardown_interrupt is None:
+                        teardown_interrupt = ki
+                    close_errors = tuple(self.backend.close())
+
+            teardown_interrupted = bool(
+                teardown_sigint.received or teardown_interrupt is not None
+            )
+            assert shutdown_report is not None
 
             # Outputs are now confirmed safe / VISA closed; join background workers before finalize.
             store_runner.close()
@@ -966,6 +1141,9 @@ class SweepEngine:
                     "Hardware safe shutdown verified, but releasing the VISA resource failed: "
                     + "; ".join(close_errors)
                 )
+            elif teardown_interrupted:
+                req_state = "FAILED"
+                err_str = "Interrupted during safe shutdown teardown"
             else:
                 req_state = "COMPLETED"
                 err_str = None
@@ -978,14 +1156,32 @@ class SweepEngine:
                     close_errors=close_errors,
                 )
             except Exception as fin_exc:
-                logger.exception(
-                    "Failed finalizing RunStore checkpoint %s: %s", store.run_dir, fin_exc
+                deferred_logs.append(
+                    (
+                        logging.ERROR,
+                        "Failed finalizing RunStore checkpoint %s: %s",
+                        (store.run_dir, fin_exc),
+                    )
                 )
                 final_state = "FAILED"
                 if primary_exc is None:
                     primary_exc = fin_exc
 
+            # Outputs are safe, VISA closed, and checkpoint finalized: now flush deferred logs.
+            _flush_all_logs()
+
             if primary_exc is not None:
+                if teardown_interrupted:
+                    attach_exception_note(
+                        primary_exc,
+                        "KeyboardInterrupt/SIGINT received during safe shutdown teardown; "
+                        "electrical disconnect completed "
+                        f"(confirmed_safe={shutdown_report.confirmed_safe})",
+                    )
+                    try:
+                        setattr(primary_exc, "teardown_interrupted", True)
+                    except Exception:
+                        pass
                 if not shutdown_report.confirmed_safe:
                     detail = "; ".join(shutdown_report.errors) or shutdown_report.reason
                     existing_notes = getattr(primary_exc, "__notes__", ()) or ()
@@ -1030,6 +1226,12 @@ class SweepEngine:
                         "VISA session release failed during run teardown: "
                         + "; ".join(close_errors),
                     )
+                if teardown_interrupted:
+                    attach_exception_note(
+                        abort_exc,
+                        "KeyboardInterrupt/SIGINT received during safe shutdown teardown; "
+                        "electrical disconnect completed",
+                    )
                 raise abort_exc
 
             if not shutdown_report.confirmed_safe:
@@ -1048,6 +1250,11 @@ class SweepEngine:
                         setattr(sd_err, "close_errors", close_errors)
                     except Exception:
                         pass
+                if teardown_interrupted:
+                    attach_exception_note(
+                        sd_err,
+                        "KeyboardInterrupt/SIGINT received during safe shutdown teardown",
+                    )
                 raise sd_err
 
             if close_errors:
@@ -1061,7 +1268,32 @@ class SweepEngine:
                     setattr(close_exc, "close_errors", close_errors)
                 except Exception:
                     pass
+                if teardown_interrupted:
+                    attach_exception_note(
+                        close_exc,
+                        "KeyboardInterrupt/SIGINT received during safe shutdown teardown",
+                    )
                 raise close_exc
+
+            if teardown_interrupted:
+                inter_exc = (
+                    teardown_interrupt
+                    if isinstance(teardown_interrupt, KeyboardInterrupt)
+                    else KeyboardInterrupt(
+                        "SIGINT received during safe shutdown teardown; "
+                        "electrical disconnect completed"
+                    )
+                )
+                attach_exception_note(
+                    inter_exc,
+                    f"Measurement data saved to {store.run_dir} with confirmed safe shutdown",
+                )
+                try:
+                    setattr(inter_exc, "run_dir", store.run_dir)
+                    setattr(inter_exc, "shutdown_report", shutdown_report)
+                except Exception:
+                    pass
+                raise inter_exc
 
             return RunResult(
                 run_id=store.run_dir.name,
@@ -1079,7 +1311,42 @@ class SweepEngine:
             outer_exc = exc
             raise
         finally:
-            remaining_close_errors = tuple(self.backend.close())
+            emergency_sd_err: Exception | None = None
+            with _defer_sigint_during_shutdown() as final_sigint:
+                if self.backend.session.is_open and (
+                    self.backend.outputs_may_be_energized
+                    or self.backend.session_unconfirmed_shutdown is not None
+                ):
+                    try:
+                        with self.backend._deferred_shutdown_scope():
+                            sd_rep = self.backend.verified_safe_shutdown("emergency_teardown")
+                        if not sd_rep.confirmed_safe:
+                            emergency_sd_err = ShutdownError(
+                                "Hardware safe shutdown could not be verified during teardown: "
+                                + ("; ".join(sd_rep.errors) or sd_rep.reason),
+                                shutdown_report=sd_rep,
+                            )
+                    except Exception as sd_exc:
+                        emergency_sd_err = sd_exc
+                remaining_close_errors = tuple(self.backend.close())
+            emergency_interrupted = final_sigint.received or (
+                self.backend.last_shutdown_interrupted is not None
+            )
+            self.backend._flush_deferred_logs()
+            if emergency_sd_err is not None:
+                if outer_exc is not None:
+                    attach_exception_note(
+                        outer_exc,
+                        f"Emergency safe shutdown failed during teardown: {emergency_sd_err}",
+                    )
+                else:
+                    if remaining_close_errors:
+                        attach_exception_note(
+                            emergency_sd_err,
+                            "VISA session release failed during run teardown: "
+                            + "; ".join(remaining_close_errors),
+                        )
+                    raise emergency_sd_err
             if remaining_close_errors:
                 if outer_exc is not None:
                     attach_exception_note(
@@ -1096,3 +1363,8 @@ class SweepEngine:
                         "Releasing the VISA resource failed during run teardown: "
                         + "; ".join(remaining_close_errors)
                     )
+            if emergency_interrupted and outer_exc is not None:
+                attach_exception_note(
+                    outer_exc,
+                    "KeyboardInterrupt/SIGINT received during emergency teardown",
+                )

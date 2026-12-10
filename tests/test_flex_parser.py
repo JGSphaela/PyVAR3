@@ -693,3 +693,157 @@ def test_fine_fmt21_sweep_rejects_flat_source_trace_and_unverifiable_resolution(
         assert exc_unres.value.mode == "unverifiable_source_grid_resolution"
         assert exc_unres.value.shutdown_report.confirmed_safe is True
         assert RunStore.recover(exc_unres.value.run_dir).is_clean is False
+
+
+def test_auto_source_grid_uses_full_sweep_module_range_e5281b_and_e5280b(tmp_path):
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import (
+        InstrumentFamily,
+        MainframeInventory,
+        SMUModuleType,
+        build_slot_capability,
+    )
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    # 1. E5281B AUTO (range=0) on 41 uV -> 0.8 V uses the full-sweep 2 V range (100 uV DAC step)
+    #    just like explicit 2 V (range=11), accepting quantized 0.0 V at the 41 uV start point.
+    inv_e5281 = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="E5270B,B.01.00;E5281B,0;E5281B,0;0,0;0,0;0,0;0,0;0,0;0,0",
+        slots={
+            1: build_slot_capability(1, SMUModuleType.E5281B, revision="0"),
+            2: build_slot_capability(2, SMUModuleType.E5281B, revision="0"),
+        },
+        verified_via_discovery=True,
+    )
+
+    def _e5281_plan(src_rng: int) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="e5281_41uv_to_0p8v",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=1, measure_current=True),
+                TerminalMapping(role="Return", slot=2, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=41e-6,
+                stop_v=0.8,
+                steps=3,
+                source_range_code=src_rng,
+                current_compliance_a=0.01,
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+
+    raw_2v_quantized = (
+        "000AI+0.000000E+00,000BI+0.000000E+00,  WAv+0.000000E+00,"
+        "000AI+4.000000E-04,000BI-4.000000E-04,  WAv+4.000000E-01,"
+        "000AI+8.000000E-04,000BI-8.000000E-04,  EAv+8.000000E-01"
+    )
+    for src_rng in (0, 11):
+        plan_e5281 = _e5281_plan(src_rng)
+        comp = PlanCompiler.compile(plan_e5281, inv_e5281)
+        assert comp.warnings == ()
+        parsed = parse_sweep_response(
+            raw_2v_quantized, comp.execution_config.expected_schema, expected_nub=9
+        )
+        assert parsed.is_complete is True
+
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            inventory=inv_e5281,
+            dut=ResistorDUT(slot_a=1, slot_b=2, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _quantized_read(_orig=orig_read) -> str:
+            _orig()
+            return raw_2v_quantized + "\r\n"
+
+        tr.read = _quantized_read  # type: ignore[method-assign]
+        res = SweepEngine(
+            E5270BBackend(f"MOCK::E5281_R{src_rng}", transport_factory=lambda _r, _t, _tr=tr: _tr)
+        ).run(plan_e5281, tmp_path / f"e5281_r{src_rng}")
+        assert res.final_state == "COMPLETED"
+        assert RunStore.recover(res.run_dir).is_clean is True
+
+    # 2. E5280B HPSMU smallest range is 2 V (100 uV resolution; no 0.5 V or 5 V range).
+    #    AUTO (range=0) with 25 uV steps must emit compiler warning and fail just like range=11.
+    hpsmu_cap = build_slot_capability(2, SMUModuleType.E5280B, revision="0")
+    assert hpsmu_cap.voltage_resolution_v(0.1) == pytest.approx(100e-6)
+    assert hpsmu_cap.voltage_resolution_v(3.0) == pytest.approx(1e-3)
+
+    inv_e5280 = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="E5270B,B.01.00;0,0;E5280B,0;E5281B,0;0,0;0,0;0,0;0,0;0,0",
+        slots={
+            2: hpsmu_cap,
+            3: build_slot_capability(3, SMUModuleType.E5281B, revision="0"),
+        },
+        verified_via_discovery=True,
+    )
+    for src_rng in (0, 11):
+        plan_e5280 = replace(
+            _e5281_plan(src_rng),
+            name=f"e5280_25uv_r{src_rng}",
+            terminals=(
+                TerminalMapping(role="Force", slot=2, measure_current=True),
+                TerminalMapping(role="Return", slot=3, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.100000,
+                stop_v=0.100050,
+                steps=3,
+                source_range_code=src_rng,
+                current_compliance_a=0.01,
+            ),
+        )
+        comp_hp = PlanCompiler.compile(plan_e5280, inv_e5280)
+        assert any("cannot be distinguished" in w for w in comp_hp.warnings)
+
+        emu_hp = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            inventory=inv_e5280,
+            dut=ResistorDUT(slot_a=2, slot_b=3, resistance_ohm=1000.0),
+        )
+        with pytest.raises(MeasurementAbortedError) as exc_hp:
+            SweepEngine(
+                E5270BBackend(
+                    f"MOCK::E5280_R{src_rng}",
+                    transport_factory=lambda _r, _t, _e=emu_hp: MockVisaTransport(_e),
+                )
+            ).run(plan_e5280, tmp_path / f"e5280_r{src_rng}")
+        assert exc_hp.value.mode == "unverifiable_source_grid_resolution"
+        assert RunStore.recover(exc_hp.value.run_dir).is_clean is False

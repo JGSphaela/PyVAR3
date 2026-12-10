@@ -16,7 +16,10 @@ from pyvar3.exceptions import ProtocolError
 from pyvar3.instruments.capabilities import (
     VOLTAGE_RANGE_FULLSCALE_V,
     VOLTAGE_RESOLUTION_BY_FULLSCALE_V,
+    VOLTAGE_RESOLUTIONS_BY_MODULE,
+    SMUModuleType,
     SweepMode,
+    voltage_resolutions_for_module,
 )
 
 
@@ -180,18 +183,30 @@ def source_dac_resolution_v(
     abs_voltage_v: float,
     *,
     source_range_code: int = 0,
+    source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
+    conservative_unknown_auto: bool = False,
 ) -> float:
-    """Return Keysight Table 4-6 DAC setting resolution (V) for ``abs_voltage_v``/range."""
+    """Return Keysight Table 4-6 DAC setting resolution (V) for the physical sweep range."""
     range_floor_v = (
         VOLTAGE_RANGE_FULLSCALE_V.get(abs(source_range_code), 0.0)
         if source_range_code != 0
         else 0.0
     )
-    eff_fs = max(abs(float(abs_voltage_v)), range_floor_v)
-    for full_scale, res in VOLTAGE_RESOLUTION_BY_FULLSCALE_V:
+    ref_v = abs(float(sweep_peak_v)) if sweep_peak_v is not None else abs(float(abs_voltage_v))
+    eff_fs = max(ref_v, range_floor_v)
+    table = voltage_resolutions_for_module(source_module_type)
+    if table is None:
+        if abs(source_range_code) in (5, 50):
+            table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5281B]
+        elif source_range_code == 0 and conservative_unknown_auto:
+            table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5280B]
+        else:
+            table = VOLTAGE_RESOLUTION_BY_FULLSCALE_V
+    for full_scale, res in table:
         if eff_fs <= full_scale:
             return res
-    return VOLTAGE_RESOLUTION_BY_FULLSCALE_V[-1][1]
+    return table[-1][1]
 
 
 def fmt_voltage_half_ulp_v(abs_voltage_v: float, *, fmt: int = 21) -> float:
@@ -209,10 +224,16 @@ def default_source_grid_tolerance_v(
     *,
     source_range_code: int = 0,
     fmt: int = 21,
+    source_module_type: SMUModuleType | str | None = None,
 ) -> float:
     """Return physical source-coordinate tolerance from DAC quantization + FMT precision."""
     max_abs_v = max((abs(float(v)) for v in expected_values), default=0.0)
-    dac_res_v = source_dac_resolution_v(max_abs_v, source_range_code=source_range_code)
+    dac_res_v = source_dac_resolution_v(
+        max_abs_v,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=max_abs_v,
+    )
     half_ulp = fmt_voltage_half_ulp_v(max_abs_v, fmt=fmt)
     return 0.5 * dac_res_v + half_ulp
 
@@ -224,13 +245,20 @@ def source_value_matches_expected_point(
     source_range_code: int = 0,
     fmt: int = 21,
     explicit_tolerance: float | None = None,
+    source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
 ) -> bool:
     """Check whether returned source coordinate ``actual_v`` matches ``expected_v``."""
     if explicit_tolerance is not None:
         return abs(float(actual_v) - float(expected_v)) <= float(explicit_tolerance)
     exp_f = float(expected_v)
     act_f = float(actual_v)
-    res_v = source_dac_resolution_v(exp_f, source_range_code=source_range_code)
+    res_v = source_dac_resolution_v(
+        exp_f,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=sweep_peak_v,
+    )
     ulp_v = fmt_voltage_half_ulp_v(exp_f, fmt=fmt)
     pt_tol = 0.5 * res_v + ulp_v + 1e-12
     if abs(act_f - exp_f) <= pt_tol:
@@ -247,6 +275,7 @@ def check_source_grid_distinguishable(
     fmt: int = 21,
     sweep_mode: SweepMode = SweepMode.LINEAR_SINGLE,
     steps: int | None = None,
+    source_module_type: SMUModuleType | str | None = None,
 ) -> list[str]:
     """Return reasons if adjacent commanded sweep steps collapse under DAC/FMT quantization."""
     n_pts = len(expected_values)
@@ -258,6 +287,14 @@ def check_source_grid_distinguishable(
         else (n_pts // 2 if sweep_mode.is_double and n_pts % 2 == 0 else n_pts)
     )
     prec = 5 if fmt in (1, 5) else 6
+    sweep_peak_v = max((abs(float(v)) for v in expected_values), default=0.0)
+    sweep_res_v = source_dac_resolution_v(
+        sweep_peak_v,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=sweep_peak_v,
+        conservative_unknown_auto=True,
+    )
     issues: list[str] = []
     for idx in range(n_pts - 1):
         if sweep_mode.is_double and idx == leg_steps - 1:
@@ -267,10 +304,8 @@ def check_source_grid_distinguishable(
         d_exp = v1 - v0
         if abs(d_exp) <= 1e-12:
             continue
-        res0 = source_dac_resolution_v(v0, source_range_code=source_range_code)
-        res1 = source_dac_resolution_v(v1, source_range_code=source_range_code)
-        q0 = round(v0 / res0) * res0
-        q1 = round(v1 / res1) * res1
+        q0 = round(v0 / sweep_res_v) * sweep_res_v
+        q1 = round(v1 / sweep_res_v) * sweep_res_v
         f0 = float(f"{q0:+.{prec}E}")
         f1 = float(f"{q1:+.{prec}E}")
         if d_exp > 0.0:
@@ -278,10 +313,15 @@ def check_source_grid_distinguishable(
         else:
             ok = (q1 < q0) and (f1 < f0)
         if not ok:
+            mod_label = (
+                source_module_type.value
+                if isinstance(source_module_type, SMUModuleType)
+                else (str(source_module_type) if source_module_type is not None else "unknown")
+            )
             issues.append(
                 f"Sweep steps {idx}->{idx + 1} ({v0:g} V -> {v1:g} V) cannot be distinguished "
-                f"under DAC resolution ({min(res0, res1):g}/{max(res0, res1):g} V, "
-                f"range={source_range_code}) and FMT {fmt} precision"
+                f"under DAC resolution ({sweep_res_v:g} V, "
+                f"range={source_range_code}, module={mod_label}) and FMT {fmt} precision"
             )
     return issues
 
@@ -302,6 +342,7 @@ class ExpectedSweepSchema:
     expected_source_values: tuple[float, ...] | None = None
     source_value_tolerance: float | None = None
     source_range_code: int = 0
+    source_module_type: SMUModuleType | None = None
 
     def __post_init__(self) -> None:
         if self.fmt not in (1, 5, 11, 15, 21, 25):
@@ -348,6 +389,14 @@ class ExpectedSweepSchema:
         ):
             raise ValueError(
                 f"source_range_code must be an integer, got {self.source_range_code!r}"
+            )
+        if self.source_module_type is not None and not isinstance(
+            self.source_module_type, SMUModuleType
+        ):
+            object.__setattr__(
+                self,
+                "source_module_type",
+                SMUModuleType(str(self.source_module_type)),
             )
 
     @property
@@ -577,6 +626,11 @@ def parse_sweep_response(
     source_grid_mismatch_count = 0
     unverifiable_grid_resolution = False
     expected_source_vals = schema.expected_source_values
+    sweep_peak_v = (
+        max((abs(float(v)) for v in expected_source_vals), default=0.0)
+        if expected_source_vals is not None
+        else None
+    )
     if (
         schema.fmt_mode == 1
         and expected_source_vals is not None
@@ -588,6 +642,7 @@ def parse_sweep_response(
             fmt=schema.fmt,
             sweep_mode=schema.sweep_mode,
             steps=schema.steps,
+            source_module_type=schema.source_module_type,
         )
         if unverifiable_reasons:
             unverifiable_grid_resolution = True
@@ -805,9 +860,14 @@ def parse_sweep_response(
                     source_range_code=schema.source_range_code,
                     fmt=schema.fmt,
                     explicit_tolerance=schema.source_value_tolerance,
+                    source_module_type=schema.source_module_type,
+                    sweep_peak_v=sweep_peak_v,
                 ):
                     dac_res = source_dac_resolution_v(
-                        exp_val, source_range_code=schema.source_range_code
+                        exp_val,
+                        source_range_code=schema.source_range_code,
+                        source_module_type=schema.source_module_type,
+                        sweep_peak_v=sweep_peak_v,
                     )
                     pt_tol_desc = (
                         f"tol={schema.source_value_tolerance:g}"

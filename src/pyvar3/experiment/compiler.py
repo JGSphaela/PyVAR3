@@ -792,6 +792,7 @@ class PlanCompiler:
             raise PlanValidationError([f"Invalid ADC integration configuration: {exc}"]) from exc
 
         inner_slot = role_to_slot[inner.role]
+        inner_cap = slot_caps[inner_slot]
         inner_icomp = effective_icomp_by_role[inner.role]
 
         unres_grid = check_source_grid_distinguishable(
@@ -800,6 +801,7 @@ class PlanCompiler:
             fmt=fmt,
             sweep_mode=inner.mode,
             steps=inner.steps,
+            source_module_type=inner_cap.module_type,
         )
         if unres_grid:
             warnings.extend(unres_grid[:3])
@@ -821,6 +823,7 @@ class PlanCompiler:
             expected_source_values=inner_grid,
             source_value_tolerance=None,
             source_range_code=inner.source_range_code,
+            source_module_type=inner_cap.module_type,
         )
 
         exec_cfg = SweepExecutionConfig(

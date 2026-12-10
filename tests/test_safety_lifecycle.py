@@ -4502,3 +4502,663 @@ def test_callback_dispatch_thread_consistency_and_sqlite_callback_queue(tmp_path
         assert all(row[0] in (0, 1, 2) for row in abort_rows)
     finally:
         conn_blk.close()
+
+
+def test_sigint_bridge_aborts_and_shuts_down_while_stderr_or_public_listener_blocked(tmp_path):
+    child_code = """
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancelMode, CancellationToken, SigintCancellationBridge
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+out_root = Path(sys.argv[1])
+
+def _make_plan(name: str) -> ExperimentPlan:
+    return ExperimentPlan(
+        name=name,
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=41, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.1, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+# (a) First diagnostic write blocks on stderr: two SIGINTs must still escalate to ACTIVE_ABORT
+#     and disconnect hardware BEFORE releasing stderr.
+write_started = threading.Event()
+release_write = threading.Event()
+write_count = {"n": 0}
+
+class _BlockingStream:
+    def write(self, text: str) -> int:
+        write_count["n"] += 1
+        if write_count["n"] == 1:
+            write_started.set()
+            release_write.wait(timeout=10.0)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+emu_a = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.05,
+)
+tr_a = MockVisaTransport(emu_a)
+backend_a = E5270BBackend("MOCK::SIGINT_STDERR_BLK", transport_factory=lambda _r, _t: tr_a)
+tok_a = CancellationToken()
+in_flight_a = threading.Event()
+verified_before_release_a = {"ok": False}
+
+def _drive_sigint_stderr_blocked() -> None:
+    try:
+        assert in_flight_a.wait(timeout=5.0)
+        signal.raise_signal(signal.SIGINT)
+        assert write_started.wait(timeout=5.0)
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and tok_a.mode != CancelMode.STOP_AFTER_CURVE:
+            time.sleep(0.005)
+        assert tok_a.mode == CancelMode.STOP_AFTER_CURVE
+        signal.raise_signal(signal.SIGINT)
+        dl2 = time.monotonic() + 3.0
+        while time.monotonic() < dl2:
+            if (
+                tok_a.mode == CancelMode.ACTIVE_ABORT
+                and not emu_a.executing_xe
+                and emu_a.enabled_channels == set()
+                and emu_a.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+            ):
+                break
+            time.sleep(0.01)
+        assert tok_a.mode == CancelMode.ACTIVE_ABORT
+        assert not emu_a.executing_xe
+        assert emu_a.enabled_channels == set()
+        assert emu_a.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        verified_before_release_a["ok"] = True
+    finally:
+        release_write.set()
+
+th_a = threading.Thread(target=_drive_sigint_stderr_blocked, daemon=True)
+try:
+    with SigintCancellationBridge(tok_a, stream=_BlockingStream()):
+        th_a.start()
+        try:
+            SweepEngine(backend_a).run(
+                _make_plan("sigint_stderr_blk"),
+                out_root / "a",
+                cancel_token=tok_a,
+                on_xe_in_flight=in_flight_a.set,
+            )
+            raise AssertionError("Expected MeasurementAbortedError")
+        except MeasurementAbortedError as exc_a:
+            assert exc_a.mode == CancelMode.ACTIVE_ABORT.value
+            assert exc_a.shutdown_report is not None and exc_a.shutdown_report.confirmed_safe
+finally:
+    release_write.set()
+    th_a.join(timeout=5.0)
+assert verified_before_release_a["ok"] is True
+
+# (b) Responsive stderr, but public CancellationToken listener blocks on first STOP_AFTER_CURVE:
+#     second SIGINT must still reach ACTIVE_ABORT and disconnect hardware BEFORE listener unblocks.
+listener_started = threading.Event()
+release_listener = threading.Event()
+tok_b = CancellationToken()
+
+def _slow_listener() -> None:
+    if tok_b.mode == CancelMode.STOP_AFTER_CURVE:
+        listener_started.set()
+        release_listener.wait(timeout=10.0)
+
+unsub_b = tok_b.add_listener(_slow_listener)
+emu_b = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.05,
+)
+tr_b = MockVisaTransport(emu_b)
+backend_b = E5270BBackend("MOCK::SIGINT_LISTENER_BLK", transport_factory=lambda _r, _t: tr_b)
+in_flight_b = threading.Event()
+verified_before_release_b = {"ok": False}
+
+def _drive_sigint_listener_blocked() -> None:
+    try:
+        assert in_flight_b.wait(timeout=5.0)
+        signal.raise_signal(signal.SIGINT)
+        assert listener_started.wait(timeout=5.0)
+        assert tok_b.mode == CancelMode.STOP_AFTER_CURVE
+        signal.raise_signal(signal.SIGINT)
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if (
+                tok_b.mode == CancelMode.ACTIVE_ABORT
+                and not emu_b.executing_xe
+                and emu_b.enabled_channels == set()
+                and emu_b.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+            ):
+                break
+            time.sleep(0.01)
+        assert tok_b.mode == CancelMode.ACTIVE_ABORT
+        assert not emu_b.executing_xe
+        assert emu_b.enabled_channels == set()
+        assert emu_b.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        verified_before_release_b["ok"] = True
+    finally:
+        release_listener.set()
+
+th_b = threading.Thread(target=_drive_sigint_listener_blocked, daemon=True)
+try:
+    with SigintCancellationBridge(tok_b, stream=sys.stderr):
+        th_b.start()
+        try:
+            SweepEngine(backend_b).run(
+                _make_plan("sigint_listener_blk"),
+                out_root / "b",
+                cancel_token=tok_b,
+                on_xe_in_flight=in_flight_b.set,
+            )
+            raise AssertionError("Expected MeasurementAbortedError")
+        except MeasurementAbortedError as exc_b:
+            assert exc_b.mode == CancelMode.ACTIVE_ABORT.value
+            assert exc_b.shutdown_report is not None and exc_b.shutdown_report.confirmed_safe
+finally:
+    release_listener.set()
+    unsub_b()
+    th_b.join(timeout=5.0)
+assert verified_before_release_b["ok"] is True
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "sigint_blocked")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+
+def test_sigint_during_exceptional_shutdown_still_disconnects_and_preserves_protocol_error(
+    tmp_path,
+):
+    child_code = r"""
+import json
+import signal
+import sys
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import ProtocolError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyState
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+out_root = Path(sys.argv[1])
+plan = ExperimentPlan(
+    name="sigint_during_error_sd",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.5, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.1, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+# Case 1: Real default SIGINT fires right before first shutdown IN write.
+assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+emu1 = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr1 = MockVisaTransport(emu1)
+orig_query1 = tr1.query
+orig_write1 = tr1.write
+saw_bad_nub1 = {"v": False}
+sent_sigint1 = {"v": False}
+
+def _bad_nub_query1(cmd: str) -> str:
+    if cmd.strip().upper() == "NUB?" and not saw_bad_nub1["v"]:
+        saw_bad_nub1["v"] = True
+        return "BAD_NUB\r\n"
+    return orig_query1(cmd)
+
+def _sigint_before_in1(cmd: str) -> None:
+    if cmd.strip().upper() == "IN" and saw_bad_nub1["v"] and not sent_sigint1["v"]:
+        sent_sigint1["v"] = True
+        signal.raise_signal(signal.SIGINT)
+    orig_write1(cmd)
+
+tr1.query = _bad_nub_query1  # type: ignore[method-assign]
+tr1.write = _sigint_before_in1  # type: ignore[method-assign]
+b1 = E5270BBackend("MOCK::ERR_SD_REAL_SIGINT", transport_factory=lambda _r, _t: tr1)
+try:
+    SweepEngine(b1).run(plan, out_root / "case1")
+    raise AssertionError("Expected ProtocolError")
+except ProtocolError as exc1:
+    notes1 = " ".join(str(n) for n in getattr(exc1, "__notes__", ()))
+    assert "SIGINT" in notes1 or "KeyboardInterrupt" in notes1
+
+assert sent_sigint1["v"] is True
+assert emu1.enabled_channels == set()
+assert emu1.forced_voltages == {}
+assert b1.safety_latch.snapshot().state == SafetyState.SAFE
+assert b1.session.is_open is False
+writes1 = [cmd for op, cmd in tr1.history if op == "WRITE"]
+assert "IN" in writes1 and "CL" in writes1 and "CM 0" in writes1
+run_dirs1 = list((out_root / "case1").iterdir())
+assert len(run_dirs1) == 1
+st1 = json.loads((run_dirs1[0] / "status.json").read_text(encoding="utf-8"))
+assert st1["state"] == "FAILED"
+assert st1["shutdown_report"]["confirmed_safe"] is True
+
+# Case 2: Synthetic KeyboardInterrupt raised on first shutdown IN write also recovers cleanly.
+emu2 = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr2 = MockVisaTransport(emu2)
+orig_query2 = tr2.query
+orig_write2 = tr2.write
+saw_bad_nub2 = {"v": False}
+raised_ki2 = {"v": False}
+
+def _bad_nub_query2(cmd: str) -> str:
+    if cmd.strip().upper() == "NUB?" and not saw_bad_nub2["v"]:
+        saw_bad_nub2["v"] = True
+        return "BAD_NUB\r\n"
+    return orig_query2(cmd)
+
+def _ki_before_in2(cmd: str) -> None:
+    if cmd.strip().upper() == "IN" and saw_bad_nub2["v"] and not raised_ki2["v"]:
+        raised_ki2["v"] = True
+        raise KeyboardInterrupt("synthetic KI before IN")
+    orig_write2(cmd)
+
+tr2.query = _bad_nub_query2  # type: ignore[method-assign]
+tr2.write = _ki_before_in2  # type: ignore[method-assign]
+b2 = E5270BBackend("MOCK::ERR_SD_SYNTH_KI", transport_factory=lambda _r, _t: tr2)
+try:
+    SweepEngine(b2).run(plan, out_root / "case2")
+    raise AssertionError("Expected ProtocolError")
+except ProtocolError as exc2:
+    notes2 = " ".join(str(n) for n in getattr(exc2, "__notes__", ()))
+    assert "KeyboardInterrupt" in notes2
+
+assert raised_ki2["v"] is True
+assert emu2.enabled_channels == set()
+assert emu2.forced_voltages == {}
+assert b2.safety_latch.snapshot().state == SafetyState.SAFE
+assert b2.session.is_open is False
+writes2 = [cmd for op, cmd in tr2.history if op == "WRITE"]
+assert "IN" in writes2 and "CL" in writes2 and "CM 0" in writes2
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "sigint_err_sd")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+
+def test_blocked_logging_handler_cannot_stall_shutdown_or_retry(tmp_path):
+    child_code = r"""
+import logging
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import ShutdownError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyState
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
+
+out_root = Path(sys.argv[1])
+pyvar_log = logging.getLogger("pyvar3")
+
+# (a) Blocked logging handler + blocked non-final on_progress during default Ctrl-C:
+#     electrical shutdown MUST complete BEFORE releasing either logger or progress callback.
+log_started = threading.Event()
+release_log = threading.Event()
+progress_started = threading.Event()
+release_progress = threading.Event()
+
+class _BlockingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        log_started.set()
+        release_log.wait(timeout=10.0)
+
+handler_a = _BlockingHandler()
+pyvar_log.addHandler(handler_a)
+plan_a = ExperimentPlan(
+    name="log_blk_abort",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+    ),
+    outer_axes=(OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu_a = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr_a = MockVisaTransport(emu_a)
+backend_a = E5270BBackend("MOCK::LOG_BLK_KI", transport_factory=lambda _r, _t: tr_a)
+verified_a = {"ok": False}
+
+def _on_prog_a(cur: int, tot: int, el: float) -> None:
+    del tot, el
+    if cur == 1:
+        progress_started.set()
+        release_progress.wait(timeout=10.0)
+
+def _trigger_ki_and_verify_a() -> None:
+    try:
+        assert progress_started.wait(timeout=5.0)
+        signal.raise_signal(signal.SIGINT)
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if (
+                emu_a.enabled_channels == set()
+                and emu_a.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+            ):
+                break
+            time.sleep(0.01)
+        assert emu_a.enabled_channels == set()
+        assert emu_a.handle_query("LOP?").strip() == "LOP00,00,00,00,00,00,00,00"
+        assert not log_started.is_set(), "Logger blocked/fired BEFORE electrical disconnect"
+        verified_a["ok"] = True
+    finally:
+        release_progress.set()
+        release_log.set()
+
+th_a = threading.Thread(target=_trigger_ki_and_verify_a, daemon=True)
+th_a.start()
+try:
+    try:
+        SweepEngine(backend_a).run(plan_a, out_root / "a", on_progress=_on_prog_a)
+        raise AssertionError("Expected KeyboardInterrupt")
+    except KeyboardInterrupt:
+        pass
+finally:
+    release_progress.set()
+    release_log.set()
+    th_a.join(timeout=5.0)
+    pyvar_log.removeHandler(handler_a)
+assert verified_a["ok"] is True
+assert emu_a.enabled_channels == set()
+assert backend_a.safety_latch.snapshot().state == SafetyState.SAFE
+
+# (b) Failing shutdown attempt 1 triggering retry attempt 2 while logging handler blocks:
+#     attempt 2 must still execute IN/CL/CM 0 and disconnect BEFORE releasing logger.
+log_started_b = threading.Event()
+release_log_b = threading.Event()
+
+class _BlockingHandlerB(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        log_started_b.set()
+        release_log_b.wait(timeout=10.0)
+
+handler_b = _BlockingHandlerB()
+pyvar_log.addHandler(handler_b)
+plan_b = ExperimentPlan(
+    name="log_blk_retry",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.1, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu_b = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr_b = MockVisaTransport(emu_b)
+orig_query_b = tr_b.query
+lop_calls = {"n": 0}
+
+def _fail_first_lop(cmd: str) -> str:
+    if cmd.strip().upper() == "LOP?":
+        lop_calls["n"] += 1
+        if lop_calls["n"] == 1:
+            return "LOP00,00,00,01,00,00,00,00\r\n"
+    return orig_query_b(cmd)
+
+tr_b.query = _fail_first_lop  # type: ignore[method-assign]
+orig_close_b = tr_b.close
+def _release_log_on_close_b() -> None:
+    try:
+        orig_close_b()
+    finally:
+        assert emu_b.enabled_channels == set()
+        assert lop_calls["n"] == 2
+        assert not log_started_b.is_set(), "Logger fired BEFORE shutdown retry + VISA close"
+        release_log_b.set()
+
+tr_b.close = _release_log_on_close_b  # type: ignore[method-assign]
+backend_b = E5270BBackend("MOCK::LOG_BLK_RETRY", transport_factory=lambda _r, _t: tr_b)
+try:
+    res_b = SweepEngine(backend_b).run(plan_b, out_root / "b")
+    assert res_b.final_state == "COMPLETED"
+    assert lop_calls["n"] == 2
+    assert emu_b.enabled_channels == set()
+    assert log_started_b.is_set(), "Deferred retry log should flush after shutdown & VISA close"
+finally:
+    release_log_b.set()
+    pyvar_log.removeHandler(handler_b)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "log_blk")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+
+def test_callback_queue_system_exit_aborts_worker_and_reuse_after_ctrl_c_isolated(tmp_path):
+    plan = ExperimentPlan(
+        name="cbq_safety",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=11, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.1, 0.2), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (a) SystemExit raised from run_on_worker callback MUST abort VISA worker and disconnect
+    #     before returning to the caller.
+    emu_se = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.04,
+    )
+    tr_se = MockVisaTransport(emu_se)
+    backend_se = E5270BBackend("MOCK::CBQ_SYSEXIT", transport_factory=lambda _r, _t: tr_se)
+    tok_se = CancellationToken()
+    cbq_se = SweepCallbackQueue()
+
+    def _raise_system_exit() -> None:
+        raise SystemExit(7)
+
+    with pytest.raises(SystemExit) as se_exc:
+        cbq_se.run_on_worker(
+            SweepEngine(backend_se),
+            plan,
+            tmp_path / "sys_exit",
+            cancel_token=tok_se,
+            on_xe_in_flight=_raise_system_exit,
+        )
+    assert se_exc.value.code == 7
+    assert tok_se.mode == CancelMode.ACTIVE_ABORT
+    assert emu_se.enabled_channels == set()
+    assert emu_se.forced_voltages == {}
+    assert backend_se.session.is_open is False
+    assert backend_se.safety_latch.snapshot().state == SafetyState.SAFE
+    writes_se = [cmd for op, cmd in tr_se.history if op == "WRITE"]
+    assert "IN" in writes_se and "CL" in writes_se and "CM 0" in writes_se
+    assert not any(
+        t.name == "pyvar3-visa-worker" and t.is_alive() for t in threading.enumerate()
+    )
+
+    # (b) Concurrent reuse of the same SweepCallbackQueue raises RuntimeError.
+    emu_conc = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_conc = E5270BBackend(
+        "MOCK::CBQ_CONC", transport_factory=lambda _r, _t: MockVisaTransport(emu_conc)
+    )
+    cbq_shared = SweepCallbackQueue()
+    conc_err: list[BaseException] = []
+
+    def _try_concurrent(_ch) -> None:
+        if not conc_err:
+            th_c = threading.Thread(
+                target=lambda: _capture_conc_err(),
+                daemon=True,
+            )
+            th_c.start()
+            th_c.join(timeout=2.0)
+
+    def _capture_conc_err() -> None:
+        try:
+            cbq_shared.run_on_worker(SweepEngine(backend_conc), plan, tmp_path / "conc_sub")
+        except BaseException as exc:
+            conc_err.append(exc)
+
+    # First run aborts via Ctrl-C (KeyboardInterrupt) inside on_chunk while reusing same queue.
+    emu_ki1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_ki1 = E5270BBackend(
+        "MOCK::CBQ_REUSE_1", transport_factory=lambda _r, _t: MockVisaTransport(emu_ki1)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cbq_shared.run_on_worker(
+            SweepEngine(backend_ki1),
+            plan,
+            tmp_path / "reuse_1",
+            on_chunk=lambda ch: (
+                _try_concurrent(ch),
+                (_ for _ in ()).throw(KeyboardInterrupt()),
+            ),
+        )
+    assert len(conc_err) == 1 and isinstance(conc_err[0], RuntimeError)
+    assert emu_ki1.enabled_channels == set()
+    assert backend_ki1.safety_latch.snapshot().state == SafetyState.SAFE
+
+    # (c) Immediately reusing cbq_shared for a clean run must return the SECOND run's result,
+    #     NOT a stale _done abort from run 1.
+    emu_ok2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_ok2 = E5270BBackend(
+        "MOCK::CBQ_REUSE_2", transport_factory=lambda _r, _t: MockVisaTransport(emu_ok2)
+    )
+    res2 = cbq_shared.run_on_worker(
+        SweepEngine(backend_ok2),
+        plan,
+        tmp_path / "reuse_2",
+        on_chunk=lambda _ch: None,
+    )
+    assert res2.final_state == "COMPLETED"
+    assert res2.completed_chunks == 2
+    assert res2.run_dir.parent == tmp_path / "reuse_2"
+    assert emu_ok2.enabled_channels == set()

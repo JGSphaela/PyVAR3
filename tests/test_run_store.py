@@ -1272,3 +1272,49 @@ def test_run_store_and_export_reject_tampered_manifest_and_contradictory_lop_evi
     assert meta_bad_lop["state"] == "UNVERIFIED"
     assert meta_bad_lop["status_verified"] is False
     assert meta_bad_lop["unverified_status_state"] == "COMPLETED"
+
+    # 3. Independently tampering provenance fields (effective compliance, inventory model vs
+    #    raw_idn, or units) MUST fail manifest_valid, status_valid, and is_clean BOTH when
+    #    manifest_sha256 is present and when omitted (simulating legacy archives).
+    for include_msha in (True, False):
+        status_for_test = json.loads(json.dumps(orig_status))
+        if not include_msha:
+            status_for_test.pop("manifest_sha256", None)
+        status_path.write_text(json.dumps(status_for_test, indent=2), encoding="utf-8")
+
+        def _assert_tampered_rejected(tampered_manifest: dict, exp_sub_key: str, tag: str) -> None:
+            manifest_path.write_text(json.dumps(tampered_manifest, indent=2), encoding="utf-8")
+            rec_t = RunStore.recover(res.run_dir)
+            assert len(rec_t.dataframe) == 10
+            assert rec_t.manifest_valid is False
+            assert rec_t.status_valid is False
+            assert rec_t.is_clean is False
+            exp_t = export_derivative_csv(
+                res.run_dir, tmp_path / f"export_{tag}_{include_msha}.csv"
+            )
+            meta_t = json.loads(
+                next(
+                    line.removeprefix("# manifest: ")
+                    for line in exp_t.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("# manifest: ")
+                )
+            )
+            assert meta_t["state"] == "UNVERIFIED"
+            assert meta_t["manifest_verified"] is False
+            assert meta_t["status_verified"] is False
+            assert meta_t[exp_sub_key] is None
+
+        # (g) Effective compliance 10 mA -> 1 nA
+        m_comp = json.loads(orig_manifest_bytes.decode("utf-8"))
+        m_comp["effective_plan"]["channels"][0]["source_compliance_a"] = 1e-9
+        _assert_tampered_rejected(m_comp, "instrument_family", "comp")
+
+        # (h) Inventory model E5270B -> B1500A with raw_idn unchanged
+        m_mod = json.loads(orig_manifest_bytes.decode("utf-8"))
+        m_mod["inventory"]["model"] = "B1500A"
+        _assert_tampered_rejected(m_mod, "model", "model")
+
+        # (i) Units current A -> mA
+        m_units = json.loads(orig_manifest_bytes.decode("utf-8"))
+        m_units["units"]["current"] = "mA"
+        _assert_tampered_rejected(m_units, "units", "units")

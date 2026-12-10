@@ -442,6 +442,16 @@ def run_resistor_hil(
             valid_force_pts = 0
             valid_return_pts = 0
 
+        has_comp_cols = ("comp_Force_I" in df.columns) and ("comp_Return_I" in df.columns)
+        if not df.empty and has_comp_cols:
+            comp_f_flags = df["comp_Force_I"].fillna(False).astype(bool)
+            comp_r_flags = df["comp_Return_I"].fillna(False).astype(bool)
+            unexpected_comp_pts = int((comp_f_flags | comp_r_flags).sum())
+            no_comp_flags = unexpected_comp_pts == 0
+        else:
+            unexpected_comp_pts = len(df)
+            no_comp_flags = False
+
         if not nz.empty and bool(both_ok.all()):
             coord_v = nz[coord_col]
             measured_r = float((coord_v / nz["meas_Force_I_A"]).median())
@@ -477,6 +487,7 @@ def run_resistor_hil(
                 and ret_rel_err_pct <= tolerance_pct
                 and all_pts_within_tol
                 and zero_v_within_tol
+                and no_comp_flags
             )
         else:
             measured_r = float("nan")
@@ -499,6 +510,8 @@ def run_resistor_hil(
             "grid_matched": grid_matched,
             "archive_clean": archive_clean,
             "close_errors": list(close_errors),
+            "unexpected_compliance_points": unexpected_comp_pts,
+            "no_compliance_flags": no_comp_flags,
             "zero_voltage_points": zero_pts,
             "zero_voltage_current_tolerance_a": zero_i_tol_a,
             "max_zero_voltage_force_current_a": max_zero_force_i,
@@ -562,6 +575,10 @@ def run_resistor_hil(
     comp_hits = 0
     expected_clamped_pts = 0
     clamped_pts_verified = 0
+    expected_pre_clamp_pts = 0
+    pre_clamp_pts_verified = 0
+    pre_clamp_ohmic_clean = False
+    transition_pts_clean = True
     zero_v_comp_clean = False
     max_obs_force_i = float("nan")
     max_obs_return_i = float("nan")
@@ -609,24 +626,66 @@ def run_resistor_hil(
                 and all(abs(float(v)) <= zero_i_tol_a for v in z_rows["meas_Return_I_A"].tolist())
             )
 
-            # Nonzero points whose ohmic current exceeds tight_icomp must clamp and flag.
-            exp_clamped = comp_df[
-                (comp_df["set_Force_V"].abs() / (expected_ohms * (1.0 + comp_tol_frac)))
-                > (tight_icomp * 1.05)
-            ]
-            expected_clamped_pts = len(exp_clamped)
-            for _, row in exp_clamped.iterrows():
+            comp_coord_col = (
+                "reported_Force_V" if "reported_Force_V" in comp_df.columns else "set_Force_V"
+            )
+            nonzero_rows = comp_df[comp_df["set_Force_V"].abs() > 1e-6]
+            pre_clamp_ohmic_clean = (len(z_rows) + len(nonzero_rows)) == len(comp_df)
+            transition_pts_clean = pre_clamp_ohmic_clean
+            for _, row in nonzero_rows.iterrows():
                 v_set = float(row["set_Force_V"])
-                exp_sign = 1.0 if v_set >= 0.0 else -1.0
+                v_raw = row[comp_coord_col]
+                if (
+                    isinstance(v_raw, bool)
+                    or not isinstance(v_raw, (int, float))
+                    or not math.isfinite(float(v_raw))
+                ):
+                    pre_clamp_ohmic_clean = False
+                    transition_pts_clean = False
+                    continue
+                v_coord = float(v_raw)
                 fi = float(row["meas_Force_I_A"])
                 ri = float(row["meas_Return_I_A"])
-                c_flag = bool(row["comp_Force_I"])
-                if (
-                    c_flag
+                c_force = bool(row["comp_Force_I"])
+                c_ret = bool(row["comp_Return_I"])
+
+                is_pre_clamp = (
+                    comp_tol_frac < 1.0
+                    and (abs(v_set) / (expected_ohms * (1.0 - comp_tol_frac)))
+                    < (tight_icomp * 0.98)
+                )
+                is_clamped = (
+                    abs(v_set) / (expected_ohms * (1.0 + comp_tol_frac))
+                ) > (tight_icomp * 1.05)
+
+                i_exp = v_coord / expected_ohms
+                allowed_i_err = comp_tol_frac * abs(i_exp) + noise_floor_a
+                ohmic_ok = (
+                    not c_force
+                    and not c_ret
+                    and abs(fi - i_exp) <= allowed_i_err
+                    and abs((-ri) - i_exp) <= allowed_i_err
+                )
+                exp_sign = 1.0 if v_set >= 0.0 else -1.0
+                clamped_ok = (
+                    c_force
                     and abs(fi - exp_sign * tight_icomp) <= clamp_tol_a
                     and abs((-ri) - exp_sign * tight_icomp) <= clamp_tol_a
-                ):
-                    clamped_pts_verified += 1
+                )
+
+                if is_pre_clamp:
+                    expected_pre_clamp_pts += 1
+                    if ohmic_ok:
+                        pre_clamp_pts_verified += 1
+                    else:
+                        pre_clamp_ohmic_clean = False
+                elif is_clamped:
+                    expected_clamped_pts += 1
+                    if clamped_ok:
+                        clamped_pts_verified += 1
+                else:
+                    if not (ohmic_ok or clamped_ok):
+                        transition_pts_clean = False
 
             clamp_i_within_tol = bool(
                 expected_clamped_pts > 0
@@ -642,6 +701,10 @@ def run_resistor_hil(
         "tight_icomp_a": tight_icomp,
         "clamp_tolerance_a": clamp_tol_a,
         "compliance_points_detected": comp_hits,
+        "expected_pre_clamp_points": expected_pre_clamp_pts,
+        "pre_clamp_points_verified": pre_clamp_pts_verified,
+        "pre_clamp_ohmic_clean": pre_clamp_ohmic_clean,
+        "transition_points_clean": transition_pts_clean,
         "expected_clamped_points": expected_clamped_pts,
         "clamped_points_verified": clamped_pts_verified,
         "zero_v_compliance_clean": zero_v_comp_clean,
@@ -657,6 +720,9 @@ def run_resistor_hil(
             and comp_hits > 0
             and all_comp_valid
             and zero_v_comp_clean
+            and pre_clamp_ohmic_clean
+            and pre_clamp_pts_verified == expected_pre_clamp_pts
+            and transition_pts_clean
             and clamp_i_within_tol
             and comp_shutdown_confirmed
             and comp_archive_clean

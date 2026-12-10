@@ -44,7 +44,7 @@ def export_derivative_csv(
     header_meta = {
         "run_id": manifest.get("run_id"),
         "schema_version": manifest.get("schema_version"),
-        "created_utc": manifest.get("created_utc"),
+        "created_utc": manifest.get("created_utc") if report.manifest_valid else None,
         "state": status.get("state") if report.status_valid else "UNVERIFIED",
         "status_verified": report.status_valid,
         "unverified_status_state": None if report.status_valid else status.get("state"),
@@ -52,7 +52,7 @@ def export_derivative_csv(
         "instrument_family": eff_plan.get("instrument_family") if report.manifest_valid else None,
         "model": inv_meta.get("model") if report.manifest_valid else None,
         "firmware": inv_meta.get("firmware") if report.manifest_valid else None,
-        "units": manifest.get("units"),
+        "units": manifest.get("units") if report.manifest_valid else None,
         "integrity_clean": report.is_clean,
         "integrity_errors": list(report.integrity_errors),
     }

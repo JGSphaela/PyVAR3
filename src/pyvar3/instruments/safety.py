@@ -7,16 +7,18 @@ import json
 import logging
 import math
 import os
+import queue
 import signal
 import stat
 import sys
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from pyvar3.exceptions import SafetyLatchError
 from pyvar3.instruments.resource_id import (
@@ -122,9 +124,20 @@ class CancellationToken:
 
         return _unsubscribe
 
-    def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:
+    @staticmethod
+    def _invoke_listeners(listeners: tuple[Callable[[], None], ...]) -> None:
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
+
+    def _transition_stop_after_curve(
+        self, reason: str = "Operator requested stop after curve"
+    ) -> tuple[bool, tuple[Callable[[], None], ...]]:
         internal_events: tuple[threading.Event, ...] = ()
         listeners: tuple[Callable[[], None], ...] = ()
+        changed = False
         with self._lock:
             if self._mode == CancelMode.NONE:
                 self._mode = CancelMode.STOP_AFTER_CURVE
@@ -134,16 +147,16 @@ class CancellationToken:
                     ev for ev, abort_only in self._internal_wake_events if not abort_only
                 )
                 listeners = tuple(self._listeners)
+                changed = True
         for ev in internal_events:
             ev.set()
-        for listener in listeners:
-            try:
-                listener()
-            except Exception:
-                logger.exception("CancellationToken listener failed")
+        return changed, listeners
 
-    def request_active_abort(self, reason: str = "Operator requested active abort") -> None:
+    def _transition_active_abort(
+        self, reason: str = "Operator requested active abort"
+    ) -> tuple[bool, tuple[Callable[[], None], ...]]:
         with self._lock:
+            was_abort = self._mode == CancelMode.ACTIVE_ABORT
             self._mode = CancelMode.ACTIVE_ABORT
             self._reason = reason
             self._event.set()
@@ -151,14 +164,90 @@ class CancellationToken:
             listeners = tuple(self._listeners)
         for ev in internal_events:
             ev.set()
-        for listener in listeners:
-            try:
-                listener()
-            except Exception:
-                logger.exception("CancellationToken listener failed")
+        return (not was_abort), listeners
+
+    def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:
+        _changed, listeners = self._transition_stop_after_curve(reason)
+        self._invoke_listeners(listeners)
+
+    def request_active_abort(self, reason: str = "Operator requested active abort") -> None:
+        _changed, listeners = self._transition_active_abort(reason)
+        self._invoke_listeners(listeners)
 
     def wait(self, timeout_s: float) -> bool:
         return self._event.wait(timeout=timeout_s)
+
+
+@dataclass
+class _SigintDeferState:
+    """Tracks whether an outer shutdown defer-SIGINT scope captured a signal."""
+
+    active: bool = False
+    nested: bool = False
+    received: bool = False
+
+
+_SIGINT_DEFER_DEPTH = 0
+_SIGINT_DEFER_RECEIVED = False
+
+
+@contextmanager
+def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
+    """Defer default SIGINT delivery on the main thread during bounded safe shutdown."""
+    global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+
+    state = _SigintDeferState()
+    if threading.current_thread() is not threading.main_thread():
+        yield state
+        return
+
+    if _SIGINT_DEFER_DEPTH > 0:
+        _SIGINT_DEFER_DEPTH += 1
+        state.active = True
+        state.nested = True
+        try:
+            yield state
+        finally:
+            _SIGINT_DEFER_DEPTH -= 1
+        return
+
+    try:
+        prev_handler = signal.getsignal(signal.SIGINT)
+    except Exception:
+        yield state
+        return
+
+    if prev_handler is not signal.default_int_handler:
+        yield state
+        return
+
+    _SIGINT_DEFER_RECEIVED = False
+    _SIGINT_DEFER_DEPTH = 1
+    state.active = True
+
+    def _on_deferred_sigint(_signum: int, _frame: Any) -> None:
+        global _SIGINT_DEFER_RECEIVED
+        # Signal context: strictly lock-free bool assignment only.
+        _SIGINT_DEFER_RECEIVED = True
+
+    try:
+        signal.signal(signal.SIGINT, _on_deferred_sigint)
+    except Exception:
+        _SIGINT_DEFER_DEPTH = 0
+        state.active = False
+        yield state
+        return
+
+    try:
+        yield state
+    finally:
+        state.received = _SIGINT_DEFER_RECEIVED
+        _SIGINT_DEFER_RECEIVED = False
+        _SIGINT_DEFER_DEPTH = 0
+        try:
+            signal.signal(signal.SIGINT, prev_handler)
+        except Exception:
+            pass
 
 
 class SigintCancellationBridge:
@@ -166,7 +255,10 @@ class SigintCancellationBridge:
 
     The signal handler itself never acquires ``CancellationToken._lock``, ``threading.Event``
     locks, or stdio locks; it only writes a single byte to a dedicated OS pipe so signals
-    arriving while locks are held cannot self-deadlock the VISA-owning thread.
+    arriving while locks are held cannot self-deadlock the VISA-owning thread. The pipe watcher
+    updates token state & internal wakes BEFORE dispatching diagnostics or public listeners to
+    dedicated daemon workers so a stalled stream or user listener can never block subsequent
+    Ctrl-C escalation.
     """
 
     def __init__(self, token: CancellationToken, *, stream: Any = None) -> None:
@@ -176,6 +268,10 @@ class SigintCancellationBridge:
         self._w_fd: int | None = None
         self._prev_handler: Any = None
         self._thread: threading.Thread | None = None
+        self._diag_queue: queue.Queue[str | None] | None = None
+        self._diag_thread: threading.Thread | None = None
+        self._listener_queue: queue.Queue[tuple[Callable[[], None], ...] | None] | None = None
+        self._listener_thread: threading.Thread | None = None
         self._pending: list[int] = []
         self._processed: int = 0
 
@@ -189,6 +285,22 @@ class SigintCancellationBridge:
                 flush()
         except Exception:
             pass
+
+    def _diag_worker_loop(self, q: queue.Queue[str | None]) -> None:
+        while True:
+            msg = q.get()
+            if msg is None:
+                return
+            self._emit_line(msg)
+
+    def _listener_worker_loop(
+        self, q: queue.Queue[tuple[Callable[[], None], ...] | None]
+    ) -> None:
+        while True:
+            listeners = q.get()
+            if listeners is None:
+                return
+            CancellationToken._invoke_listeners(listeners)
 
     def _watcher_loop(self, r_fd: int) -> None:
         while True:
@@ -206,18 +318,28 @@ class SigintCancellationBridge:
                 if byte == 1:
                     self._processed += 1
                     if not self._token.is_cancelled:
-                        self._emit_line(
-                            "\nSIGINT received: stopping gracefully after current curve "
-                            "(press Ctrl-C again for active abort)\n"
-                        )
-                        self._token.request_stop_after_curve("SIGINT")
+                        changed, listeners = self._token._transition_stop_after_curve("SIGINT")
+                        if changed:
+                            if self._diag_queue is not None:
+                                self._diag_queue.put_nowait(
+                                    "\nSIGINT received: stopping gracefully after current curve "
+                                    "(press Ctrl-C again for active abort)\n"
+                                )
+                            if listeners and self._listener_queue is not None:
+                                self._listener_queue.put_nowait(listeners)
                     elif not self._token.is_active_abort:
-                        self._emit_line(
-                            "\nSecond SIGINT received: triggering immediate active abort!\n"
+                        changed, listeners = self._token._transition_active_abort(
+                            "Second SIGINT"
                         )
-                        self._token.request_active_abort("Second SIGINT")
+                        if changed:
+                            if self._diag_queue is not None:
+                                self._diag_queue.put_nowait(
+                                    "\nSecond SIGINT received: triggering immediate active abort!\n"
+                                )
+                            if listeners and self._listener_queue is not None:
+                                self._listener_queue.put_nowait(listeners)
                     else:
-                        self._token.request_active_abort("Second SIGINT")
+                        self._token._transition_active_abort("Second SIGINT")
 
     def __enter__(self) -> SigintCancellationBridge:
         r_fd, w_fd = os.pipe()
@@ -225,6 +347,25 @@ class SigintCancellationBridge:
         self._w_fd = w_fd
         self._pending = []
         self._processed = 0
+
+        diag_q: queue.Queue[str | None] = queue.Queue()
+        listener_q: queue.Queue[tuple[Callable[[], None], ...] | None] = queue.Queue()
+        self._diag_queue = diag_q
+        self._listener_queue = listener_q
+        self._diag_thread = threading.Thread(
+            target=self._diag_worker_loop,
+            args=(diag_q,),
+            name="pyvar3-sigint-stderr",
+            daemon=True,
+        )
+        self._listener_thread = threading.Thread(
+            target=self._listener_worker_loop,
+            args=(listener_q,),
+            name="pyvar3-sigint-listeners",
+            daemon=True,
+        )
+        self._diag_thread.start()
+        self._listener_thread.start()
 
         self._thread = threading.Thread(
             target=self._watcher_loop,
@@ -272,6 +413,18 @@ class SigintCancellationBridge:
                     os.close(fd)
                 except OSError:
                     pass
+        if self._diag_queue is not None:
+            self._diag_queue.put_nowait(None)
+        if self._listener_queue is not None:
+            self._listener_queue.put_nowait(None)
+        if self._diag_thread is not None:
+            self._diag_thread.join(timeout=0.15)
+            self._diag_thread = None
+        if self._listener_thread is not None:
+            self._listener_thread.join(timeout=0.15)
+            self._listener_thread = None
+        self._diag_queue = None
+        self._listener_queue = None
 
 
 @dataclass(frozen=True)
@@ -977,69 +1130,87 @@ class SafetyLatch:
             self._fault_reason = None
             self._sync_from_disk_locked()
 
-    def record_shutdown(self, report: ShutdownReport) -> None:
-        with self._lock:
-            self._last_report = report
-            if report.confirmed_safe:
-                try:
-                    preserved = self._clear_persisted_fault_locked(explicit_offline=False)
-                except SafetyLatchError as exc:
-                    detail = str(exc)
-                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                    self._fault_reason = detail
-                    self._unpersisted_fault_reason = detail
-                    self._audit_log.append(
-                        f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {report.timestamp_utc}"
-                    )
-                    raise
-                self._unpersisted_fault_reason = None
-                self._state = SafetyState.SAFE
-                self._fault_reason = None
-                self._sync_from_disk_locked()
-                if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
-                    preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
-                    target = preserved_desc or self._latch_file
-                    detail = (
-                        f"Shutdown verified for {self._normalized_resource}, but preserved "
-                        f"ambiguous/unresolved safety marker(s): {target}"
-                    )
-                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                    self._fault_reason = detail
-                    self._audit_log.append(
-                        f"PRESERVED AMBIGUOUS LATCH ({detail}) @ {report.timestamp_utc}"
-                    )
-                    logger.warning("SafetyLatch for %s: %s", self.resource, detail)
-                else:
+    def record_shutdown(
+        self,
+        report: ShutdownReport,
+        *,
+        defer_log: list[tuple[int, str, tuple[Any, ...]]] | None = None,
+    ) -> None:
+        pending_logs: list[tuple[int, str, tuple[Any, ...]]] = []
+        try:
+            with self._lock:
+                self._last_report = report
+                if report.confirmed_safe:
+                    try:
+                        preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                    except SafetyLatchError as exc:
+                        detail = str(exc)
+                        self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                        self._fault_reason = detail
+                        self._unpersisted_fault_reason = detail
+                        self._audit_log.append(
+                            f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {report.timestamp_utc}"
+                        )
+                        raise
+                    self._unpersisted_fault_reason = None
                     self._state = SafetyState.SAFE
                     self._fault_reason = None
-                    self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
-            else:
-                reason = "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
-                # Latch in memory FIRST so failed marker writes keep same-backend retries blocked.
-                self._fault_reason = reason
-                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                self._unpersisted_fault_reason = reason
-                self._audit_log.append(
-                    f"LATCHED UNKNOWN_OUTPUT_STATE: {reason} @ {report.timestamp_utc}"
-                )
-                logger.critical(
-                    "SafetyLatch for %s latched in UNKNOWN_OUTPUT_STATE: %s",
-                    self.resource,
-                    reason,
-                )
-                try:
-                    self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
-                except SafetyLatchError as exc:
-                    merged_errors = tuple(dict.fromkeys((*report.errors, str(exc))))
-                    self._last_report = replace(report, errors=merged_errors)
-                    combined_reason = "; ".join(merged_errors)
-                    self._fault_reason = combined_reason
-                    self._unpersisted_fault_reason = combined_reason
+                    self._sync_from_disk_locked()
+                    if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                        preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
+                        target = preserved_desc or self._latch_file
+                        detail = (
+                            f"Shutdown verified for {self._normalized_resource}, but preserved "
+                            f"ambiguous/unresolved safety marker(s): {target}"
+                        )
+                        self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                        self._fault_reason = detail
+                        self._audit_log.append(
+                            f"PRESERVED AMBIGUOUS LATCH ({detail}) @ {report.timestamp_utc}"
+                        )
+                        pending_logs.append(
+                            (logging.WARNING, "SafetyLatch for %s: %s", (self.resource, detail))
+                        )
+                    else:
+                        self._state = SafetyState.SAFE
+                        self._fault_reason = None
+                        self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
+                else:
+                    reason = "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
+                    # Latch in memory FIRST so failed writes keep same-backend retries blocked.
+                    self._fault_reason = reason
+                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                    self._unpersisted_fault_reason = reason
                     self._audit_log.append(
-                        f"LATCH_PERSIST_ERROR: {exc} @ {report.timestamp_utc}"
+                        f"LATCHED UNKNOWN_OUTPUT_STATE: {reason} @ {report.timestamp_utc}"
                     )
-                    raise
-                self._unpersisted_fault_reason = None
+                    pending_logs.append(
+                        (
+                            logging.CRITICAL,
+                            "SafetyLatch for %s latched in UNKNOWN_OUTPUT_STATE: %s",
+                            (self.resource, reason),
+                        )
+                    )
+                    try:
+                        self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+                    except SafetyLatchError as exc:
+                        merged_errors = tuple(dict.fromkeys((*report.errors, str(exc))))
+                        self._last_report = replace(report, errors=merged_errors)
+                        combined_reason = "; ".join(merged_errors)
+                        self._fault_reason = combined_reason
+                        self._unpersisted_fault_reason = combined_reason
+                        self._audit_log.append(
+                            f"LATCH_PERSIST_ERROR: {exc} @ {report.timestamp_utc}"
+                        )
+                        raise
+                    self._unpersisted_fault_reason = None
+        finally:
+            if pending_logs:
+                if defer_log is not None:
+                    defer_log.extend(pending_logs)
+                else:
+                    for level, msg, args in pending_logs:
+                        logger.log(level, msg, *args)
 
     def acknowledge_recovery(self, operator_note: str) -> None:
         note = operator_note.strip()

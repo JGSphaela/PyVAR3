@@ -1989,3 +1989,155 @@ def test_resistor_hil_rejects_unclamped_compliance_and_spoofed_low_nub(tmp_path)
     assert "unread data remained" in str(achk["readback_error"])
     assert achk["interrupted_by_ab_or_dcl"] is False
     assert achk["passed"] is False
+
+    # 3. Ignored AB returning NUB? = 0 while STB Data Ready bit 0 stays set MUST fail readback_ok,
+    #    issue BC to clear the contradictory buffer, and fail overall_pass.
+    zero_nub_idx = {"n": 0}
+
+    def _zero_nub_factory(_res, _to):
+        idx = zero_nub_idx["n"]
+        zero_nub_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.002 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(
+            emu,
+            faults=FaultInjectionConfig(ignore_abort_write=(idx == 3)),
+        )
+        orig_query = tr.query
+        spoofed_zero = {"done": False}
+
+        def _zero_nub_query(cmd: str) -> str:
+            resp = orig_query(cmd)
+            if (
+                idx == 3
+                and cmd.strip().upper() == "NUB?"
+                and not spoofed_zero["done"]
+                and int(resp.strip()) > 0
+            ):
+                spoofed_zero["done"] = True
+                return "0\r\n"
+            return resp
+
+        tr.query = _zero_nub_query  # type: ignore[method-assign]
+        return tr
+
+    zero_nub_rep = run_resistor_hil(
+        "MOCK::HIL_ZERO_NUB",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_zero_nub",
+        transport_factory=_zero_nub_factory,
+    )
+    assert zero_nub_rep["overall_pass"] is False
+    zachk = zero_nub_rep["checks"]["active_abort_check"]
+    assert zachk["readback_ok"] is False
+    assert "NUB?=0 disagreed with output buffer" in str(zachk["readback_error"])
+    assert zachk["interrupted_by_ab_or_dcl"] is False
+    assert zachk["passed"] is False
+
+    # 4. Unexpected compliance flag on pre-clamp 0.1 V row in tight clamp sweep MUST fail.
+    pre_idx = {"n": 0}
+
+    def _pre_clamp_flagged_factory(_res, _to):
+        idx = pre_idx["n"]
+        pre_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _fmt13(val: float) -> str:
+            m, e = f"{val:+.6E}".split("E")
+            return f"{m}E{e[0]}{int(e[1:]):02d}"
+
+        def _tampered_pre_clamp_read() -> str:
+            payload = orig_read()
+            if idx == 2 and "WDv" in payload:
+                voltages = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5)
+                fixed_tokens: list[str] = []
+                for step_i, v_val in enumerate(voltages):
+                    if step_i == 0:
+                        i_val, st = 0.0, "000"
+                    elif step_i == 1:
+                        # 0.1 V should be ~100 uA unflagged, NOT 0 A + compliance!
+                        i_val, st = 0.0, "008"
+                    else:
+                        i_val, st = 125e-6, "008"
+                    boundary = "E" if step_i == len(voltages) - 1 else "W"
+                    fixed_tokens.append(f"{st}DI{_fmt13(i_val)}")
+                    st_ret = "004" if (st == "008" and step_i > 1) else st
+                    fixed_tokens.append(f"{st_ret}EI{_fmt13(-i_val)}")
+                    fixed_tokens.append(f"  {boundary}Dv{_fmt13(v_val)}")
+                return ",".join(fixed_tokens) + "\r\n"
+            return payload
+
+        tr.read = _tampered_pre_clamp_read  # type: ignore[method-assign]
+        return tr
+
+    pre_rep = run_resistor_hil(
+        "MOCK::HIL_PRE_CLAMP_FLAG",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_pre_clamp_flag",
+        transport_factory=_pre_clamp_flagged_factory,
+    )
+    assert pre_rep["overall_pass"] is False
+    pcchk = pre_rep["checks"]["compliance_flag_check"]
+    assert pcchk["expected_pre_clamp_points"] == 1
+    assert pcchk["pre_clamp_points_verified"] == 0
+    assert pcchk["pre_clamp_ohmic_clean"] is False
+    assert pcchk["passed"] is False
+
+    # 5. Marking nominal 10 mA-limit FMT 21 / FMT 11 sweeps as in compliance MUST fail both.
+    nom_idx = {"n": 0}
+
+    def _nominal_flagged_factory(_res, _to):
+        idx = nom_idx["n"]
+        nom_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _flagged_nominal_read() -> str:
+            payload = orig_read()
+            if idx == 0:
+                return payload.replace("000DI", "008DI")
+            if idx == 1:
+                return payload.replace("NDI", "CDI")
+            return payload
+
+        tr.read = _flagged_nominal_read  # type: ignore[method-assign]
+        return tr
+
+    nom_rep = run_resistor_hil(
+        "MOCK::HIL_NOMINAL_FLAG",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_nominal_flag",
+        transport_factory=_nominal_flagged_factory,
+    )
+    assert nom_rep["overall_pass"] is False
+    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
+        fchk = nom_rep["checks"][fmt_key]
+        assert fchk["no_compliance_flags"] is False
+        assert fchk["unexpected_compliance_points"] == 11
+        assert fchk["within_tolerance"] is False

@@ -8,8 +8,9 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from pyvar3.exceptions import (
     InstrumentError,
@@ -43,6 +44,7 @@ from pyvar3.instruments.safety import (
     SafetyLatch,
     SafetyState,
     ShutdownReport,
+    _defer_sigint_during_shutdown,
     attach_exception_note,
 )
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
@@ -212,6 +214,35 @@ class SMUInstrumentBackend(ABC):
         self._pending_in_flight_hooks: list[
             tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
         ] = []
+        self._deferred_shutdown_logs: list[tuple[int, str, tuple[Any, ...]]] = []
+        self._last_shutdown_interrupted: BaseException | None = None
+        self._deferred_shutdown_depth: int = 0
+
+    @contextmanager
+    def _deferred_shutdown_scope(self) -> Iterator[None]:
+        self._deferred_shutdown_depth += 1
+        try:
+            yield
+        finally:
+            self._deferred_shutdown_depth -= 1
+
+    @property
+    def last_shutdown_interrupted(self) -> BaseException | None:
+        """Return any KeyboardInterrupt/SIGINT captured during the latest shutdown."""
+        return self._last_shutdown_interrupted
+
+    def drain_deferred_logs(self) -> list[tuple[int, str, tuple[Any, ...]]]:
+        """Return and clear buffered shutdown/abort log entries."""
+        logs = list(self._deferred_shutdown_logs)
+        self._deferred_shutdown_logs.clear()
+        return logs
+
+    def _flush_deferred_logs(self) -> None:
+        for level, msg, args in self.drain_deferred_logs():
+            try:
+                logger.log(level, msg, *args)
+            except Exception:
+                pass
 
     def consume_pending_in_flight_hooks(
         self,
@@ -896,20 +927,32 @@ class SMUInstrumentBackend(ABC):
             try:
                 self.session.set_deadline_s(self.timeouts.abort_s)
             except Exception as exc:
-                logger.warning(
-                    "Failed setting abort deadline (%s); proceeding with AB/DCL", exc
+                self._deferred_shutdown_logs.append(
+                    (
+                        logging.WARNING,
+                        "Failed setting abort deadline (%s); proceeding with AB/DCL",
+                        (exc,),
+                    )
                 )
             try:
                 self.transport.write(fc.cmd_abort())
                 ab_sent = True
             except Exception as exc:
-                logger.warning("AB command failed (%s); escalating to VISA Device Clear", exc)
+                self._deferred_shutdown_logs.append(
+                    (
+                        logging.WARNING,
+                        "AB command failed (%s); escalating to VISA Device Clear",
+                        (exc,),
+                    )
+                )
                 escalated = True
                 try:
                     self.transport.clear()
                     dcl_succeeded = True
                 except Exception as clr_exc:
-                    logger.warning("Device Clear also failed: %s", clr_exc)
+                    self._deferred_shutdown_logs.append(
+                        (logging.WARNING, "Device Clear also failed: %s", (clr_exc,))
+                    )
 
             if ab_sent and not escalated:
                 deadline = t0 + self.timeouts.abort_s
@@ -920,24 +963,33 @@ class SMUInstrumentBackend(ABC):
                             ready_confirmed = True
                             break
                     except Exception as exc:
-                        logger.warning(
-                            "read_stb failed while awaiting AB completion (%s); "
-                            "escalating to VISA Device Clear",
-                            exc,
+                        self._deferred_shutdown_logs.append(
+                            (
+                                logging.WARNING,
+                                "read_stb failed while awaiting AB completion (%s); "
+                                "escalating to VISA Device Clear",
+                                (exc,),
+                            )
                         )
                         break
                     time.sleep(min(0.02, self.timeouts.poll_interval_s))
 
                 if not ready_confirmed:
-                    logger.warning(
-                        "AB did not confirm Set Ready; escalating to VISA Device Clear"
+                    self._deferred_shutdown_logs.append(
+                        (
+                            logging.WARNING,
+                            "AB did not confirm Set Ready; escalating to VISA Device Clear",
+                            (),
+                        )
                     )
                     escalated = True
                     try:
                         self.transport.clear()
                         dcl_succeeded = True
                     except Exception as clr_exc:
-                        logger.warning("Device Clear failed after AB: %s", clr_exc)
+                        self._deferred_shutdown_logs.append(
+                            (logging.WARNING, "Device Clear failed after AB: %s", (clr_exc,))
+                        )
 
             self._last_abort_escalated = escalated
             self._last_abort_dcl_succeeded = dcl_succeeded
@@ -976,6 +1028,19 @@ class SMUInstrumentBackend(ABC):
                     readback_error=f"Out-of-range NUB? response during abort readback: {nub}",
                 )
             if nub == 0:
+                stb_after = self.transport.read_stb()
+                if stb_after & 1:
+                    self.transport.write(fc.cmd_clear_buffer())
+                    return _AbortReadbackResult(
+                        raw_text="",
+                        expected_nub=0,
+                        readback_ok=False,
+                        buffer_empty_confirmed=False,
+                        readback_error=(
+                            "NUB?=0 disagreed with output buffer: "
+                            f"STB Data Ready bit remained set (STB={stb_after})"
+                        ),
+                    )
                 return _AbortReadbackResult(
                     raw_text="",
                     expected_nub=0,
@@ -1066,7 +1131,9 @@ class SMUInstrumentBackend(ABC):
                 buffer_empty_confirmed=False,
             )
         except Exception as exc:
-            logger.warning("Unable to salvage partial buffer after abort: %s", exc)
+            self._deferred_shutdown_logs.append(
+                (logging.WARNING, "Unable to salvage partial buffer after abort: %s", (exc,))
+            )
             return _AbortReadbackResult(
                 raw_text="",
                 expected_nub=None,
@@ -1079,200 +1146,337 @@ class SMUInstrumentBackend(ABC):
         """Zero outputs (`IN`), disconnect switches (`CL`), and verify `LOP?` + `WZ?`.
 
         Updates `self.safety_latch` to SAFE only if shutdown verification passes,
-        otherwise latches UNKNOWN_OUTPUT_STATE.
+        otherwise latches UNKNOWN_OUTPUT_STATE. Tolerates SIGINT / KeyboardInterrupt
+        during execution so electrical disconnect and latch verification complete before
+        interrupts unwind, and defers diagnostic logging until after electrical shutdown.
         """
-        if not self.session.is_open:
-            if self._outputs_may_be_energized or self._session_unconfirmed_shutdown is not None:
-                was_safe = False
-            else:
-                try:
-                    was_safe = self.safety_latch.state == SafetyState.SAFE
-                except Exception:
-                    was_safe = False
-            self._outputs_may_be_energized = False
-            report = ShutdownReport(
-                confirmed_safe=was_safe,
-                reason=reason,
-                errors=(
-                    ()
-                    if was_safe
-                    else ("Instrument session closed while outputs may be energized",)
-                ),
-                abort_escalated_to_device_clear=self._last_abort_escalated,
-                abort_latency_s=self._last_abort_latency_s,
-            )
-            self._session_unconfirmed_shutdown = None if was_safe else report
-            try:
-                self.safety_latch.record_shutdown(report)
-            except Exception as latch_exc:
-                self._session_unconfirmed_shutdown = replace(
-                    report,
-                    confirmed_safe=False,
-                    errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
-                )
-                raise
-            return report
+        defer_side_effects = self._deferred_shutdown_depth > 0
+        flush_logs = not defer_side_effects
+        reraise_interrupt = not defer_side_effects
+        self._last_shutdown_interrupted = None
+        synthetic_ki: KeyboardInterrupt | None = None
+        report: ShutdownReport | None = None
 
-        steps: list[str] = []
-        errors: list[str] = []
-        lop_resp: str | None = None
-        wz_resp: str | None = None
-        err_resp: str | None = None
+        def _note_ki(ki: KeyboardInterrupt) -> None:
+            nonlocal synthetic_ki
+            if synthetic_ki is None:
+                synthetic_ki = ki
 
-        if self._acquisition_active:
+        def _run_step_with_ki_retry(fn: Callable[[], Any]) -> Any:
             try:
-                self._interrupt_active_operation()
-            except Exception as exc:
-                self._acquisition_active = False
-                errors.append(f"Active sweep interrupt failed: {exc}")
-                logger.warning("Active sweep interrupt raised unexpected error: %s", exc)
-            else:
-                if self._last_abort_escalated:
-                    steps.append("DCL" if self._last_abort_dcl_succeeded else "DCL_FAILED")
-                    if not self._last_abort_dcl_succeeded:
-                        errors.append("Active sweep interrupt DCL failed")
-                elif self._last_abort_command_ack:
-                    steps.append("AB")
-                else:
-                    errors.append("Active sweep interrupt failed without confirmation")
+                return fn()
+            except KeyboardInterrupt as ki:
+                _note_ki(ki)
+                return fn()
 
         try:
-            self.session.set_deadline_s(self.timeouts.shutdown_s)
-        except Exception as exc:
-            errors.append(f"Failed to set shutdown deadline: {exc}")
-
-        try:
-            self.transport.write(fc.cmd_zero_outputs())
-            steps.append("IN")
-        except Exception as exc:
-            errors.append(f"IN failed: {exc}; attempting Device Clear + CL")
-            try:
-                self.transport.clear()
-                steps.append("DCL")
-                self.transport.write(fc.cmd_zero_outputs())
-                steps.append("IN(retry)")
-            except Exception as retry_exc:
-                errors.append(f"IN retry failed: {retry_exc}")
-
-        try:
-            # Bare CL has no high-voltage restriction (E5260-90010 p. 4-43).
-            self.transport.write(fc.cmd_disable_channels())
-            steps.append("CL")
-        except Exception as exc:
-            errors.append(f"CL failed: {exc}")
-
-        try:
-            # E5260-90010 pp. 2-42 & 4-44: Device Clear / *RST restores auto-calibration ON;
-            # disable it before returning so a connected DUT is never exposed to 30-min cal.
-            self.transport.write(fc.cmd_auto_calibration(False))
-            steps.append("CM 0")
-        except Exception as exc:
-            errors.append(f"CM 0 failed: {exc}")
-
-        inv = self._inventory
-        check_lop = True if inv is None else inv.supports_lop_query
-        check_wz = True if inv is None else inv.supports_wz_query
-        detected_model = inv.model if inv is not None else None
-        if detected_model is None and self.family == InstrumentFamily.E5270B and check_lop:
-            try:
-                raw_idn = self.transport.query(fc.cmd_idn()).strip()
-                steps.append("*IDN?")
-                idn_parts = [p.strip() for p in raw_idn.split(",")]
-                if len(idn_parts) == 4 and idn_parts[0] and idn_parts[1]:
-                    model_candidate = idn_parts[1]
+            with _defer_sigint_during_shutdown() as sigint_state:
+                if not self.session.is_open:
                     if (
-                        "E5270" in model_candidate.upper()
-                        or "E526" in model_candidate.upper()
+                        self._outputs_may_be_energized
+                        or self._session_unconfirmed_shutdown is not None
                     ):
-                        detected_model = model_candidate
+                        was_safe = False
                     else:
-                        errors.append(
-                            f"Shutdown *IDN? {raw_idn!r} does not identify as E5270/E5260 family"
-                        )
-                else:
-                    errors.append(f"Malformed shutdown *IDN? response: {raw_idn!r}")
-            except Exception as exc:
-                errors.append(f"Shutdown *IDN? model identification failed: {exc}")
-
-        expected_lop_slots = expected_slots_for_mainframe(self.family, detected_model or "")
-
-        if check_lop:
-            try:
-                lop_resp = self.transport.query(fc.cmd_query_lop()).strip()
-                steps.append("LOP?")
-                if not lop_resp.startswith("LOP"):
-                    errors.append(f"Unexpected LOP? response {lop_resp!r}")
-                else:
-                    body = lop_resp[3:].strip()
-                    slot_codes = [s.strip() for s in body.split(",")] if body else []
-                    if len(slot_codes) != expected_lop_slots:
-                        errors.append(
-                            f"Incomplete LOP? response {lop_resp!r}: expected "
-                            f"{expected_lop_slots} slot statuses, got {len(slot_codes)}"
-                        )
-                    elif any(not re.fullmatch(r"\d{2}", code) for code in slot_codes):
-                        errors.append(f"Malformed LOP? status code in {lop_resp!r}")
-                    else:
-                        nonzero = [
-                            f"slot{idx + 1}={code}"
-                            for idx, code in enumerate(slot_codes)
-                            if code != "00"
-                        ]
-                        if nonzero:
-                            errors.append(
-                                f"LOP? reports active/faulted modules: {', '.join(nonzero)}"
+                        try:
+                            was_safe = self.safety_latch.state == SafetyState.SAFE
+                        except Exception:
+                            was_safe = False
+                    self._outputs_may_be_energized = False
+                    report = ShutdownReport(
+                        confirmed_safe=was_safe,
+                        reason=reason,
+                        errors=(
+                            ()
+                            if was_safe
+                            else ("Instrument session closed while outputs may be energized",)
+                        ),
+                        abort_escalated_to_device_clear=self._last_abort_escalated,
+                        abort_latency_s=self._last_abort_latency_s,
+                    )
+                    self._session_unconfirmed_shutdown = None if was_safe else report
+                    try:
+                        _run_step_with_ki_retry(
+                            lambda: self.safety_latch.record_shutdown(
+                                report, defer_log=self._deferred_shutdown_logs
                             )
-            except Exception as exc:
-                errors.append(f"LOP? verification failed: {exc}")
+                        )
+                    except Exception as latch_exc:
+                        self._session_unconfirmed_shutdown = replace(
+                            report,
+                            confirmed_safe=False,
+                            errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                        )
+                        raise
+                    except KeyboardInterrupt as ki:
+                        _note_ki(ki)
+                        self._session_unconfirmed_shutdown = replace(
+                            report,
+                            confirmed_safe=False,
+                            errors=tuple(
+                                dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
+                            ),
+                        )
+                else:
+                    steps: list[str] = []
+                    errors: list[str] = []
+                    lop_resp: str | None = None
+                    wz_resp: str | None = None
+                    err_resp: str | None = None
 
-        if check_wz:
-            try:
-                wz_resp = self.transport.query(fc.cmd_query_wz(2.0)).strip()
-                steps.append("WZ?")
-                if wz_resp != "0":
-                    errors.append(f"WZ? reported non-zero voltage state: {wz_resp!r}")
-            except Exception as exc:
-                errors.append(f"WZ? verification failed: {exc}")
+                    if self._acquisition_active:
+                        try:
+                            _run_step_with_ki_retry(self._interrupt_active_operation)
+                        except KeyboardInterrupt as ki:
+                            _note_ki(ki)
+                            self._acquisition_active = False
+                            errors.append(f"Active sweep interrupt interrupted: {ki}")
+                            self._deferred_shutdown_logs.append(
+                                (logging.WARNING, "Active sweep interrupt interrupted: %s", (ki,))
+                            )
+                        except Exception as exc:
+                            self._acquisition_active = False
+                            errors.append(f"Active sweep interrupt failed: {exc}")
+                            self._deferred_shutdown_logs.append(
+                                (
+                                    logging.WARNING,
+                                    "Active sweep interrupt raised unexpected error: %s",
+                                    (exc,),
+                                )
+                            )
+                        else:
+                            if self._last_abort_escalated:
+                                steps.append(
+                                    "DCL" if self._last_abort_dcl_succeeded else "DCL_FAILED"
+                                )
+                                if not self._last_abort_dcl_succeeded:
+                                    errors.append("Active sweep interrupt DCL failed")
+                            elif self._last_abort_command_ack:
+                                steps.append("AB")
+                            else:
+                                errors.append("Active sweep interrupt failed without confirmation")
 
-        try:
-            err_resp = self.transport.query(fc.cmd_query_error(0)).strip()
-            steps.append("ERR?")
-            err_codes = _parse_error_query_response(err_resp, mode=0)
-            nonzero_err = [c for c in err_codes if c not in (0, 227)]
-            if nonzero_err:
-                errors.append(f"Shutdown ERR? nonzero codes: {nonzero_err}")
-        except Exception as exc:
-            errors.append(f"ERR? query failed during shutdown: {exc}")
+                    try:
+                        _run_step_with_ki_retry(
+                            lambda: self.session.set_deadline_s(self.timeouts.shutdown_s)
+                        )
+                    except KeyboardInterrupt as ki:
+                        _note_ki(ki)
+                        errors.append(f"Failed to set shutdown deadline: {ki}")
+                    except Exception as exc:
+                        errors.append(f"Failed to set shutdown deadline: {exc}")
 
-        self._outputs_may_be_energized = False
-        confirmed = (
-            len(errors) == 0
-            and ("CL" in steps)
-            and ("CM 0" in steps)
-            and (not check_lop or lop_resp is not None)
-            and (not check_wz or wz_resp is not None)
-        )
-        report = ShutdownReport(
-            confirmed_safe=confirmed,
-            reason=reason,
-            steps_executed=tuple(steps),
-            lop_response=lop_resp,
-            wz_response=wz_resp,
-            err_response=err_resp,
-            errors=tuple(errors),
-            abort_escalated_to_device_clear=self._last_abort_escalated,
-            abort_latency_s=self._last_abort_latency_s,
-        )
-        self._session_unconfirmed_shutdown = None if confirmed else report
-        try:
-            self.safety_latch.record_shutdown(report)
-        except Exception as latch_exc:
-            self._session_unconfirmed_shutdown = replace(
-                report,
-                confirmed_safe=False,
-                errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                    try:
+                        _run_step_with_ki_retry(lambda: self.transport.write(fc.cmd_zero_outputs()))
+                        steps.append("IN")
+                    except (Exception, KeyboardInterrupt) as exc:
+                        if isinstance(exc, KeyboardInterrupt):
+                            _note_ki(exc)
+                        errors.append(f"IN failed: {exc}; attempting Device Clear + CL")
+                        try:
+                            _run_step_with_ki_retry(self.transport.clear)
+                            steps.append("DCL")
+                            _run_step_with_ki_retry(
+                                lambda: self.transport.write(fc.cmd_zero_outputs())
+                            )
+                            steps.append("IN(retry)")
+                        except (Exception, KeyboardInterrupt) as retry_exc:
+                            if isinstance(retry_exc, KeyboardInterrupt):
+                                _note_ki(retry_exc)
+                            errors.append(f"IN retry failed: {retry_exc}")
+
+                    try:
+                        # Bare CL has no high-voltage restriction (E5260-90010 p. 4-43).
+                        _run_step_with_ki_retry(
+                            lambda: self.transport.write(fc.cmd_disable_channels())
+                        )
+                        steps.append("CL")
+                    except (Exception, KeyboardInterrupt) as exc:
+                        if isinstance(exc, KeyboardInterrupt):
+                            _note_ki(exc)
+                        errors.append(f"CL failed: {exc}")
+
+                    try:
+                        # E5260-90010 pp. 2-42 & 4-44: Device Clear / *RST restores auto-cal ON;
+                        # disable it before returning so a DUT is never exposed to 30-min cal.
+                        _run_step_with_ki_retry(
+                            lambda: self.transport.write(fc.cmd_auto_calibration(False))
+                        )
+                        steps.append("CM 0")
+                    except (Exception, KeyboardInterrupt) as exc:
+                        if isinstance(exc, KeyboardInterrupt):
+                            _note_ki(exc)
+                        errors.append(f"CM 0 failed: {exc}")
+
+                    inv = self._inventory
+                    check_lop = True if inv is None else inv.supports_lop_query
+                    check_wz = True if inv is None else inv.supports_wz_query
+                    detected_model = inv.model if inv is not None else None
+                    if (
+                        detected_model is None
+                        and self.family == InstrumentFamily.E5270B
+                        and check_lop
+                    ):
+                        try:
+                            raw_idn = _run_step_with_ki_retry(
+                                lambda: self.transport.query(fc.cmd_idn()).strip()
+                            )
+                            steps.append("*IDN?")
+                            idn_parts = [p.strip() for p in raw_idn.split(",")]
+                            if len(idn_parts) == 4 and idn_parts[0] and idn_parts[1]:
+                                model_candidate = idn_parts[1]
+                                if (
+                                    "E5270" in model_candidate.upper()
+                                    or "E526" in model_candidate.upper()
+                                ):
+                                    detected_model = model_candidate
+                                else:
+                                    errors.append(
+                                        f"Shutdown *IDN? {raw_idn!r} does not identify as "
+                                        "E5270/E5260 family"
+                                    )
+                            else:
+                                errors.append(f"Malformed shutdown *IDN? response: {raw_idn!r}")
+                        except (Exception, KeyboardInterrupt) as exc:
+                            if isinstance(exc, KeyboardInterrupt):
+                                _note_ki(exc)
+                            errors.append(f"Shutdown *IDN? model identification failed: {exc}")
+
+                    expected_lop_slots = expected_slots_for_mainframe(
+                        self.family, detected_model or ""
+                    )
+
+                    if check_lop:
+                        try:
+                            lop_resp = _run_step_with_ki_retry(
+                                lambda: self.transport.query(fc.cmd_query_lop()).strip()
+                            )
+                            steps.append("LOP?")
+                            if not lop_resp.startswith("LOP"):
+                                errors.append(f"Unexpected LOP? response {lop_resp!r}")
+                            else:
+                                body = lop_resp[3:].strip()
+                                slot_codes = [s.strip() for s in body.split(",")] if body else []
+                                if len(slot_codes) != expected_lop_slots:
+                                    errors.append(
+                                        f"Incomplete LOP? response {lop_resp!r}: expected "
+                                        f"{expected_lop_slots} slot statuses, got {len(slot_codes)}"
+                                    )
+                                elif any(not re.fullmatch(r"\d{2}", code) for code in slot_codes):
+                                    errors.append(f"Malformed LOP? status code in {lop_resp!r}")
+                                else:
+                                    nonzero = [
+                                        f"slot{idx + 1}={code}"
+                                        for idx, code in enumerate(slot_codes)
+                                        if code != "00"
+                                    ]
+                                    if nonzero:
+                                        errors.append(
+                                            "LOP? reports active/faulted modules: "
+                                            f"{', '.join(nonzero)}"
+                                        )
+                        except (Exception, KeyboardInterrupt) as exc:
+                            if isinstance(exc, KeyboardInterrupt):
+                                _note_ki(exc)
+                            errors.append(f"LOP? verification failed: {exc}")
+
+                    if check_wz:
+                        try:
+                            wz_resp = _run_step_with_ki_retry(
+                                lambda: self.transport.query(fc.cmd_query_wz(2.0)).strip()
+                            )
+                            steps.append("WZ?")
+                            if wz_resp != "0":
+                                errors.append(f"WZ? reported non-zero voltage state: {wz_resp!r}")
+                        except (Exception, KeyboardInterrupt) as exc:
+                            if isinstance(exc, KeyboardInterrupt):
+                                _note_ki(exc)
+                            errors.append(f"WZ? verification failed: {exc}")
+
+                    try:
+                        err_resp = _run_step_with_ki_retry(
+                            lambda: self.transport.query(fc.cmd_query_error(0)).strip()
+                        )
+                        steps.append("ERR?")
+                        err_codes = _parse_error_query_response(err_resp, mode=0)
+                        nonzero_err = [c for c in err_codes if c not in (0, 227)]
+                        if nonzero_err:
+                            errors.append(f"Shutdown ERR? nonzero codes: {nonzero_err}")
+                    except (Exception, KeyboardInterrupt) as exc:
+                        if isinstance(exc, KeyboardInterrupt):
+                            _note_ki(exc)
+                        errors.append(f"ERR? query failed during shutdown: {exc}")
+
+                    self._outputs_may_be_energized = False
+                    confirmed = (
+                        len(errors) == 0
+                        and ("CL" in steps)
+                        and ("CM 0" in steps)
+                        and (not check_lop or lop_resp is not None)
+                        and (not check_wz or wz_resp is not None)
+                    )
+                    report = ShutdownReport(
+                        confirmed_safe=confirmed,
+                        reason=reason,
+                        steps_executed=tuple(steps),
+                        lop_response=lop_resp,
+                        wz_response=wz_resp,
+                        err_response=err_resp,
+                        errors=tuple(errors),
+                        abort_escalated_to_device_clear=self._last_abort_escalated,
+                        abort_latency_s=self._last_abort_latency_s,
+                    )
+                    self._session_unconfirmed_shutdown = None if confirmed else report
+                    try:
+                        _run_step_with_ki_retry(
+                            lambda: self.safety_latch.record_shutdown(
+                                report, defer_log=self._deferred_shutdown_logs
+                            )
+                        )
+                    except Exception as latch_exc:
+                        self._session_unconfirmed_shutdown = replace(
+                            report,
+                            confirmed_safe=False,
+                            errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                        )
+                        raise
+                    except KeyboardInterrupt as ki:
+                        _note_ki(ki)
+                        self._session_unconfirmed_shutdown = replace(
+                            report,
+                            confirmed_safe=False,
+                            errors=tuple(
+                                dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
+                            ),
+                        )
+
+            if synthetic_ki is not None:
+                self._last_shutdown_interrupted = synthetic_ki
+            elif sigint_state.received:
+                self._last_shutdown_interrupted = KeyboardInterrupt(
+                    "SIGINT received during verified_safe_shutdown; electrical disconnect completed"
+                )
+        finally:
+            if flush_logs:
+                self._flush_deferred_logs()
+
+        assert report is not None
+        if (
+            reraise_interrupt
+            and not sigint_state.nested
+            and self._last_shutdown_interrupted is not None
+        ):
+            inter_exc = self._last_shutdown_interrupted
+            attach_exception_note(
+                inter_exc,
+                "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
+                f"confirmed_safe={report.confirmed_safe}",
             )
-            raise
+            try:
+                setattr(inter_exc, "shutdown_report", report)
+            except Exception:
+                pass
+            raise inter_exc
         return report
 
     def __enter__(self) -> SMUInstrumentBackend:
@@ -1281,102 +1485,188 @@ class SMUInstrumentBackend(ABC):
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         active_exc: BaseException | None = exc_val
+        exit_logs: list[tuple[int, str, tuple[Any, ...]]] = []
+        exit_sigint_received = False
+        exit_synthetic_ki: KeyboardInterrupt | None = None
+        close_errors: tuple[str, ...] = ()
+
         try:
-            try:
-                need_shutdown = (
-                    self._outputs_may_be_energized
-                    or (self._session_unconfirmed_shutdown is not None)
-                )
-                latch_read_exc: Exception | None = None
-                if not need_shutdown:
-                    try:
-                        need_shutdown = self.safety_latch.snapshot().state == SafetyState.ENERGIZED
-                    except Exception as exc:
-                        latch_read_exc = exc
-                        need_shutdown = self.session.is_open
-                if need_shutdown:
-                    sd_reason = (
-                        "context manager exit" if latch_read_exc is None else "latch_read_error"
+            with _defer_sigint_during_shutdown() as exit_sigint:
+                try:
+                    need_shutdown = (
+                        self._outputs_may_be_energized
+                        or (self._session_unconfirmed_shutdown is not None)
                     )
-                    try:
-                        report = self.verified_safe_shutdown(sd_reason)
-                    except Exception as sd_exc:
-                        if exc_type is None:
-                            raise
-                        logger.exception("Verified safe shutdown failed during __exit__")
-                        if exc_val is not None:
-                            attach_exception_note(
-                                exc_val,
-                                f"Safe shutdown raised during context exit: {sd_exc}",
+                    latch_read_exc: Exception | None = None
+                    if not need_shutdown:
+                        try:
+                            need_shutdown = (
+                                self.safety_latch.snapshot().state == SafetyState.ENERGIZED
                             )
-                            try:
-                                setattr(exc_val, "shutdown_error", sd_exc)
-                            except Exception:
-                                pass
-                        return
-                    if not report.confirmed_safe:
-                        detail = "; ".join(report.errors) or report.reason
-                        msg = (
-                            "Hardware safe shutdown could not be verified on context exit: "
-                            f"{detail}"
+                        except KeyboardInterrupt as ki:
+                            exit_synthetic_ki = ki
+                            need_shutdown = self.session.is_open
+                        except Exception as exc:
+                            latch_read_exc = exc
+                            need_shutdown = self.session.is_open
+                    if need_shutdown:
+                        sd_reason = (
+                            "context manager exit"
+                            if latch_read_exc is None
+                            else "latch_read_error"
                         )
-                        if exc_type is None:
-                            if latch_read_exc is not None:
-                                raise ShutdownError(
-                                    msg, shutdown_report=report
-                                ) from latch_read_exc
-                            raise ShutdownError(msg, shutdown_report=report)
-                        logger.critical(msg)
-                        if exc_val is not None:
-                            attach_exception_note(exc_val, msg)
-                            try:
-                                setattr(exc_val, "shutdown_report", report)
-                            except Exception:
-                                pass
-                        return
-                    if latch_read_exc is not None:
+                        try:
+                            with self._deferred_shutdown_scope():
+                                report = self.verified_safe_shutdown(sd_reason)
+                        except Exception as sd_exc:
+                            if exc_type is None:
+                                raise
+                            exit_logs.append(
+                                (
+                                    logging.ERROR,
+                                    "Verified safe shutdown failed during __exit__: %s",
+                                    (sd_exc,),
+                                )
+                            )
+                            if exc_val is not None:
+                                attach_exception_note(
+                                    exc_val,
+                                    f"Safe shutdown raised during context exit: {sd_exc}",
+                                )
+                                try:
+                                    setattr(exc_val, "shutdown_error", sd_exc)
+                                except Exception:
+                                    pass
+                            return
+                        if (
+                            self._last_shutdown_interrupted is not None
+                            and exit_synthetic_ki is None
+                        ):
+                            if isinstance(self._last_shutdown_interrupted, KeyboardInterrupt):
+                                exit_synthetic_ki = self._last_shutdown_interrupted
+                        if not report.confirmed_safe:
+                            detail = "; ".join(report.errors) or report.reason
+                            msg = (
+                                "Hardware safe shutdown could not be verified on context exit: "
+                                f"{detail}"
+                            )
+                            if exc_type is None:
+                                if latch_read_exc is not None:
+                                    raise ShutdownError(
+                                        msg, shutdown_report=report
+                                    ) from latch_read_exc
+                                raise ShutdownError(msg, shutdown_report=report)
+                            exit_logs.append((logging.CRITICAL, "%s", (msg,)))
+                            if exc_val is not None:
+                                attach_exception_note(exc_val, msg)
+                                try:
+                                    setattr(exc_val, "shutdown_report", report)
+                                except Exception:
+                                    pass
+                            return
+                        if latch_read_exc is not None:
+                            if exc_type is None:
+                                raise latch_read_exc
+                            exit_logs.append(
+                                (
+                                    logging.CRITICAL,
+                                    "Safety latch read failed during __exit__: %s",
+                                    (latch_read_exc,),
+                                )
+                            )
+                            if exc_val is not None:
+                                attach_exception_note(
+                                    exc_val,
+                                    "Safety latch read failed during context exit: "
+                                    f"{latch_read_exc}",
+                                )
+                    elif latch_read_exc is not None:
                         if exc_type is None:
                             raise latch_read_exc
-                        logger.critical(
-                            "Safety latch read failed during __exit__: %s", latch_read_exc
+                        exit_logs.append(
+                            (
+                                logging.WARNING,
+                                "Safety latch read failed during __exit__: %s",
+                                (latch_read_exc,),
+                            )
                         )
                         if exc_val is not None:
                             attach_exception_note(
                                 exc_val,
                                 f"Safety latch read failed during context exit: {latch_read_exc}",
                             )
-                elif latch_read_exc is not None:
-                    if exc_type is None:
-                        raise latch_read_exc
-                    logger.warning("Safety latch read failed during __exit__: %s", latch_read_exc)
-                    if exc_val is not None:
-                        attach_exception_note(
-                            exc_val,
-                            f"Safety latch read failed during context exit: {latch_read_exc}",
-                        )
-            except BaseException as exit_exc:
-                active_exc = exit_exc
-                raise
+                except BaseException as exit_exc:
+                    active_exc = exit_exc
+                    raise
+                finally:
+                    try:
+                        close_errors = tuple(self.close())
+                    except KeyboardInterrupt as ki:
+                        if exit_synthetic_ki is None:
+                            exit_synthetic_ki = ki
+                        close_errors = tuple(self.close())
+            exit_sigint_received = exit_sigint.received
         finally:
-            close_errors = tuple(self.close())
-            if close_errors:
-                if active_exc is not None:
+            self._flush_deferred_logs()
+            for level, msg, args in exit_logs:
+                try:
+                    logger.log(level, msg, *args)
+                except Exception:
+                    pass
+
+        interrupted = exit_sigint_received or exit_synthetic_ki is not None or (
+            self._last_shutdown_interrupted is not None
+        )
+        if close_errors:
+            if active_exc is not None:
+                attach_exception_note(
+                    active_exc,
+                    "VISA session release failed during context exit: "
+                    + "; ".join(close_errors),
+                )
+                try:
+                    setattr(active_exc, "close_errors", close_errors)
+                except Exception:
+                    pass
+                if interrupted:
                     attach_exception_note(
                         active_exc,
-                        "VISA session release failed during context exit: "
-                        + "; ".join(close_errors),
+                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown",
                     )
-                    try:
-                        setattr(active_exc, "close_errors", close_errors)
-                    except Exception:
-                        pass
-                else:
-                    err = TransportError(
-                        "Hardware safe shutdown verified, but releasing the VISA resource failed: "
-                        + "; ".join(close_errors)
+            elif interrupted:
+                inter_exc: BaseException = exit_synthetic_ki or KeyboardInterrupt(
+                    "SIGINT received during context exit safe shutdown; "
+                    "electrical disconnect completed"
+                )
+                attach_exception_note(
+                    inter_exc,
+                    "VISA session release failed during context exit: "
+                    + "; ".join(close_errors),
+                )
+                raise inter_exc
+            else:
+                err = TransportError(
+                    "Hardware safe shutdown verified, but releasing the VISA resource failed: "
+                    + "; ".join(close_errors)
+                )
+                try:
+                    setattr(err, "close_errors", close_errors)
+                except Exception:
+                    pass
+                raise err
+        elif interrupted:
+            if active_exc is not None:
+                attach_exception_note(
+                    active_exc,
+                    "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
+                    "electrical disconnect completed",
+                )
+            else:
+                raise (
+                    exit_synthetic_ki
+                    or self._last_shutdown_interrupted
+                    or KeyboardInterrupt(
+                        "SIGINT received during context exit safe shutdown; "
+                        "electrical disconnect completed"
                     )
-                    try:
-                        setattr(err, "close_errors", close_errors)
-                    except Exception:
-                        pass
-                    raise err
+                )

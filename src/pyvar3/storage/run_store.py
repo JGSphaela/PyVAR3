@@ -22,18 +22,34 @@ import pandas as pd
 
 import pyvar3
 from pyvar3.exceptions import StorageError
-from pyvar3.experiment.compiler import CompiledExperimentPlan
+from pyvar3.experiment.compiler import (
+    _ADC_INTEGRATION_MODE_NAMES,
+    _DEFAULT_UNSPECIFIED_ICOMP_A,
+    CompiledExperimentPlan,
+    _describe_current_range,
+    _describe_voltage_range,
+)
 from pyvar3.experiment.plan import (
     ExperimentPlan,
     InnerSweepAxis,
     OuterVoltageAxis,
     TerminalMapping,
 )
+from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
+    ASU_ELIGIBLE_MODULE_TYPES,
+    FAMILY_COMPATIBLE_MODULE_TYPES,
+    VOLTAGE_RANGE_FULLSCALE_V,
+    ADCType,
     InstrumentFamily,
     MainframeInventory,
+    SMUModuleType,
+    SMUSlotCapability,
     SweepMode,
+    build_slot_capability,
     expected_slots_for_mainframe,
+    parse_unt_inventory,
+    validate_slot_footprints,
 )
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
@@ -634,6 +650,31 @@ def _build_recovery_spec(
             f"requested_plan.inner_sweep.role {inner_role!r} is missing from terminals"
         )
     source_channel = role_to_slot.get(inner_role) if fmt_mode == 1 else None
+    source_module_type: SMUModuleType | None = None
+    if source_channel is not None:
+        inv_raw = manifest.get("inventory")
+        if isinstance(inv_raw, dict) and isinstance(inv_raw.get("slots"), dict):
+            inv_slots_map = inv_raw["slots"]
+            slot_entry = inv_slots_map.get(str(source_channel))
+            if slot_entry is None:
+                slot_entry = inv_slots_map.get(source_channel)
+            if isinstance(slot_entry, dict) and isinstance(slot_entry.get("module_type"), str):
+                try:
+                    source_module_type = SMUModuleType(slot_entry["module_type"])
+                except ValueError:
+                    source_module_type = None
+        if source_module_type is None and isinstance(eff_plan.get("channels"), list):
+            for ch_entry in eff_plan["channels"]:
+                if (
+                    isinstance(ch_entry, dict)
+                    and ch_entry.get("slot") == source_channel
+                    and isinstance(ch_entry.get("module_type"), str)
+                ):
+                    try:
+                        source_module_type = SMUModuleType(ch_entry["module_type"])
+                    except ValueError:
+                        source_module_type = None
+                    break
     schema = ExpectedSweepSchema(
         fmt=fmt,
         fmt_mode=fmt_mode,
@@ -647,6 +688,7 @@ def _build_recovery_spec(
         expected_source_values=inner_grid,
         source_value_tolerance=None,
         source_range_code=src_rng,
+        source_module_type=source_module_type,
     )
     fallback_curves = _build_fallback_curves(req_plan)
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
@@ -667,6 +709,13 @@ def _validate_manifest_metadata(
     rid = manifest.get("run_id")
     if not isinstance(rid, str) or not rid.strip():
         errors.append(f"manifest.json invalid run_id: {rid!r}")
+
+    expected_units = {"voltage": "V", "current": "A", "power": "W", "time": "s"}
+    if manifest.get("units") != expected_units:
+        errors.append(
+            f"manifest.json units ({manifest.get('units')!r}) must equal canonical SI mapping "
+            f"{expected_units!r}"
+        )
 
     req_plan = manifest.get("requested_plan")
     req_name: str | None = None
@@ -746,6 +795,7 @@ def _validate_manifest_metadata(
     inv = manifest.get("inventory")
     inv_family: InstrumentFamily | None = None
     inv_slots: dict[Any, Any] | None = None
+    parsed_slot_caps: dict[int, SMUSlotCapability] = {}
     if not isinstance(inv, dict):
         errors.append("manifest.json missing inventory object")
     else:
@@ -762,13 +812,191 @@ def _validate_manifest_metadata(
                 f"manifest.json inventory family {inv_family.value} disagrees with "
                 f"requested_plan {req_family.value}"
             )
-        if not isinstance(inv.get("model"), str):
-            errors.append(f"manifest.json inventory.model invalid: {inv.get('model')!r}")
+        inv_model = inv.get("model")
+        inv_model_str = ""
+        if not isinstance(inv_model, str) or not inv_model.strip():
+            errors.append(f"manifest.json inventory.model invalid: {inv_model!r}")
+        else:
+            inv_model_str = inv_model.strip()
+            if inv_family == InstrumentFamily.E5270B and (
+                "E5270" not in inv_model_str.upper() and "E526" not in inv_model_str.upper()
+            ):
+                errors.append(
+                    f"manifest.json inventory.model {inv_model!r} is incompatible with E5270B"
+                )
+            elif inv_family == InstrumentFamily.B1500 and "B150" not in inv_model_str.upper():
+                errors.append(
+                    f"manifest.json inventory.model {inv_model!r} is incompatible with B1500"
+                )
+
+        inv_fw = inv.get("firmware")
+        if "firmware" in inv and not isinstance(inv_fw, str):
+            errors.append(f"manifest.json inventory.firmware invalid: {inv_fw!r}")
+        for bfield in ("verified_via_discovery", "supports_lop_query", "supports_wz_query"):
+            if bfield in inv and not isinstance(inv[bfield], bool):
+                errors.append(f"manifest.json inventory.{bfield} must be a bool")
+
+        raw_idn = inv.get("raw_idn")
+        if "raw_idn" in inv and not isinstance(raw_idn, str):
+            errors.append("manifest.json inventory.raw_idn must be a string")
+        elif isinstance(raw_idn, str) and raw_idn.strip():
+            idn_parts = [p.strip() for p in raw_idn.strip().split(",")]
+            if len(idn_parts) != 4 or not idn_parts[0] or not idn_parts[1]:
+                errors.append(f"manifest.json inventory.raw_idn is malformed: {raw_idn!r}")
+            else:
+                if inv_model_str and idn_parts[1].upper() != inv_model_str.upper():
+                    errors.append(
+                        f"manifest.json inventory.model ({inv_model!r}) disagrees with "
+                        f"inventory.raw_idn ({idn_parts[1]!r})"
+                    )
+                if isinstance(inv_fw, str) and idn_parts[3] != inv_fw:
+                    errors.append(
+                        f"manifest.json inventory.firmware ({inv_fw!r}) disagrees with "
+                        f"inventory.raw_idn ({idn_parts[3]!r})"
+                    )
+                if inv_family == InstrumentFamily.E5270B and (
+                    "E5270" not in idn_parts[1].upper()
+                    and "E526" not in idn_parts[1].upper()
+                ):
+                    errors.append(
+                        f"manifest.json inventory.raw_idn {raw_idn!r} is incompatible with E5270B"
+                    )
+                elif inv_family == InstrumentFamily.B1500 and "B150" not in idn_parts[1].upper():
+                    errors.append(
+                        f"manifest.json inventory.raw_idn {raw_idn!r} is incompatible with B1500"
+                    )
+
         raw_inv_slots = inv.get("slots")
         if not isinstance(raw_inv_slots, dict) or not raw_inv_slots:
             errors.append("manifest.json inventory.slots must be a non-empty object")
         else:
             inv_slots = raw_inv_slots
+            if inv_family is not None:
+                max_inv_slots = expected_slots_for_mainframe(inv_family, inv_model_str)
+                compatible_mods = FAMILY_COMPATIBLE_MODULE_TYPES[inv_family]
+                slot_schema_bad = False
+                for skey, sitem in raw_inv_slots.items():
+                    try:
+                        if isinstance(skey, bool):
+                            raise ValueError("bool key")
+                        snum = int(skey)
+                    except (TypeError, ValueError):
+                        errors.append(f"manifest.json inventory.slots invalid key {skey!r}")
+                        slot_schema_bad = True
+                        continue
+                    if not (1 <= snum <= max_inv_slots):
+                        errors.append(
+                            f"manifest.json inventory slot {snum} outside {inv_family.value} "
+                            f"frame range 1..{max_inv_slots}"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    if not isinstance(sitem, dict):
+                        errors.append(
+                            f"manifest.json inventory.slots[{skey!r}] must be an object"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    if sitem.get("slot") != snum or isinstance(sitem.get("slot"), bool):
+                        errors.append(
+                            f"manifest.json inventory.slots[{skey!r}].slot "
+                            f"({sitem.get('slot')!r}) does not match slot key {snum}"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    raw_mod = sitem.get("module_type")
+                    try:
+                        mod_type = SMUModuleType(str(raw_mod))
+                    except ValueError:
+                        errors.append(
+                            f"manifest.json inventory slot {snum} invalid module_type: {raw_mod!r}"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    if mod_type not in compatible_mods:
+                        errors.append(
+                            f"manifest.json inventory slot {snum} module {mod_type.value} "
+                            f"incompatible with {inv_family.value}"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    has_asu = sitem.get("has_verified_asu", False)
+                    if not isinstance(has_asu, bool):
+                        errors.append(
+                            f"manifest.json inventory slot {snum} invalid has_verified_asu: "
+                            f"{has_asu!r}"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    if has_asu and mod_type not in ASU_ELIGIBLE_MODULE_TYPES:
+                        errors.append(
+                            f"manifest.json inventory slot {snum} ({mod_type.value}) "
+                            "cannot have ASU"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    try:
+                        cap = build_slot_capability(
+                            snum,
+                            mod_type,
+                            revision=str(sitem.get("revision", "")),
+                            has_verified_asu=has_asu,
+                        )
+                    except Exception as exc:
+                        errors.append(f"manifest.json inventory slot {snum} invalid: {exc}")
+                        slot_schema_bad = True
+                        continue
+                    if "slot_span" in sitem and (
+                        isinstance(sitem["slot_span"], bool)
+                        or sitem["slot_span"] != cap.slot_span
+                    ):
+                        errors.append(
+                            f"manifest.json inventory slot {snum} slot_span "
+                            f"({sitem['slot_span']!r}) disagrees with {mod_type.value} "
+                            f"({cap.slot_span})"
+                        )
+                        slot_schema_bad = True
+                        continue
+                    parsed_slot_caps[snum] = cap
+
+                if not slot_schema_bad and parsed_slot_caps:
+                    try:
+                        validate_slot_footprints(
+                            parsed_slot_caps,
+                            family=inv_family,
+                            max_slots=max_inv_slots,
+                        )
+                    except ValueError as exc:
+                        errors.append(f"manifest.json inventory slot footprint invalid: {exc}")
+
+                raw_unt = inv.get("raw_unt")
+                if "raw_unt" in inv and not isinstance(raw_unt, str):
+                    errors.append("manifest.json inventory.raw_unt must be a string")
+                elif isinstance(raw_unt, str) and raw_unt.strip():
+                    unt_parts = [p for p in raw_unt.strip().split(";")]
+                    unt_mode = 0 if len(unt_parts) == max_inv_slots else 1
+                    try:
+                        parsed_unt = parse_unt_inventory(
+                            raw_unt,
+                            mode=unt_mode,
+                            expected_slots=max_inv_slots,
+                            family=inv_family,
+                        )
+                    except ValueError as exc:
+                        errors.append(f"manifest.json inventory.raw_unt is malformed: {exc}")
+                    else:
+                        unt_mods = {
+                            s: c.module_type.value
+                            for s, c in parsed_unt.supported_slots.items()
+                        }
+                        inv_mods = {
+                            s: c.module_type.value for s, c in parsed_slot_caps.items()
+                        }
+                        if unt_mods != inv_mods:
+                            errors.append(
+                                f"manifest.json inventory.slots ({inv_mods!r}) disagrees with "
+                                f"inventory.raw_unt ({unt_mods!r})"
+                            )
 
     eff_plan = manifest.get("effective_plan")
     if not isinstance(eff_plan, dict):
@@ -905,6 +1133,315 @@ def _validate_manifest_metadata(
                         f"manifest.json effective_plan.total_points ({eff_tp!r}) disagrees "
                         f"with requested_plan total points ({exp_tp})"
                     )
+
+                # Cross-check channel provenance, simultaneous-meas eligibility, & preview cmds.
+                req_terms_raw = req_plan["terminals"]
+                req_inner_raw = req_plan.get("inner_sweep") or {}
+                req_inner_role = (
+                    str(req_inner_raw.get("role", "")).strip()
+                    if isinstance(req_inner_raw, dict)
+                    else ""
+                )
+                req_outer_map: dict[str, dict[str, Any]] = {}
+                for ax in req_plan.get("outer_axes") or []:
+                    if isinstance(ax, dict) and isinstance(ax.get("role"), str):
+                        req_outer_map[ax["role"].strip()] = ax
+                req_const_map: dict[str, dict[str, Any]] = {}
+                for cb in req_plan.get("constant_biases") or []:
+                    if isinstance(cb, dict) and isinstance(cb.get("role"), str):
+                        req_const_map[cb["role"].strip()] = cb
+
+                prot_raw = req_plan.get("protection")
+                req_explicit_comp = (
+                    prot_raw.get("require_explicit_compliance", True)
+                    if isinstance(prot_raw, dict)
+                    else True
+                )
+                acq_raw = req_plan.get("acquisition")
+                acq_dict = acq_raw if isinstance(acq_raw, dict) else {}
+                adc_mode_val = acq_dict.get("adc_mode", 0)
+                adc_n_val = acq_dict.get("adc_n", 1)
+                auto_zero_val = acq_dict.get("auto_zero", False)
+                used_adcs: set[int] = set()
+                for t_raw in req_terms_raw:
+                    if t_raw.get("measure_current", True) or t_raw.get("measure_voltage", False):
+                        a_raw = t_raw.get("adc_type", int(ADCType.HSADC))
+                        if not isinstance(a_raw, bool) and isinstance(a_raw, int):
+                            used_adcs.add(a_raw)
+                hsadc_pair = (
+                    (adc_mode_val, adc_n_val) if int(ADCType.HSADC) in used_adcs else (0, 1)
+                )
+                hradc_pair = (
+                    (adc_mode_val, adc_n_val) if int(ADCType.HRADC) in used_adcs else (0, 6)
+                )
+
+                eff_channels = eff_plan.get("channels")
+                if not isinstance(eff_channels, list) or len(eff_channels) != len(req_terms_raw):
+                    errors.append(
+                        "manifest.json effective_plan.channels must match requested_plan "
+                        f"terminals count ({len(req_terms_raw)})"
+                    )
+                else:
+                    for c_idx, (ch_obj, t_raw) in enumerate(zip(eff_channels, req_terms_raw)):
+                        if not isinstance(ch_obj, dict):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] must be an object"
+                            )
+                            continue
+                        t_role = str(t_raw["role"]).strip()
+                        t_slot = t_raw["slot"]
+                        if ch_obj.get("role") != t_role or ch_obj.get("slot") != t_slot:
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] "
+                                f"({ch_obj.get('role')!r}, slot={ch_obj.get('slot')!r}) "
+                                f"disagrees with terminal ({t_role!r}, slot={t_slot})"
+                            )
+                            continue
+                        if t_slot in parsed_slot_caps:
+                            exp_mod = parsed_slot_caps[t_slot].module_type.value
+                            if ch_obj.get("module_type") != exp_mod:
+                                errors.append(
+                                    f"manifest.json effective_plan.channels[{c_idx}].module_type "
+                                    f"({ch_obj.get('module_type')!r}) disagrees with inventory "
+                                    f"({exp_mod!r})"
+                                )
+                        t_meas_i = t_raw.get("measure_current", True)
+                        t_meas_v = t_raw.get("measure_voltage", False)
+                        exp_qty = "V" if t_meas_v else ("I" if t_meas_i else "NONE")
+                        exp_cmm = 2 if t_meas_v else 1
+                        if (
+                            ch_obj.get("measure_quantity") != exp_qty
+                            or ch_obj.get("cmm_mode") != exp_cmm
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] measurement "
+                                f"mode disagrees with terminal {t_role!r}"
+                            )
+                        exp_i_code = t_raw.get("current_range_code", 0)
+                        exp_v_code = t_raw.get("voltage_range_code", 0)
+                        if (
+                            not isinstance(exp_i_code, bool)
+                            and isinstance(exp_i_code, int)
+                            and ch_obj.get("programmed_current_range")
+                            != (_describe_current_range(exp_i_code) if t_meas_i else None)
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] "
+                                "programmed_current_range disagrees with terminal"
+                            )
+                        if (
+                            not isinstance(exp_v_code, bool)
+                            and isinstance(exp_v_code, int)
+                            and ch_obj.get("programmed_voltage_range")
+                            != (_describe_voltage_range(exp_v_code) if t_meas_v else None)
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] "
+                                "programmed_voltage_range disagrees with terminal"
+                            )
+                        exp_act_i = "unknown" if t_meas_i else None
+                        exp_act_v = "unknown" if t_meas_v else None
+                        if (
+                            "actual_current_range" in ch_obj
+                            and ch_obj.get("actual_current_range") != exp_act_i
+                        ) or (
+                            "actual_voltage_range" in ch_obj
+                            and ch_obj.get("actual_voltage_range") != exp_act_v
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] "
+                                "actual range field disagrees with terminal"
+                            )
+
+                        if t_role == req_inner_role:
+                            exp_axis_kind = "inner_sweep"
+                            exp_src_rng = req_inner_raw.get("source_range_code", 0)
+                            raw_comp = req_inner_raw.get("current_compliance_a")
+                            exp_pcomp = req_inner_raw.get("power_compliance_w")
+                        elif t_role in req_outer_map:
+                            exp_axis_kind = "outer_axis"
+                            ax_obj = req_outer_map[t_role]
+                            exp_src_rng = ax_obj.get("source_range_code", 0)
+                            raw_comp = ax_obj.get("current_compliance_a")
+                            exp_pcomp = None
+                        else:
+                            exp_axis_kind = "constant_bias"
+                            cb_obj = req_const_map.get(t_role)
+                            exp_src_rng = cb_obj.get("source_range_code", 0) if cb_obj else 0
+                            raw_comp = cb_obj.get("current_compliance_a") if cb_obj else None
+                            exp_pcomp = None
+
+                        if ch_obj.get("axis_kind") != exp_axis_kind:
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}].axis_kind "
+                                f"({ch_obj.get('axis_kind')!r}) disagrees with {exp_axis_kind!r}"
+                            )
+                        if (
+                            not isinstance(exp_src_rng, bool)
+                            and isinstance(exp_src_rng, int)
+                        ):
+                            exp_mode = "AUTO" if exp_src_rng == 0 else "LIMITED_AUTO"
+                            exp_floor = (
+                                None
+                                if exp_src_rng == 0
+                                else VOLTAGE_RANGE_FULLSCALE_V.get(exp_src_rng)
+                            )
+                            if (
+                                ch_obj.get("source_range_code") != exp_src_rng
+                                or ch_obj.get("source_range_mode") != exp_mode
+                                or ch_obj.get("source_range_floor_v") != exp_floor
+                            ):
+                                errors.append(
+                                    f"manifest.json effective_plan.channels[{c_idx}] source range "
+                                    f"disagrees with requested_plan"
+                                )
+
+                        exp_comp = (
+                            raw_comp
+                            if raw_comp is not None
+                            else (
+                                _DEFAULT_UNSPECIFIED_ICOMP_A
+                                if req_explicit_comp is False
+                                else None
+                            )
+                        )
+                        actual_comp = ch_obj.get("source_compliance_a")
+                        if (
+                            exp_comp is None
+                            or isinstance(actual_comp, bool)
+                            or not isinstance(actual_comp, (int, float))
+                            or not math.isfinite(float(actual_comp))
+                            or not math.isclose(
+                                float(actual_comp),
+                                float(exp_comp),
+                                rel_tol=1e-9,
+                                abs_tol=1e-15,
+                            )
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}]."
+                                f"source_compliance_a ({actual_comp!r}) disagrees with "
+                                f"requested_plan ({exp_comp!r})"
+                            )
+
+                        actual_pcomp = ch_obj.get("power_compliance_w")
+                        if exp_pcomp is None:
+                            if actual_pcomp is not None:
+                                errors.append(
+                                    f"manifest.json effective_plan.channels[{c_idx}]."
+                                    f"power_compliance_w ({actual_pcomp!r}) expected None"
+                                )
+                        elif (
+                            isinstance(actual_pcomp, bool)
+                            or not isinstance(actual_pcomp, (int, float))
+                            or not math.isfinite(float(actual_pcomp))
+                            or not math.isclose(
+                                float(actual_pcomp),
+                                float(exp_pcomp),
+                                rel_tol=1e-9,
+                                abs_tol=1e-15,
+                            )
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}]."
+                                f"power_compliance_w ({actual_pcomp!r}) disagrees with "
+                                f"requested_plan ({exp_pcomp!r})"
+                            )
+
+                        t_adc_raw = t_raw.get("adc_type", int(ADCType.HSADC))
+                        try:
+                            t_adc = ADCType(t_adc_raw)
+                        except ValueError:
+                            t_adc = ADCType.HSADC
+                        exp_adc_pair = hsadc_pair if t_adc == ADCType.HSADC else hradc_pair
+                        if (
+                            ch_obj.get("adc_type") != t_adc.name
+                            or ch_obj.get("adc_type_code") != int(t_adc)
+                            or ch_obj.get("adc_integration_mode") != exp_adc_pair[0]
+                            or ch_obj.get("adc_integration_mode_name")
+                            != _ADC_INTEGRATION_MODE_NAMES.get(
+                                exp_adc_pair[0], str(exp_adc_pair[0])
+                            )
+                            or ch_obj.get("adc_integration_n") != exp_adc_pair[1]
+                            or ch_obj.get("auto_zero") != auto_zero_val
+                            or ch_obj.get("filter_enabled") != t_raw.get("filter_enabled", False)
+                        ):
+                            errors.append(
+                                f"manifest.json effective_plan.channels[{c_idx}] ADC/filter "
+                                f"provenance disagrees with requested_plan"
+                            )
+
+                exp_sim_ok = all(
+                    t.get("adc_type", int(ADCType.HSADC)) == int(ADCType.HSADC)
+                    and (
+                        t.get("voltage_range_code", 0)
+                        if t.get("measure_voltage", False)
+                        else t.get("current_range_code", 0)
+                    )
+                    < 0
+                    for t in req_terms_raw
+                    if t.get("measure_current", True) or t.get("measure_voltage", False)
+                )
+                if "simultaneous_measurement_eligible" in eff_plan and (
+                    not isinstance(eff_plan["simultaneous_measurement_eligible"], bool)
+                    or eff_plan["simultaneous_measurement_eligible"] != exp_sim_ok
+                ):
+                    errors.append(
+                        "manifest.json effective_plan.simultaneous_measurement_eligible "
+                        f"({eff_plan.get('simultaneous_measurement_eligible')!r}) disagrees "
+                        f"with requested_plan ({exp_sim_ok})"
+                    )
+
+                if "preview_commands" in eff_plan:
+                    preview_raw = eff_plan["preview_commands"]
+                    if not isinstance(preview_raw, list) or any(
+                        not isinstance(c, str) for c in preview_raw
+                    ):
+                        errors.append(
+                            "manifest.json effective_plan.preview_commands must be a list "
+                            "of strings"
+                        )
+                    elif (
+                        not isinstance(eff_fmt, bool)
+                        and isinstance(eff_fmt, int)
+                        and not isinstance(eff_fmt_mode, bool)
+                        and isinstance(eff_fmt_mode, int)
+                        and eff_family is not None
+                        and req_inner_role in req_rts
+                    ):
+                        exp_fmt_cmd = fc.cmd_output_format(eff_fmt, eff_fmt_mode)
+                        if exp_fmt_cmd not in preview_raw:
+                            errors.append(
+                                "manifest.json effective_plan.preview_commands missing "
+                                f"{exp_fmt_cmd!r}"
+                            )
+                        inner_comp = req_inner_raw.get("current_compliance_a")
+                        if inner_comp is None and req_explicit_comp is False:
+                            inner_comp = _DEFAULT_UNSPECIFIED_ICOMP_A
+                        if (
+                            inner_comp is not None
+                            and not isinstance(inner_comp, bool)
+                            and isinstance(inner_comp, (int, float))
+                        ):
+                            try:
+                                exp_wv_cmd = fc.cmd_voltage_sweep(
+                                    channel=req_rts[req_inner_role],
+                                    mode=req_inner_raw.get("mode", int(SweepMode.LINEAR_SINGLE)),
+                                    v_range=req_inner_raw.get("source_range_code", 0),
+                                    start=req_inner_raw.get("start_v"),
+                                    stop=req_inner_raw.get("stop_v"),
+                                    step=req_inner_raw.get("steps"),
+                                    icomp=inner_comp,
+                                    pcomp=req_inner_raw.get("power_compliance_w"),
+                                    family=eff_family,
+                                )
+                            except Exception:
+                                exp_wv_cmd = None
+                            if exp_wv_cmd is not None and exp_wv_cmd not in preview_raw:
+                                errors.append(
+                                    "manifest.json effective_plan.preview_commands disagrees with "
+                                    f"requested_plan inner sweep ({exp_wv_cmd!r})"
+                                )
 
     return errors
 
@@ -1318,9 +1855,11 @@ class RunStore:
         self._completed_chunks: int = 0
         self._incomplete_chunks: int = 0
         self._last_chunk_id: int | None = None
-        self._csv_columns: list[str] | None = None
+        self._csv_columns: list[str] = []
+        self._csv_columns_set: bool = False
         self._csv_header_written: bool = False
         self._finalized: bool = False
+        self._manifest_sha256: str | None = None
 
     @classmethod
     def create_run(
@@ -1369,7 +1908,9 @@ class RunStore:
             "effective_plan": compiled.to_dict(),
             "inventory": inventory.to_dict(),
         }
-        _atomic_write_text(store.manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
+        manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
+        store._manifest_sha256 = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+        _atomic_write_text(store.manifest_path, manifest_text)
         store._write_status(state="RUNNING", shutdown_report=None, error=None)
         return store
 
@@ -1389,6 +1930,7 @@ class RunStore:
             "completed_chunks": self._completed_chunks,
             "incomplete_chunks": self._incomplete_chunks,
             "last_chunk_id": self._last_chunk_id,
+            "manifest_sha256": self._manifest_sha256,
             "error": error,
             "close_errors": list(close_errors),
             "shutdown_report": shutdown_report.to_dict() if shutdown_report else None,
@@ -1404,8 +1946,9 @@ class RunStore:
 
         df = chunk.dataframe
         cols = list(df.columns)
-        if self._csv_columns is None:
+        if not self._csv_columns_set:
             self._csv_columns = cols
+            self._csv_columns_set = True
         elif cols != self._csv_columns:
             raise StorageError(
                 f"Chunk {chunk.chunk_id} column schema mismatch: {cols} != {self._csv_columns}"
@@ -1546,7 +2089,8 @@ class RunStore:
 
         integrity_errors: list[str] = []
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_raw_bytes = manifest_path.read_bytes()
+            manifest = json.loads(manifest_raw_bytes.decode("utf-8"))
             if not isinstance(manifest, dict):
                 raise StorageError(
                     f"Invalid manifest.json root type in {rdir}: {type(manifest).__name__}"
@@ -1555,6 +2099,7 @@ class RunStore:
             raise
         except Exception as exc:
             raise StorageError(f"Corrupt manifest.json in {rdir}: {exc}") from exc
+        actual_manifest_sha = hashlib.sha256(manifest_raw_bytes).hexdigest()
 
         status: dict[str, Any] = {}
         status_loaded = False
@@ -1738,6 +2283,16 @@ class RunStore:
             spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
 
         manifest_errors = _validate_manifest_metadata(manifest, spec, spec_error)
+        if status_loaded and "manifest_sha256" in status and status["manifest_sha256"] is not None:
+            exp_msha = status["manifest_sha256"]
+            if not isinstance(exp_msha, str) or exp_msha != actual_manifest_sha:
+                msha_err = (
+                    "manifest.json SHA-256 mismatch against status.json manifest_sha256: "
+                    f"expected {exp_msha!r}, got {actual_manifest_sha!r}"
+                )
+                manifest_errors.append(msha_err)
+                if msha_err not in status_errors:
+                    status_errors.append(msha_err)
         manifest_valid = len(manifest_errors) == 0
         for m_err in manifest_errors:
             if m_err not in integrity_errors:
@@ -2045,6 +2600,7 @@ class RunStore:
                                         fmt=schema.fmt,
                                         sweep_mode=schema.sweep_mode,
                                         steps=schema.steps,
+                                        source_module_type=schema.source_module_type,
                                     )
                                     if unres_reasons:
                                         integrity_errors.append(unres_reasons[0])
@@ -2127,6 +2683,10 @@ class RunStore:
                                         inner_rep_col = f"reported_{inner_role}_V"
                                         if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
                                             vals = sub[inner_rep_col].tolist()
+                                            sweep_peak_v = max(
+                                                (abs(float(x)) for x in inner_grid),
+                                                default=0.0,
+                                            )
                                             rep_bad = any(
                                                 isinstance(v, bool)
                                                 or not isinstance(v, (int, float))
@@ -2137,6 +2697,8 @@ class RunStore:
                                                     source_range_code=schema.source_range_code,
                                                     fmt=schema.fmt,
                                                     explicit_tolerance=schema.source_value_tolerance,
+                                                    source_module_type=schema.source_module_type,
+                                                    sweep_peak_v=sweep_peak_v,
                                                 )
                                                 for v, exp_v in zip(vals, inner_grid)
                                             )

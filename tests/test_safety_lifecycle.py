@@ -5540,3 +5540,128 @@ def test_direct_in_flight_hook_control_exits_and_start_failure_finalize_cleanly(
     assert rec_sf.status["shutdown_report"]["confirmed_safe"] is True
     assert "hook start denied" in str(rec_sf.status["error"])
     assert "cannot join thread" not in str(rec_sf.status["error"])
+
+
+def test_callback_queue_preserves_unconfirmed_shutdown_report_and_close_errors_on_control_exits(
+    tmp_path,
+):
+    plan = ExperimentPlan(
+        name="cbq_unconfirmed_sd",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (a) Queued callback raising KeyboardInterrupt or SystemExit(7) under persistent CL failure
+    #     (plus optional VISA close failure) MUST preserve shutdown_report, run_dir, close_errors,
+    #     and the conspicuous unconfirmed-shutdown warning note on the propagated exception.
+    for tag, exc_factory, fail_close in (
+        ("ki_cl_fail", lambda: KeyboardInterrupt("queued ki"), False),
+        ("sysexit_cl_close_fail", lambda: SystemExit(7), True),
+    ):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.04,
+        )
+        tr = MockVisaTransport(
+            emu,
+            faults=FaultInjectionConfig(
+                fail_shutdown_cmd_prefix="CL",
+                fail_close=fail_close,
+            ),
+        )
+        res_name = f"MOCK::CBQ_SD_{tag.upper()}"
+        backend = E5270BBackend(
+            res_name,
+            safety_latch=SafetyLatch(res_name, state_dir=tmp_path / f"latch_{tag}"),
+            transport_factory=lambda _r, _t: tr,
+        )
+        tok = CancellationToken()
+        cbq = SweepCallbackQueue()
+        expected_exc = exc_factory()
+
+        def _raise_in_cbq(_exc=expected_exc) -> None:
+            raise _exc
+
+        with pytest.raises(type(expected_exc)) as raised_info:
+            cbq.run_on_worker(
+                SweepEngine(backend),
+                plan,
+                tmp_path / f"cbq_{tag}",
+                cancel_token=tok,
+                on_xe_in_flight=_raise_in_cbq,
+            )
+
+        exc = raised_info.value
+        if isinstance(expected_exc, SystemExit):
+            assert exc.code == 7
+        else:
+            assert "queued ki" in str(exc)
+
+        sd_rep = getattr(exc, "shutdown_report", None)
+        assert isinstance(sd_rep, ShutdownReport)
+        assert sd_rep.confirmed_safe is False
+        assert any("CL" in err for err in sd_rep.errors)
+
+        run_dir = getattr(exc, "run_dir", None)
+        assert isinstance(run_dir, Path) and run_dir.is_dir()
+
+        notes = getattr(exc, "__notes__", ()) or ()
+        assert any("Hardware safe shutdown was not confirmed" in str(n) for n in notes)
+
+        if fail_close:
+            close_errs = getattr(exc, "close_errors", ())
+            assert close_errs
+            assert any("VISA session release failed" in str(n) for n in notes)
+
+        assert tok.mode == CancelMode.ACTIVE_ABORT
+        assert backend.safety_latch.snapshot().state == SafetyState.UNKNOWN_OUTPUT_STATE
+        assert not any(
+            t.name == "pyvar3-visa-worker" and t.is_alive() for t in threading.enumerate()
+        )
+
+        rec = RunStore.recover(run_dir)
+        assert rec.status_valid is True
+        assert rec.status["state"] == "UNKNOWN_OUTPUT_STATE"
+        assert rec.status["shutdown_report"]["confirmed_safe"] is False
+
+    # (b) Direct SweepEngine.run(on_xe_in_flight=...) with SystemExit(7) and persistent CL
+    #     failure exposes the same shutdown_report, run_dir, and note for queued/direct parity.
+    emu_dir = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.04,
+    )
+    tr_dir = MockVisaTransport(emu_dir, faults=FaultInjectionConfig(fail_shutdown_cmd_prefix="CL"))
+    backend_dir = E5270BBackend(
+        "MOCK::DIRECT_SD_FAIL",
+        safety_latch=SafetyLatch("MOCK::DIRECT_SD_FAIL", state_dir=tmp_path / "latch_direct"),
+        transport_factory=lambda _r, _t: tr_dir,
+    )
+    with pytest.raises(SystemExit) as dir_info:
+        SweepEngine(backend_dir).run(
+            plan,
+            tmp_path / "direct_cl_fail",
+            on_xe_in_flight=lambda: (_ for _ in ()).throw(SystemExit(7)),
+        )
+    dir_exc = dir_info.value
+    assert dir_exc.code == 7
+    dir_sd = getattr(dir_exc, "shutdown_report", None)
+    assert isinstance(dir_sd, ShutdownReport) and dir_sd.confirmed_safe is False
+    dir_path = getattr(dir_exc, "run_dir", None)
+    assert isinstance(dir_path, Path) and dir_path.is_dir()
+    dir_notes = getattr(dir_exc, "__notes__", ()) or ()
+    assert any("Hardware safe shutdown was not confirmed" in str(n) for n in dir_notes)
+    assert backend_dir.safety_latch.snapshot().state == SafetyState.UNKNOWN_OUTPUT_STATE

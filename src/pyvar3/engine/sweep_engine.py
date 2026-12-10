@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -35,6 +36,46 @@ from pyvar3.storage.dataframe import build_chunk_dataframe
 from pyvar3.storage.run_store import RunStore, SweepChunk
 
 logger = logging.getLogger(__name__)
+
+
+def _attach_teardown_evidence(
+    target_exc: BaseException,
+    *,
+    run_dir: Path | None,
+    shutdown_report: ShutdownReport | None,
+    close_errors: tuple[str, ...],
+) -> None:
+    """Attach structured teardown provenance and warnings onto an unwinding exception."""
+    if run_dir is not None:
+        try:
+            setattr(target_exc, "run_dir", run_dir)
+        except Exception:
+            pass
+    if shutdown_report is not None:
+        try:
+            setattr(target_exc, "shutdown_report", shutdown_report)
+        except Exception:
+            pass
+        if not shutdown_report.confirmed_safe and not isinstance(target_exc, ShutdownError):
+            detail = "; ".join(shutdown_report.errors) or shutdown_report.reason
+            existing_notes = getattr(target_exc, "__notes__", ()) or ()
+            if not any(detail in str(n) for n in existing_notes):
+                attach_exception_note(
+                    target_exc,
+                    "Hardware safe shutdown was not confirmed during run cleanup: " + detail,
+                )
+    if close_errors:
+        close_detail = "; ".join(close_errors)
+        existing_notes = getattr(target_exc, "__notes__", ()) or ()
+        if not any(close_detail in str(n) for n in existing_notes):
+            attach_exception_note(
+                target_exc,
+                "VISA session release failed during run teardown: " + close_detail,
+            )
+        try:
+            setattr(target_exc, "close_errors", close_errors)
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -479,17 +520,55 @@ class SweepCallbackQueue:
                         join_sigint_received = True
                         continue
 
-                if coordinator_exc is not None:
+                active_coord_exc = (
+                    coordinator_exc if coordinator_exc is not None else sys.exc_info()[1]
+                )
+                if active_coord_exc is not None:
                     if done_box[0] is not None:
                         _w_res, w_exc = done_box[0]
-                        if w_exc is not None and not isinstance(w_exc, MeasurementAbortedError):
-                            attach_exception_note(
-                                coordinator_exc,
-                                f"VISA worker error during abort cleanup: {w_exc}",
-                            )
+                    else:
+                        _w_res, w_exc = None, None
+                    w_run_dir = (
+                        getattr(w_exc, "run_dir", None)
+                        if w_exc is not None
+                        else (getattr(_w_res, "run_dir", None) if _w_res is not None else None)
+                    )
+                    w_sd_rep = (
+                        getattr(w_exc, "shutdown_report", None)
+                        if w_exc is not None
+                        else (
+                            getattr(_w_res, "shutdown_report", None)
+                            if _w_res is not None
+                            else None
+                        )
+                    )
+                    if (
+                        w_sd_rep is None
+                        and engine.backend.session_unconfirmed_shutdown is not None
+                    ):
+                        w_sd_rep = engine.backend.session_unconfirmed_shutdown
+                    w_close_raw = (
+                        getattr(w_exc, "close_errors", ())
+                        if w_exc is not None
+                        else (
+                            getattr(_w_res, "close_errors", ()) if _w_res is not None else ()
+                        )
+                    )
+                    w_close_errs = tuple(w_close_raw) if w_close_raw else ()
+                    _attach_teardown_evidence(
+                        active_coord_exc,
+                        run_dir=w_run_dir,
+                        shutdown_report=w_sd_rep,
+                        close_errors=w_close_errs,
+                    )
+                    if w_exc is not None and not isinstance(w_exc, MeasurementAbortedError):
+                        attach_exception_note(
+                            active_coord_exc,
+                            f"VISA worker error during abort cleanup: {w_exc}",
+                        )
                     if join_sigint_received:
                         attach_exception_note(
-                            coordinator_exc,
+                            active_coord_exc,
                             "SIGINT received while awaiting VISA worker safe shutdown",
                         )
 
@@ -511,11 +590,12 @@ class SweepCallbackQueue:
                         inter_exc,
                         f"Measurement run finished in {res.run_dir} with confirmed safe shutdown",
                     )
-                    try:
-                        setattr(inter_exc, "run_dir", res.run_dir)
-                        setattr(inter_exc, "shutdown_report", res.shutdown_report)
-                    except Exception:
-                        pass
+                    _attach_teardown_evidence(
+                        inter_exc,
+                        run_dir=res.run_dir,
+                        shutdown_report=res.shutdown_report,
+                        close_errors=res.close_errors,
+                    )
                 raise inter_exc
             assert res is not None
             if local_observer_errors:
@@ -1308,25 +1388,12 @@ class SweepEngine:
                         setattr(primary_exc, "teardown_interrupted", True)
                     except Exception:
                         pass
-                if not shutdown_report.confirmed_safe:
-                    detail = "; ".join(shutdown_report.errors) or shutdown_report.reason
-                    existing_notes = getattr(primary_exc, "__notes__", ()) or ()
-                    if not any(detail in str(n) for n in existing_notes):
-                        attach_exception_note(
-                            primary_exc,
-                            "Hardware safe shutdown was not confirmed during run cleanup: "
-                            + detail,
-                        )
-                if close_errors:
-                    attach_exception_note(
-                        primary_exc,
-                        "VISA session release failed during run teardown: "
-                        + "; ".join(close_errors),
-                    )
-                    try:
-                        setattr(primary_exc, "close_errors", close_errors)
-                    except Exception:
-                        pass
+                _attach_teardown_evidence(
+                    primary_exc,
+                    run_dir=store.run_dir,
+                    shutdown_report=shutdown_report,
+                    close_errors=close_errors,
+                )
                 raise primary_exc
 
             if aborted_flag:
@@ -1346,12 +1413,12 @@ class SweepEngine:
                     instrument_errors=last_instrument_errors,
                     close_errors=close_errors,
                 )
-                if close_errors:
-                    attach_exception_note(
-                        abort_exc,
-                        "VISA session release failed during run teardown: "
-                        + "; ".join(close_errors),
-                    )
+                _attach_teardown_evidence(
+                    abort_exc,
+                    run_dir=None,
+                    shutdown_report=shutdown_report,
+                    close_errors=close_errors,
+                )
                 if teardown_interrupted:
                     attach_exception_note(
                         abort_exc,
@@ -1366,16 +1433,12 @@ class SweepEngine:
                     f"could not be verified: {'; '.join(shutdown_report.errors)}",
                     shutdown_report=shutdown_report,
                 )
-                if close_errors:
-                    attach_exception_note(
-                        sd_err,
-                        "VISA session release failed during run teardown: "
-                        + "; ".join(close_errors),
-                    )
-                    try:
-                        setattr(sd_err, "close_errors", close_errors)
-                    except Exception:
-                        pass
+                _attach_teardown_evidence(
+                    sd_err,
+                    run_dir=store.run_dir,
+                    shutdown_report=shutdown_report,
+                    close_errors=close_errors,
+                )
                 if teardown_interrupted:
                     attach_exception_note(
                         sd_err,

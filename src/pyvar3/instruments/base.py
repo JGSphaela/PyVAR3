@@ -239,6 +239,16 @@ class SMUInstrumentBackend(ABC):
         """Return any KeyboardInterrupt/SIGINT captured during the latest shutdown."""
         return self._last_shutdown_interrupted
 
+    def _consume_last_shutdown_interrupt(
+        self,
+    ) -> tuple[BaseException | None, _SigintDeferState | None]:
+        """Return and clear the latest shutdown's captured interrupt state."""
+        inter = self._last_shutdown_interrupted
+        sig_state = self._last_shutdown_sigint_state
+        self._last_shutdown_interrupted = None
+        self._last_shutdown_sigint_state = None
+        return inter, sig_state
+
     def drain_deferred_logs(self) -> list[tuple[int, str, tuple[Any, ...]]]:
         """Return and clear buffered shutdown/abort log entries."""
         logs = list(self._deferred_shutdown_logs)
@@ -291,6 +301,8 @@ class SMUInstrumentBackend(ABC):
             self.session.close()
             raise
         self._session_unconfirmed_shutdown = None
+        self._last_shutdown_interrupted = None
+        self._last_shutdown_sigint_state = None
 
     def close(self) -> list[str]:
         return self.session.close()
@@ -1516,6 +1528,8 @@ class SMUInstrumentBackend(ABC):
         if reraise_interrupt and not sigint_state.nested:
             if self._last_shutdown_interrupted is not None:
                 inter_exc = self._last_shutdown_interrupted
+                self._last_shutdown_interrupted = None
+                self._last_shutdown_sigint_state = None
                 attach_exception_note(
                     inter_exc,
                     "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
@@ -1527,10 +1541,12 @@ class SMUInstrumentBackend(ABC):
                     pass
                 raise inter_exc
             if sigint_state.received and not sigint_state.is_default_handler:
+                self._last_shutdown_sigint_state = None
                 try:
                     sigint_state.replay_deferred()
                 except BaseException as sig_exc:
-                    self._last_shutdown_interrupted = sig_exc
+                    self._last_shutdown_interrupted = None
+                    self._last_shutdown_sigint_state = None
                     attach_exception_note(
                         sig_exc,
                         "SIGINT/KeyboardInterrupt occurred during verified_safe_shutdown; "
@@ -1549,9 +1565,11 @@ class SMUInstrumentBackend(ABC):
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         active_exc: BaseException | None = exc_val
+        exit_to_raise: BaseException | None = None
         exit_logs: list[tuple[int, str, tuple[Any, ...]]] = []
         exit_sigint_received = False
         exit_synthetic_ki: KeyboardInterrupt | None = None
+        exit_shutdown_interrupted: BaseException | None = None
         close_errors: tuple[str, ...] = ()
 
         try:
@@ -1579,61 +1597,91 @@ class SMUInstrumentBackend(ABC):
                             if latch_read_exc is None
                             else "latch_read_error"
                         )
+                        report: ShutdownReport | None = None
+                        sd_failed = False
                         try:
                             with self._deferred_shutdown_scope():
                                 report = self.verified_safe_shutdown(sd_reason)
                         except Exception as sd_exc:
+                            sd_failed = True
                             if exc_type is None:
-                                raise
+                                exit_to_raise = sd_exc
+                                active_exc = sd_exc
+                            else:
+                                exit_logs.append(
+                                    (
+                                        logging.ERROR,
+                                        "Verified safe shutdown failed during __exit__: %s",
+                                        (sd_exc,),
+                                    )
+                                )
+                                if exc_val is not None:
+                                    attach_exception_note(
+                                        exc_val,
+                                        f"Safe shutdown raised during context exit: {sd_exc}",
+                                    )
+                                    try:
+                                        setattr(exc_val, "shutdown_error", sd_exc)
+                                    except Exception:
+                                        pass
+                        finally:
+                            sd_inter, _sd_sig = self._consume_last_shutdown_interrupt()
+                            if sd_inter is not None and exit_shutdown_interrupted is None:
+                                exit_shutdown_interrupted = sd_inter
+                                if (
+                                    isinstance(sd_inter, KeyboardInterrupt)
+                                    and exit_synthetic_ki is None
+                                ):
+                                    exit_synthetic_ki = sd_inter
+
+                        if not sd_failed:
+                            assert report is not None
+                            if not report.confirmed_safe:
+                                detail = "; ".join(report.errors) or report.reason
+                                msg = (
+                                    "Hardware safe shutdown could not be verified on context exit: "
+                                    f"{detail}"
+                                )
+                                if exc_type is None:
+                                    err_sd = ShutdownError(msg, shutdown_report=report)
+                                    if latch_read_exc is not None:
+                                        err_sd.__cause__ = latch_read_exc
+                                    exit_to_raise = err_sd
+                                    active_exc = err_sd
+                                else:
+                                    exit_logs.append((logging.CRITICAL, "%s", (msg,)))
+                                    if exc_val is not None:
+                                        attach_exception_note(exc_val, msg)
+                                        try:
+                                            setattr(exc_val, "shutdown_report", report)
+                                        except Exception:
+                                            pass
+                            elif latch_read_exc is not None:
+                                if exc_type is None:
+                                    exit_to_raise = latch_read_exc
+                                    active_exc = latch_read_exc
+                                else:
+                                    exit_logs.append(
+                                        (
+                                            logging.CRITICAL,
+                                            "Safety latch read failed during __exit__: %s",
+                                            (latch_read_exc,),
+                                        )
+                                    )
+                                    if exc_val is not None:
+                                        attach_exception_note(
+                                            exc_val,
+                                            "Safety latch read failed during context exit: "
+                                            f"{latch_read_exc}",
+                                        )
+                    elif latch_read_exc is not None:
+                        if exc_type is None:
+                            exit_to_raise = latch_read_exc
+                            active_exc = latch_read_exc
+                        else:
                             exit_logs.append(
                                 (
-                                    logging.ERROR,
-                                    "Verified safe shutdown failed during __exit__: %s",
-                                    (sd_exc,),
-                                )
-                            )
-                            if exc_val is not None:
-                                attach_exception_note(
-                                    exc_val,
-                                    f"Safe shutdown raised during context exit: {sd_exc}",
-                                )
-                                try:
-                                    setattr(exc_val, "shutdown_error", sd_exc)
-                                except Exception:
-                                    pass
-                            return
-                        if (
-                            self._last_shutdown_interrupted is not None
-                            and exit_synthetic_ki is None
-                        ):
-                            if isinstance(self._last_shutdown_interrupted, KeyboardInterrupt):
-                                exit_synthetic_ki = self._last_shutdown_interrupted
-                        if not report.confirmed_safe:
-                            detail = "; ".join(report.errors) or report.reason
-                            msg = (
-                                "Hardware safe shutdown could not be verified on context exit: "
-                                f"{detail}"
-                            )
-                            if exc_type is None:
-                                if latch_read_exc is not None:
-                                    raise ShutdownError(
-                                        msg, shutdown_report=report
-                                    ) from latch_read_exc
-                                raise ShutdownError(msg, shutdown_report=report)
-                            exit_logs.append((logging.CRITICAL, "%s", (msg,)))
-                            if exc_val is not None:
-                                attach_exception_note(exc_val, msg)
-                                try:
-                                    setattr(exc_val, "shutdown_report", report)
-                                except Exception:
-                                    pass
-                            return
-                        if latch_read_exc is not None:
-                            if exc_type is None:
-                                raise latch_read_exc
-                            exit_logs.append(
-                                (
-                                    logging.CRITICAL,
+                                    logging.WARNING,
                                     "Safety latch read failed during __exit__: %s",
                                     (latch_read_exc,),
                                 )
@@ -1641,27 +1689,12 @@ class SMUInstrumentBackend(ABC):
                             if exc_val is not None:
                                 attach_exception_note(
                                     exc_val,
-                                    "Safety latch read failed during context exit: "
+                                    f"Safety latch read failed during context exit: "
                                     f"{latch_read_exc}",
                                 )
-                    elif latch_read_exc is not None:
-                        if exc_type is None:
-                            raise latch_read_exc
-                        exit_logs.append(
-                            (
-                                logging.WARNING,
-                                "Safety latch read failed during __exit__: %s",
-                                (latch_read_exc,),
-                            )
-                        )
-                        if exc_val is not None:
-                            attach_exception_note(
-                                exc_val,
-                                f"Safety latch read failed during context exit: {latch_read_exc}",
-                            )
                 except BaseException as exit_exc:
+                    exit_to_raise = exit_exc
                     active_exc = exit_exc
-                    raise
                 finally:
                     try:
                         close_errors = tuple(self.close())
@@ -1678,8 +1711,10 @@ class SMUInstrumentBackend(ABC):
                 except Exception:
                     pass
 
-        interrupted = exit_sigint_received or exit_synthetic_ki is not None or (
-            self._last_shutdown_interrupted is not None
+        interrupted = (
+            exit_sigint_received
+            or exit_synthetic_ki is not None
+            or exit_shutdown_interrupted is not None
         )
         if close_errors:
             if active_exc is not None:
@@ -1701,7 +1736,7 @@ class SMUInstrumentBackend(ABC):
                 if (
                     exit_sigint_received
                     and exit_synthetic_ki is None
-                    and self._last_shutdown_interrupted is None
+                    and exit_shutdown_interrupted is None
                     and not exit_sigint.is_default_handler
                 ):
                     try:
@@ -1760,7 +1795,7 @@ class SMUInstrumentBackend(ABC):
             elif (
                 exit_sigint_received
                 and exit_synthetic_ki is None
-                and self._last_shutdown_interrupted is None
+                and exit_shutdown_interrupted is None
                 and not exit_sigint.is_default_handler
             ):
                 try:
@@ -1775,9 +1810,12 @@ class SMUInstrumentBackend(ABC):
             else:
                 raise (
                     exit_synthetic_ki
-                    or self._last_shutdown_interrupted
+                    or exit_shutdown_interrupted
                     or KeyboardInterrupt(
                         "SIGINT received during context exit safe shutdown; "
                         "electrical disconnect completed"
                     )
                 )
+
+        if exit_to_raise is not None:
+            raise exit_to_raise

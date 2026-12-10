@@ -367,6 +367,8 @@ class SweepCallbackQueue:
                 )
             self._active_run = True
 
+        native_start_sigint: _SigintDeferState | None = None
+        done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
         try:
             if engine.backend.session.is_open:
                 raise ValueError(
@@ -377,7 +379,6 @@ class SweepCallbackQueue:
             caller_ctx = contextvars.copy_context()
             local_observer_errors: list[str] = []
             run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-            done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
             worker_entered = threading.Event()
             worker_started = False
             worker_done_received = False
@@ -445,9 +446,12 @@ class SweepCallbackQueue:
                 if start_sigint.received:
                     if start_sigint.is_default_handler:
                         raise KeyboardInterrupt("SIGINT received while starting VISA worker")
-                    start_sigint.replay_deferred()
+                    if start_sigint.is_native_default:
+                        native_start_sigint = start_sigint
+                    else:
+                        start_sigint.replay_deferred()
 
-                while True:
+                while native_start_sigint is None:
                     while True:
                         try:
                             kind, payload = run_queue.get(timeout=0.025)
@@ -496,7 +500,11 @@ class SweepCallbackQueue:
                                 _abort_worker_nonblocking(
                                     type(coordinator_exc).__name__
                                     if coordinator_exc is not None
-                                    else "Coordinator exited"
+                                    else (
+                                        "SIGINT"
+                                        if native_start_sigint is not None
+                                        else "Coordinator exited"
+                                    )
                                 )
                                 abort_issued = True
                             if worker_launched:
@@ -596,80 +604,88 @@ class SweepCallbackQueue:
                             f"VISA worker safe shutdown: {cleanup_interrupt_exc}",
                         )
 
-            assert done_box[0] is not None
-            res, exc = done_box[0]
-            if exc is not None:
+            if native_start_sigint is None:
+                assert done_box[0] is not None
+                res, exc = done_box[0]
+                if exc is not None:
+                    if join_sigint_received:
+                        attach_exception_note(
+                            exc,
+                            "SIGINT received while awaiting VISA worker safe shutdown",
+                        )
+                    if cleanup_interrupt_exc is not None:
+                        attach_exception_note(
+                            exc,
+                            f"{type(cleanup_interrupt_exc).__name__} received while awaiting "
+                            f"VISA worker safe shutdown: {cleanup_interrupt_exc}",
+                        )
+                    raise exc
                 if join_sigint_received:
-                    attach_exception_note(
-                        exc,
-                        "SIGINT received while awaiting VISA worker safe shutdown",
-                    )
-                if cleanup_interrupt_exc is not None:
-                    attach_exception_note(
-                        exc,
-                        f"{type(cleanup_interrupt_exc).__name__} received while awaiting "
-                        f"VISA worker safe shutdown: {cleanup_interrupt_exc}",
-                    )
-                raise exc
-            if join_sigint_received:
-                if join_sigint_state is not None and not join_sigint_state.is_default_handler:
-                    try:
-                        join_sigint_state.replay_deferred()
-                    except BaseException as sig_exc:
+                    if join_sigint_state is not None and not join_sigint_state.is_default_handler:
+                        try:
+                            join_sigint_state.replay_deferred()
+                        except BaseException as sig_exc:
+                            if res is not None:
+                                attach_exception_note(
+                                    sig_exc,
+                                    f"Measurement run finished in {res.run_dir} "
+                                    "with confirmed safe shutdown",
+                                )
+                                _attach_teardown_evidence(
+                                    sig_exc,
+                                    run_dir=res.run_dir,
+                                    shutdown_report=res.shutdown_report,
+                                    close_errors=res.close_errors,
+                                )
+                            raise
+                    else:
+                        inter_exc = KeyboardInterrupt(
+                            "SIGINT received while awaiting VISA worker safe shutdown"
+                        )
                         if res is not None:
                             attach_exception_note(
-                                sig_exc,
+                                inter_exc,
                                 f"Measurement run finished in {res.run_dir} "
                                 "with confirmed safe shutdown",
                             )
                             _attach_teardown_evidence(
-                                sig_exc,
+                                inter_exc,
                                 run_dir=res.run_dir,
                                 shutdown_report=res.shutdown_report,
                                 close_errors=res.close_errors,
                             )
-                        raise
-                else:
-                    inter_exc = KeyboardInterrupt(
-                        "SIGINT received while awaiting VISA worker safe shutdown"
-                    )
+                        raise inter_exc
+                if cleanup_interrupt_exc is not None:
                     if res is not None:
                         attach_exception_note(
-                            inter_exc,
+                            cleanup_interrupt_exc,
                             f"Measurement run finished in {res.run_dir} "
                             "with confirmed safe shutdown",
                         )
                         _attach_teardown_evidence(
-                            inter_exc,
+                            cleanup_interrupt_exc,
                             run_dir=res.run_dir,
                             shutdown_report=res.shutdown_report,
                             close_errors=res.close_errors,
                         )
-                    raise inter_exc
-            if cleanup_interrupt_exc is not None:
-                if res is not None:
-                    attach_exception_note(
-                        cleanup_interrupt_exc,
-                        f"Measurement run finished in {res.run_dir} "
-                        "with confirmed safe shutdown",
+                    raise cleanup_interrupt_exc
+                assert res is not None
+                if local_observer_errors:
+                    return replace(
+                        res,
+                        observer_errors=res.observer_errors + tuple(local_observer_errors),
                     )
-                    _attach_teardown_evidence(
-                        cleanup_interrupt_exc,
-                        run_dir=res.run_dir,
-                        shutdown_report=res.shutdown_report,
-                        close_errors=res.close_errors,
-                    )
-                raise cleanup_interrupt_exc
-            assert res is not None
-            if local_observer_errors:
-                return replace(
-                    res,
-                    observer_errors=res.observer_errors + tuple(local_observer_errors),
-                )
-            return res
+                return res
         finally:
             with self._run_lock:
                 self._active_run = False
+
+        if native_start_sigint is not None:
+            native_start_sigint.replay_deferred()
+            if done_box[0] is not None and done_box[0][1] is not None:
+                raise done_box[0][1]
+            raise KeyboardInterrupt("SIGINT received while starting VISA worker")
+        raise AssertionError("Unreachable SweepCallbackQueue exit")
 
 
 class SweepEngine:
@@ -705,6 +721,8 @@ class SweepEngine:
 
         self.backend.connect()
         outer_exc: BaseException | None = None
+        completed_run_dir: Path | None = None
+        completed_shutdown_report: ShutdownReport | None = None
         try:
             # Re-verify latch AFTER connect() resolves any VISA alias to its canonical resource.
             self.backend.safety_latch.assert_can_energize()
@@ -779,32 +797,21 @@ class SweepEngine:
                 nonlocal shutdown_attempts, teardown_interrupt, teardown_sigint_state
                 shutdown_attempts += 1
                 try:
-                    with self.backend._deferred_shutdown_scope():
-                        sd_res = self.backend.verified_safe_shutdown(sd_reason)
-                    if (
-                        self.backend.last_shutdown_interrupted is not None
-                        and teardown_interrupt is None
-                    ):
-                        teardown_interrupt = self.backend.last_shutdown_interrupted
-                    if (
-                        self.backend._last_shutdown_sigint_state is not None
-                        and self.backend._last_shutdown_sigint_state.received
-                        and teardown_sigint_state is None
-                    ):
-                        teardown_sigint_state = self.backend._last_shutdown_sigint_state
+                    try:
+                        with self.backend._deferred_shutdown_scope():
+                            sd_res = self.backend.verified_safe_shutdown(sd_reason)
+                    finally:
+                        sd_inter, sd_sig = self.backend._consume_last_shutdown_interrupt()
+                        if sd_inter is not None and teardown_interrupt is None:
+                            teardown_interrupt = sd_inter
+                        if (
+                            sd_sig is not None
+                            and sd_sig.received
+                            and teardown_sigint_state is None
+                        ):
+                            teardown_sigint_state = sd_sig
                     return sd_res, None
                 except Exception as sd_exc:
-                    if (
-                        self.backend.last_shutdown_interrupted is not None
-                        and teardown_interrupt is None
-                    ):
-                        teardown_interrupt = self.backend.last_shutdown_interrupted
-                    if (
-                        self.backend._last_shutdown_sigint_state is not None
-                        and self.backend._last_shutdown_sigint_state.received
-                        and teardown_sigint_state is None
-                    ):
-                        teardown_sigint_state = self.backend._last_shutdown_sigint_state
                     deferred_logs.append(
                         (logging.CRITICAL, "Safe shutdown raised unexpectedly: %s", (sd_exc,))
                     )
@@ -1247,19 +1254,23 @@ class SweepEngine:
                                 )
                             )
                             try:
-                                with self.backend._deferred_shutdown_scope():
-                                    sd_rep = self.backend.verified_safe_shutdown("latch_read_error")
-                                if (
-                                    self.backend.last_shutdown_interrupted is not None
-                                    and teardown_interrupt is None
-                                ):
-                                    teardown_interrupt = self.backend.last_shutdown_interrupted
-                                if (
-                                    self.backend._last_shutdown_sigint_state is not None
-                                    and self.backend._last_shutdown_sigint_state.received
-                                    and teardown_sigint_state is None
-                                ):
-                                    teardown_sigint_state = self.backend._last_shutdown_sigint_state
+                                try:
+                                    with self.backend._deferred_shutdown_scope():
+                                        sd_rep = self.backend.verified_safe_shutdown(
+                                            "latch_read_error"
+                                        )
+                                finally:
+                                    sd_inter, sd_sig = (
+                                        self.backend._consume_last_shutdown_interrupt()
+                                    )
+                                    if sd_inter is not None and teardown_interrupt is None:
+                                        teardown_interrupt = sd_inter
+                                    if (
+                                        sd_sig is not None
+                                        and sd_sig.received
+                                        and teardown_sigint_state is None
+                                    ):
+                                        teardown_sigint_state = sd_sig
                             except Exception as sd_exc:
                                 shutdown_report = ShutdownReport(
                                     confirmed_safe=False,
@@ -1418,6 +1429,25 @@ class SweepEngine:
                 if h_fatal and primary_exc is None:
                     primary_exc = h_fatal[0]
 
+            replayed_sig_done = False
+            replayed_sig_exc: BaseException | None = None
+            if (
+                primary_exc is None
+                and not aborted_flag
+                and shutdown_report.confirmed_safe
+                and not close_errors
+                and teardown_interrupted
+                and teardown_interrupt is None
+                and teardown_sigint_state is not None
+                and not teardown_sigint_state.is_default_handler
+                and not teardown_sigint_state.is_native_default
+            ):
+                replayed_sig_done = True
+                try:
+                    teardown_sigint_state.replay_deferred()
+                except BaseException as sig_exc:
+                    replayed_sig_exc = sig_exc
+
             if primary_exc is not None:
                 req_state = "FAILED"
                 err_str = str(primary_exc) or type(primary_exc).__name__
@@ -1433,7 +1463,14 @@ class SweepEngine:
                     "Hardware safe shutdown verified, but releasing the VISA resource failed: "
                     + "; ".join(close_errors)
                 )
-            elif teardown_interrupted:
+            elif replayed_sig_exc is not None:
+                req_state = "FAILED"
+                err_str = (
+                    f"Interrupted during safe shutdown teardown: {replayed_sig_exc}"
+                    if str(replayed_sig_exc)
+                    else "Interrupted during safe shutdown teardown"
+                )
+            elif teardown_interrupted and not replayed_sig_done:
                 req_state = "FAILED"
                 err_str = "Interrupted during safe shutdown teardown"
             else:
@@ -1551,7 +1588,31 @@ class SweepEngine:
                 raise close_exc
 
             if teardown_interrupted:
-                if (
+                if replayed_sig_done:
+                    if replayed_sig_exc is not None:
+                        attach_exception_note(
+                            replayed_sig_exc,
+                            f"Measurement data saved to {store.run_dir} "
+                            "with confirmed safe shutdown",
+                        )
+                        _attach_teardown_evidence(
+                            replayed_sig_exc,
+                            run_dir=store.run_dir,
+                            shutdown_report=shutdown_report,
+                            close_errors=close_errors,
+                        )
+                        raise replayed_sig_exc
+                elif (
+                    teardown_interrupt is None
+                    and teardown_sigint_state is not None
+                    and teardown_sigint_state.is_native_default
+                ):
+                    teardown_sigint_state.replay_deferred()
+                    raise KeyboardInterrupt(
+                        "SIGINT received during safe shutdown teardown; "
+                        "electrical disconnect completed"
+                    )
+                elif (
                     teardown_interrupt is None
                     and teardown_sigint_state is not None
                     and not teardown_sigint_state.is_default_handler
@@ -1592,6 +1653,8 @@ class SweepEngine:
                     )
                     raise inter_exc
 
+            completed_run_dir = store.run_dir
+            completed_shutdown_report = shutdown_report
             return RunResult(
                 run_id=store.run_dir.name,
                 run_dir=store.run_dir,
@@ -1609,14 +1672,20 @@ class SweepEngine:
             raise
         finally:
             emergency_sd_err: Exception | None = None
+            emergency_sd_interrupted: BaseException | None = None
             with _defer_sigint_during_shutdown() as final_sigint:
                 if self.backend.session.is_open and (
                     self.backend.outputs_may_be_energized
                     or self.backend.session_unconfirmed_shutdown is not None
                 ):
                     try:
-                        with self.backend._deferred_shutdown_scope():
-                            sd_rep = self.backend.verified_safe_shutdown("emergency_teardown")
+                        try:
+                            with self.backend._deferred_shutdown_scope():
+                                sd_rep = self.backend.verified_safe_shutdown("emergency_teardown")
+                        finally:
+                            em_inter, _em_sig = self.backend._consume_last_shutdown_interrupt()
+                            if em_inter is not None:
+                                emergency_sd_interrupted = em_inter
                         if not sd_rep.confirmed_safe:
                             emergency_sd_err = ShutdownError(
                                 "Hardware safe shutdown could not be verified during teardown: "
@@ -1627,7 +1696,7 @@ class SweepEngine:
                         emergency_sd_err = sd_exc
                 remaining_close_errors = tuple(self.backend.close())
             emergency_interrupted = final_sigint.received or (
-                self.backend.last_shutdown_interrupted is not None
+                emergency_sd_interrupted is not None
             )
             self.backend._flush_deferred_logs()
             if emergency_sd_err is not None:
@@ -1656,20 +1725,68 @@ class SweepEngine:
                     except Exception:
                         pass
                 else:
-                    raise TransportError(
+                    close_err_exc = TransportError(
                         "Releasing the VISA resource failed during run teardown: "
                         + "; ".join(remaining_close_errors)
                     )
-            if emergency_interrupted and outer_exc is not None:
-                attach_exception_note(
-                    outer_exc,
-                    "KeyboardInterrupt/SIGINT received during emergency teardown",
-                )
-            elif (
-                final_sigint.received
-                and outer_exc is None
-                and emergency_sd_err is None
-                and not remaining_close_errors
-                and not final_sigint.is_default_handler
-            ):
-                final_sigint.replay_deferred()
+                    _attach_teardown_evidence(
+                        close_err_exc,
+                        run_dir=completed_run_dir,
+                        shutdown_report=completed_shutdown_report,
+                        close_errors=remaining_close_errors,
+                    )
+                    if emergency_interrupted:
+                        attach_exception_note(
+                            close_err_exc,
+                            "KeyboardInterrupt/SIGINT received during emergency teardown",
+                        )
+                    raise close_err_exc
+            if emergency_interrupted:
+                if outer_exc is not None:
+                    attach_exception_note(
+                        outer_exc,
+                        "KeyboardInterrupt/SIGINT received during emergency teardown",
+                    )
+                elif (
+                    final_sigint.received
+                    and not final_sigint.is_default_handler
+                    and emergency_sd_interrupted is None
+                ):
+                    try:
+                        final_sigint.replay_deferred()
+                    except BaseException as sig_exc:
+                        if completed_run_dir is not None:
+                            attach_exception_note(
+                                sig_exc,
+                                f"Measurement data saved to {completed_run_dir} "
+                                "with confirmed safe shutdown",
+                            )
+                        _attach_teardown_evidence(
+                            sig_exc,
+                            run_dir=completed_run_dir,
+                            shutdown_report=completed_shutdown_report,
+                            close_errors=(),
+                        )
+                        raise
+                else:
+                    inter_exc = (
+                        emergency_sd_interrupted
+                        if isinstance(emergency_sd_interrupted, KeyboardInterrupt)
+                        else KeyboardInterrupt(
+                            "SIGINT received during final teardown; "
+                            "electrical disconnect completed"
+                        )
+                    )
+                    if completed_run_dir is not None:
+                        attach_exception_note(
+                            inter_exc,
+                            f"Measurement data saved to {completed_run_dir} "
+                            "with confirmed safe shutdown",
+                        )
+                    _attach_teardown_evidence(
+                        inter_exc,
+                        run_dir=completed_run_dir,
+                        shutdown_report=completed_shutdown_report,
+                        close_errors=(),
+                    )
+                    raise inter_exc

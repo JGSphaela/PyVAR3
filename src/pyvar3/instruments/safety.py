@@ -192,6 +192,11 @@ class _SigintDeferState:
         """Return True if the deferred handler is Python's default SIGINT handler."""
         return self.prev_handler is signal.default_int_handler
 
+    @property
+    def is_native_default(self) -> bool:
+        """Return True if the deferred handler is the OS native SIG_DFL action."""
+        return self.prev_handler == signal.SIG_DFL
+
     def replay_deferred(self) -> None:
         """Replay a captured SIGINT after the deferred boundary restores prev_handler."""
         if not self.received or self.nested:

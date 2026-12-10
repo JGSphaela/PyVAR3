@@ -212,7 +212,13 @@ class SMUInstrumentBackend(ABC):
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
         self._inventory: MainframeInventory | None = None
         self._pending_in_flight_hooks: list[
-            tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
+            tuple[
+                threading.Thread,
+                threading.Event,
+                threading.Event,
+                list[Exception],
+                list[BaseException],
+            ]
         ] = []
         self._deferred_shutdown_logs: list[tuple[int, str, tuple[Any, ...]]] = []
         self._last_shutdown_interrupted: BaseException | None = None
@@ -246,7 +252,15 @@ class SMUInstrumentBackend(ABC):
 
     def consume_pending_in_flight_hooks(
         self,
-    ) -> list[tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]]:
+    ) -> list[
+        tuple[
+            threading.Thread,
+            threading.Event,
+            threading.Event,
+            list[Exception],
+            list[BaseException],
+        ]
+    ]:
         """Return and clear pending background ``on_xe_in_flight`` hook handles."""
         hooks = list(self._pending_in_flight_hooks)
         self._pending_in_flight_hooks.clear()
@@ -736,6 +750,7 @@ class SMUInstrumentBackend(ABC):
                     hook_done = threading.Event()
                     hook_wake = threading.Event()
                     hook_exc: list[Exception] = []
+                    hook_fatal: list[BaseException] = []
                     unsub_hook = token._register_wake_event(hook_wake, active_abort_only=True)
 
                     def _run_hook(
@@ -744,12 +759,28 @@ class SMUInstrumentBackend(ABC):
                         _done: threading.Event = hook_done,
                         _wake: threading.Event = hook_wake,
                         _exc: list[Exception] = hook_exc,
+                        _fatal: list[BaseException] = hook_fatal,
+                        _tok: CancellationToken = token,
                     ) -> None:
                         try:
                             _ctx.run(_fn)
                         except Exception as exc:
                             _exc.append(exc)
-                            logger.exception("on_xe_in_flight callback failed")
+                        except BaseException as fatal_exc:
+                            _fatal.append(fatal_exc)
+                            _changed, listeners = _tok._transition_active_abort(
+                                type(fatal_exc).__name__
+                            )
+                            if listeners:
+                                try:
+                                    threading.Thread(
+                                        target=CancellationToken._invoke_listeners,
+                                        args=(listeners,),
+                                        name="pyvar3-abort-listeners",
+                                        daemon=True,
+                                    ).start()
+                                except Exception:
+                                    pass
                         finally:
                             _done.set()
                             _wake.set()
@@ -759,11 +790,26 @@ class SMUInstrumentBackend(ABC):
                         name="pyvar3-in-flight-hook",
                         daemon=True,
                     )
-                    self._pending_in_flight_hooks.append(
-                        (hook_thread, hook_done, hook_wake, hook_exc)
-                    )
-                    hook_thread.start()
                     try:
+                        hook_started = False
+                        try:
+                            hook_thread.start()
+                            hook_started = True
+                        finally:
+                            if (
+                                hook_started
+                                or hook_thread.is_alive()
+                                or hook_thread.ident is not None
+                            ):
+                                self._pending_in_flight_hooks.append(
+                                    (
+                                        hook_thread,
+                                        hook_done,
+                                        hook_wake,
+                                        hook_exc,
+                                        hook_fatal,
+                                    )
+                                )
                         wait_slice = min(
                             self.timeouts.poll_interval_s,
                             max(0.001, sweep_deadline - time.monotonic()),
@@ -772,7 +818,7 @@ class SMUInstrumentBackend(ABC):
                     finally:
                         unsub_hook()
 
-                    if token.is_active_abort:
+                    if token.is_active_abort or hook_fatal:
                         aborted_by_user = True
                         break
                     if hook_done.is_set():

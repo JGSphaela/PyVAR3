@@ -1318,3 +1318,79 @@ def test_run_store_and_export_reject_tampered_manifest_and_contradictory_lop_evi
         m_units = json.loads(orig_manifest_bytes.decode("utf-8"))
         m_units["units"]["current"] = "mA"
         _assert_tampered_rejected(m_units, "units", "units")
+
+
+def test_recover_malformed_manifest_range_fields_preserves_rows_and_unverified_export(tmp_path):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend(
+            "MOCK::MALFORMED_MANIFEST",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(_plan_2d(), tmp_path / "clean_run")
+
+    manifest_path = res.run_dir / "manifest.json"
+    orig_manifest_bytes = manifest_path.read_bytes()
+    csv_path = res.run_dir / "data.csv"
+
+    def _mut_null_range(m: dict) -> None:
+        m["requested_plan"]["terminals"][0]["current_range_code"] = None
+
+    def _mut_bad_adc_mode(m: dict) -> None:
+        m["requested_plan"]["acquisition"]["adc_mode"] = []
+
+    def _mut_bad_comp(m: dict) -> None:
+        m["requested_plan"]["inner_sweep"]["current_compliance_a"] = "bad"
+
+    def _mut_bad_fmt_mode(m: dict) -> None:
+        m["effective_plan"]["fmt_mode"] = 99
+
+    for tag, mutator, exp_substr in (
+        ("null_range", _mut_null_range, "current_range_code"),
+        ("bad_adc_mode", _mut_bad_adc_mode, "adc_mode"),
+        ("bad_comp", _mut_bad_comp, "compliance"),
+        ("bad_fmt_mode", _mut_bad_fmt_mode, "fmt_mode"),
+    ):
+        m = json.loads(orig_manifest_bytes.decode("utf-8"))
+        mutator(m)
+        manifest_path.write_text(json.dumps(m, indent=2), encoding="utf-8")
+
+        rec = RunStore.recover(res.run_dir)
+        assert len(rec.dataframe) == 10
+        assert rec.manifest_valid is False
+        assert rec.status_valid is False
+        assert rec.is_clean is False
+        assert any(exp_substr in err for err in rec.integrity_errors)
+        assert any("SHA-256 mismatch" in err for err in rec.integrity_errors)
+
+        exp_out = export_derivative_csv(res.run_dir, tmp_path / f"export_{tag}.csv")
+        lines = exp_out.read_text(encoding="utf-8").splitlines()
+        meta = json.loads(
+            next(
+                line.removeprefix("# manifest: ")
+                for line in lines
+                if line.startswith("# manifest: ")
+            )
+        )
+        assert meta["manifest_verified"] is False
+        assert meta["status_verified"] is False
+        assert meta["state"] == "UNVERIFIED"
+        assert meta["units"] is None
+        data_lines = [line for line in lines if not line.startswith("#") and line.strip()]
+        assert len(data_lines) == 11  # header + 10 recovered rows
+
+    # With data.csv removed and current_range_code = None, raw rebuild still salvages all 10 rows.
+    m_raw = json.loads(orig_manifest_bytes.decode("utf-8"))
+    m_raw["requested_plan"]["terminals"][0]["current_range_code"] = None
+    manifest_path.write_text(json.dumps(m_raw, indent=2), encoding="utf-8")
+    csv_path.unlink()
+
+    rec_raw = RunStore.recover(res.run_dir)
+    assert len(rec_raw.dataframe) == 10
+    assert rec_raw.manifest_valid is False
+    assert rec_raw.is_clean is False
+    assert any("current_range_code" in err for err in rec_raw.integrity_errors)
+    assert any("SHA-256 mismatch" in err for err in rec_raw.integrity_errors)

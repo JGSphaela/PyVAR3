@@ -36,7 +36,11 @@ from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.flex_parser import parse_sweep_response
+from pyvar3.instruments.flex_parser import (
+    StatusFlag,
+    decode_status_code,
+    parse_sweep_response,
+)
 from pyvar3.instruments.safety import (
     CancellationToken,
     _fsync_directory,
@@ -179,6 +183,15 @@ def _validate_resistor_test_bounds(
     return tight_icomp
 
 
+def _parse_row_status_flags(val: Any) -> StatusFlag | None:
+    if not isinstance(val, str):
+        return None
+    try:
+        return decode_status_code(val)
+    except ValueError:
+        return None
+
+
 def _resistor_plan(
     *,
     family: InstrumentFamily,
@@ -194,9 +207,12 @@ def _resistor_plan(
     step_delay_s: float = 0.0,
     max_abs_v: float | None = None,
     max_abs_i: float | None = None,
+    return_icomp_a: float | None = None,
 ) -> ExperimentPlan:
     v_limit = max(abs(start_v), abs(stop_v)) if max_abs_v is None else max_abs_v
-    i_limit = icomp_a if max_abs_i is None else max_abs_i
+    ret_icomp = icomp_a if return_icomp_a is None else return_icomp_a
+    f_i_limit = icomp_a if max_abs_i is None else max_abs_i
+    r_i_limit = ret_icomp if max_abs_i is None else max(max_abs_i, ret_icomp)
     return ExperimentPlan(
         name=f"hil_resistor_fmt{output_format}",
         instrument_family=family,
@@ -213,11 +229,11 @@ def _resistor_plan(
             current_compliance_a=icomp_a,
         ),
         constant_biases=(
-            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=icomp_a),
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=ret_icomp),
         ),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Force": v_limit, "Return": v_limit},
-            max_abs_current_by_role={"Force": i_limit, "Return": i_limit},
+            max_abs_current_by_role={"Force": f_i_limit, "Return": r_i_limit},
             max_differential_voltage={"Force-Return": v_limit},
             require_explicit_compliance=True,
         ),
@@ -536,7 +552,7 @@ def run_resistor_hil(
             "shutdown_confirmed": shutdown_confirmed,
         }
 
-    # 2. Compliance flag & current-clamp verification (tight low compliance without auto-abort).
+    # 2. Compliance flag & current-clamp verification (tight low Force compliance without abort).
     backend_comp = _make_backend(resource, family, transport_factory=transport_factory)
     comp_plan = _resistor_plan(
         family=family,
@@ -546,6 +562,7 @@ def run_resistor_hil(
         stop_v=max_v,
         steps=6,
         icomp_a=tight_icomp,
+        return_icomp_a=icomp_a,
         output_format=formats[0],
         auto_abort=False,
         max_abs_v=max_v,
@@ -573,6 +590,7 @@ def run_resistor_hil(
     comp_tol_frac = tolerance_pct / 100.0
     clamp_tol_a = max(0.05, comp_tol_frac) * tight_icomp + noise_floor_a
     comp_hits = 0
+    unexpected_ret_local_comp_pts = 0
     expected_clamped_pts = 0
     clamped_pts_verified = 0
     expected_pre_clamp_pts = 0
@@ -595,8 +613,17 @@ def run_resistor_hil(
         and "valid_Return_I" in comp_df.columns
         and "comp_Force_I" in comp_df.columns
         and "comp_Return_I" in comp_df.columns
+        and "status_Force_I" in comp_df.columns
+        and "status_Return_I" in comp_df.columns
     ):
-        comp_hits = int(comp_df["comp_Force_I"].fillna(False).astype(bool).sum())
+        f_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Force_I"].tolist()]
+        r_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Return_I"].tolist()]
+        comp_hits = sum(
+            1 for fl in f_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
+        )
+        unexpected_ret_local_comp_pts = sum(
+            1 for fl in r_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
+        )
         c_f_valid = comp_df["valid_Force_I"].fillna(False).astype(bool)
         c_r_valid = comp_df["valid_Return_I"].fillna(False).astype(bool)
         c_f_vals = comp_df["meas_Force_I_A"].tolist()
@@ -609,31 +636,58 @@ def run_resistor_hil(
             not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
             for v in c_r_vals
         )
-        all_comp_valid = bool((c_f_valid & c_r_valid).all()) and c_f_finite and c_r_finite
+        all_status_parsed = all(fl is not None for fl in f_flags_list) and all(
+            fl is not None for fl in r_flags_list
+        )
+        all_comp_valid = (
+            bool((c_f_valid & c_r_valid).all())
+            and c_f_finite
+            and c_r_finite
+            and all_status_parsed
+        )
         if c_f_finite and c_f_vals:
             max_obs_force_i = max(abs(float(v)) for v in c_f_vals)
         if c_r_finite and c_r_vals:
             max_obs_return_i = max(abs(float(v)) for v in c_r_vals)
 
         if all_comp_valid:
-            # 0 V points must not falsely trigger compliance or exceed zero-bias current ceiling.
-            z_rows = comp_df[comp_df["set_Force_V"].abs() <= 1e-6]
-            zero_v_comp_clean = bool(
-                not z_rows.empty
-                and not bool(z_rows["comp_Force_I"].fillna(False).astype(bool).any())
-                and not bool(z_rows["comp_Return_I"].fillna(False).astype(bool).any())
-                and all(abs(float(v)) <= zero_i_tol_a for v in z_rows["meas_Force_I_A"].tolist())
-                and all(abs(float(v)) <= zero_i_tol_a for v in z_rows["meas_Return_I_A"].tolist())
-            )
-
             comp_coord_col = (
                 "reported_Force_V" if "reported_Force_V" in comp_df.columns else "set_Force_V"
             )
-            nonzero_rows = comp_df[comp_df["set_Force_V"].abs() > 1e-6]
-            pre_clamp_ohmic_clean = (len(z_rows) + len(nonzero_rows)) == len(comp_df)
-            transition_pts_clean = pre_clamp_ohmic_clean
-            for _, row in nonzero_rows.iterrows():
+            zero_v_rows = 0
+            zero_v_ok = True
+            pre_clamp_ohmic_clean = True
+            transition_pts_clean = True
+
+            for row_pos in range(len(comp_df)):
+                row = comp_df.iloc[row_pos]
                 v_set = float(row["set_Force_V"])
+                fi = float(row["meas_Force_I_A"])
+                ri = float(row["meas_Return_I_A"])
+                c_force = bool(row["comp_Force_I"])
+                c_ret = bool(row["comp_Return_I"])
+                f_flags = f_flags_list[row_pos]
+                r_flags = r_flags_list[row_pos]
+                assert f_flags is not None and r_flags is not None
+
+                any_comp_flags = StatusFlag.THIS_COMPLIANCE | StatusFlag.OTHER_COMPLIANCE
+                force_any_comp = c_force or bool(f_flags & any_comp_flags)
+                ret_any_comp = c_ret or bool(r_flags & any_comp_flags)
+                force_local_comp = bool(f_flags & StatusFlag.THIS_COMPLIANCE)
+                ret_local_comp = bool(r_flags & StatusFlag.THIS_COMPLIANCE)
+
+                # 0 V points must not falsely trigger compliance or exceed zero-bias current.
+                if abs(v_set) <= 1e-6:
+                    zero_v_rows += 1
+                    if (
+                        force_any_comp
+                        or ret_any_comp
+                        or abs(fi) > zero_i_tol_a
+                        or abs(ri) > zero_i_tol_a
+                    ):
+                        zero_v_ok = False
+                    continue
+
                 v_raw = row[comp_coord_col]
                 if (
                     isinstance(v_raw, bool)
@@ -644,10 +698,6 @@ def run_resistor_hil(
                     transition_pts_clean = False
                     continue
                 v_coord = float(v_raw)
-                fi = float(row["meas_Force_I_A"])
-                ri = float(row["meas_Return_I_A"])
-                c_force = bool(row["comp_Force_I"])
-                c_ret = bool(row["comp_Return_I"])
 
                 is_pre_clamp = (
                     comp_tol_frac < 1.0
@@ -661,14 +711,16 @@ def run_resistor_hil(
                 i_exp = v_coord / expected_ohms
                 allowed_i_err = comp_tol_frac * abs(i_exp) + noise_floor_a
                 ohmic_ok = (
-                    not c_force
-                    and not c_ret
+                    not force_any_comp
+                    and not ret_any_comp
                     and abs(fi - i_exp) <= allowed_i_err
                     and abs((-ri) - i_exp) <= allowed_i_err
                 )
                 exp_sign = 1.0 if v_set >= 0.0 else -1.0
                 clamped_ok = (
                     c_force
+                    and force_local_comp
+                    and not ret_local_comp
                     and abs(fi - exp_sign * tight_icomp) <= clamp_tol_a
                     and abs((-ri) - exp_sign * tight_icomp) <= clamp_tol_a
                 )
@@ -687,6 +739,7 @@ def run_resistor_hil(
                     if not (ohmic_ok or clamped_ok):
                         transition_pts_clean = False
 
+            zero_v_comp_clean = bool(zero_v_rows > 0 and zero_v_ok)
             clamp_i_within_tol = bool(
                 expected_clamped_pts > 0
                 and clamped_pts_verified == expected_clamped_pts
@@ -701,6 +754,8 @@ def run_resistor_hil(
         "tight_icomp_a": tight_icomp,
         "clamp_tolerance_a": clamp_tol_a,
         "compliance_points_detected": comp_hits,
+        "local_force_compliance_points": comp_hits,
+        "unexpected_return_local_compliance_points": unexpected_ret_local_comp_pts,
         "expected_pre_clamp_points": expected_pre_clamp_pts,
         "pre_clamp_points_verified": pre_clamp_pts_verified,
         "pre_clamp_ohmic_clean": pre_clamp_ohmic_clean,
@@ -718,6 +773,7 @@ def run_resistor_hil(
         "passed": bool(
             comp_abort_mode is None
             and comp_hits > 0
+            and unexpected_ret_local_comp_pts == 0
             and all_comp_valid
             and zero_v_comp_clean
             and pre_clamp_ohmic_clean

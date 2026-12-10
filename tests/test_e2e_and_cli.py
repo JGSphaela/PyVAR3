@@ -2141,3 +2141,156 @@ def test_resistor_hil_rejects_unclamped_compliance_and_spoofed_low_nub(tmp_path)
         assert fchk["no_compliance_flags"] is False
         assert fchk["unexpected_compliance_points"] == 11
         assert fchk["within_tolerance"] is False
+
+
+def test_resistor_hil_requires_local_force_compliance_not_other_only(tmp_path):
+    # 0. Clean 1 kOhm run passes compliance_flag_check with Force=008 and Return=004 on clamp pts.
+    clean_rep = run_resistor_hil(
+        "sim://e5270b-resistor",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "clean_ok",
+    )
+    assert clean_rep["overall_pass"] is True
+    clean_chk = clean_rep["checks"]["compliance_flag_check"]
+    assert clean_chk["local_force_compliance_points"] == 4
+    assert clean_chk["unexpected_return_local_compliance_points"] == 0
+    assert clean_chk["passed"] is True
+
+    # Confirm the recovered 6-point compliance archive explicitly recorded Force=008, Return=004.
+    runs_root = tmp_path / "clean_ok"
+    comp_rec = next(
+        RunStore.recover(p)
+        for p in runs_root.iterdir()
+        if (
+            p.is_dir()
+            and (p / "manifest.json").is_file()
+            and len(RunStore.recover(p).dataframe) == 6
+        )
+    )
+    clamped_rows = comp_rec.dataframe[comp_rec.dataframe["set_Force_V"] >= 0.19]
+    assert len(clamped_rows) == 4
+    assert list(clamped_rows["status_Force_I"]) == ["008", "008", "008", "008"]
+    assert list(clamped_rows["status_Return_I"]) == ["004", "004", "004", "004"]
+
+    # 1. Spoofing 004 (OTHER_COMPLIANCE only) on both Force & Return at clamp points MUST fail.
+    both_other_idx = {"n": 0}
+
+    def _both_other_only_factory(_res, _to):
+        idx = both_other_idx["n"]
+        both_other_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _read_both_other() -> str:
+            payload = orig_read()
+            if idx == 2 and "WDv" in payload:
+                return payload.replace("008DI", "004DI").replace("008EI", "004EI")
+            return payload
+
+        tr.read = _read_both_other  # type: ignore[method-assign]
+        return tr
+
+    both_other_rep = run_resistor_hil(
+        "MOCK::HIL_BOTH_OTHER_ONLY",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "both_other",
+        transport_factory=_both_other_only_factory,
+    )
+    assert both_other_rep["overall_pass"] is False
+    bo_chk = both_other_rep["checks"]["compliance_flag_check"]
+    assert bo_chk["local_force_compliance_points"] == 0
+    assert bo_chk["compliance_points_detected"] == 0
+    assert bo_chk["clamped_points_verified"] == 0
+    assert bo_chk["passed"] is False
+
+    # 2. Swapping Force=004 (other-only) and Return=008 (unexpected local comp) MUST also fail.
+    swapped_idx = {"n": 0}
+
+    def _swapped_comp_factory(_res, _to):
+        idx = swapped_idx["n"]
+        swapped_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _read_swapped() -> str:
+            payload = orig_read()
+            if idx == 2 and "WDv" in payload:
+                return payload.replace("008DI", "004DI").replace("004EI", "008EI")
+            return payload
+
+        tr.read = _read_swapped  # type: ignore[method-assign]
+        return tr
+
+    swapped_rep = run_resistor_hil(
+        "MOCK::HIL_SWAPPED_COMP",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "swapped",
+        transport_factory=_swapped_comp_factory,
+    )
+    assert swapped_rep["overall_pass"] is False
+    sw_chk = swapped_rep["checks"]["compliance_flag_check"]
+    assert sw_chk["local_force_compliance_points"] == 0
+    assert sw_chk["unexpected_return_local_compliance_points"] == 4
+    assert sw_chk["clamped_points_verified"] == 0
+    assert sw_chk["passed"] is False
+
+    # 3. FMT 11 alpha 'T' (other-only) on both Force & Return at clamp points MUST also fail.
+    fmt11_other_idx = {"n": 0}
+
+    def _fmt11_other_factory(_res, _to):
+        idx = fmt11_other_idx["n"]
+        fmt11_other_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.B1500,
+            dut=ResistorDUT(slot_a=1, slot_b=2, resistance_ohm=1000.0),
+            step_delay_sim_s=0.02 if idx == 3 else 0.0,
+        )
+        tr = MockVisaTransport(emu)
+        orig_read = tr.read
+
+        def _read_fmt11_other() -> str:
+            payload = orig_read()
+            if idx == 2 and "WAV" in payload:
+                return payload.replace("CAI", "TAI").replace("CBI", "TBI")
+            return payload
+
+        tr.read = _read_fmt11_other  # type: ignore[method-assign]
+        return tr
+
+    fmt11_rep = run_resistor_hil(
+        "MOCK::HIL_FMT11_OTHER",
+        family=InstrumentFamily.B1500,
+        force_slot=1,
+        sense_slot=2,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "fmt11_other",
+        transport_factory=_fmt11_other_factory,
+    )
+    assert fmt11_rep["overall_pass"] is False
+    f11_chk = fmt11_rep["checks"]["compliance_flag_check"]
+    assert f11_chk["local_force_compliance_points"] == 0
+    assert f11_chk["clamped_points_verified"] == 0
+    assert f11_chk["passed"] is False

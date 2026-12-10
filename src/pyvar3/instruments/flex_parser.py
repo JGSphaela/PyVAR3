@@ -138,6 +138,18 @@ _ONE_CHAR_STATUS_TO_FLAGS: dict[str, StatusFlag] = {
     "S": StatusFlag.SEARCH_AUTO_STOPPED,
 }
 
+
+def decode_status_code(status_code: str) -> StatusFlag:
+    """Decode a FLEX 3-digit bitmask or 1-char alpha status code into ``StatusFlag``."""
+    token = status_code.strip()
+    if len(token) == 3 and token.isdigit():
+        code_int = int(token)
+        if code_int <= 255:
+            return StatusFlag(code_int)
+    if token in _ONE_CHAR_STATUS_TO_FLAGS:
+        return _ONE_CHAR_STATUS_TO_FLAGS[token]
+    raise ValueError(f"Unknown FLEX status code: {status_code!r}")
+
 # Full-token strict regexes (no prefix matching; E5260-90010 Ed. 4 p. 1-27 exact sign & widths).
 _FLEX_NUM_12 = r"[+-](?:\d\.\d{5}|\d{2}\.\d{4}|\d{3}\.\d{3})E[+-]\d{2}"
 _FLEX_NUM_13 = r"[+-](?:\d\.\d{6}|\d{2}\.\d{5}|\d{3}\.\d{4})E[+-]\d{2}"

@@ -98,12 +98,18 @@ class _SerialTaskRunner:
     def _ensure_started(self) -> None:
         if self._thread is not None:
             return
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._worker_loop,
             name=self._name,
             daemon=True,
         )
-        self._thread.start()
+        started = False
+        try:
+            thread.start()
+            started = True
+        finally:
+            if started or thread.is_alive() or thread.ident is not None:
+                self._thread = thread
 
     def _worker_loop(self) -> None:
         while True:
@@ -184,10 +190,11 @@ class _SerialTaskRunner:
         return outcome[0]
 
     def close(self) -> None:
-        if self._thread is not None:
+        th = self._thread
+        self._thread = None
+        if th is not None and (th.ident is not None or th.is_alive()):
             self._queue.put(None)
-            self._thread.join()
-            self._thread = None
+            th.join()
 
 
 def _wait_event_cancellable(
@@ -330,6 +337,9 @@ class SweepCallbackQueue:
             local_observer_errors: list[str] = []
             run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
             done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
+            worker_entered = threading.Event()
+            worker_started = False
+            worker_done_received = False
 
             def _emit_local_chunk(ch: SweepChunk) -> None:
                 run_queue.put(("chunk", ch))
@@ -341,6 +351,7 @@ class SweepCallbackQueue:
                 run_queue.put(("xe_in_flight", None))
 
             def _visa_worker() -> None:
+                worker_entered.set()
                 res: RunResult | None = None
                 exc: BaseException | None = None
                 try:
@@ -366,29 +377,48 @@ class SweepCallbackQueue:
                 name="pyvar3-visa-worker",
                 daemon=True,
             )
-            worker.start()
 
             def _abort_worker_nonblocking(reason_str: str) -> None:
                 _changed, listeners = token._transition_active_abort(reason_str)
                 if listeners:
-                    threading.Thread(
-                        target=CancellationToken._invoke_listeners,
-                        args=(listeners,),
-                        name="pyvar3-abort-listeners",
-                        daemon=True,
-                    ).start()
+                    try:
+                        threading.Thread(
+                            target=CancellationToken._invoke_listeners,
+                            args=(listeners,),
+                            name="pyvar3-abort-listeners",
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        pass
 
             coordinator_exc: BaseException | None = None
             join_sigint_received = False
+            abort_issued = False
             try:
+                with _defer_sigint_during_shutdown() as start_sigint:
+                    worker.start()
+                    worker_started = True
+                if start_sigint.received:
+                    raise KeyboardInterrupt("SIGINT received while starting VISA worker")
+
                 while True:
                     while True:
                         try:
                             kind, payload = run_queue.get(timeout=0.025)
                             break
                         except queue.Empty:
+                            if not worker.is_alive():
+                                try:
+                                    kind, payload = run_queue.get_nowait()
+                                    break
+                                except queue.Empty as empty_exc:
+                                    raise RuntimeError(
+                                        "VISA worker exited unexpectedly before publishing "
+                                        "completion"
+                                    ) from empty_exc
                             continue
                     if kind == "_done":
+                        worker_done_received = True
                         break
                     self._dispatch_item(
                         kind,
@@ -402,19 +432,53 @@ class SweepCallbackQueue:
                 coordinator_exc = exc
                 raise
             finally:
-                if coordinator_exc is not None or worker.is_alive():
-                    _abort_worker_nonblocking(
-                        type(coordinator_exc).__name__
-                        if coordinator_exc is not None
-                        else "Coordinator exited"
-                    )
-                with _defer_sigint_during_shutdown() as join_sigint:
-                    while worker.is_alive():
-                        try:
-                            worker.join(timeout=0.05)
-                        except KeyboardInterrupt:
-                            _abort_worker_nonblocking("KeyboardInterrupt")
-                join_sigint_received = join_sigint.received
+                while True:
+                    try:
+                        with _defer_sigint_during_shutdown() as join_sigint:
+                            worker_launched = (
+                                worker_started
+                                or worker.is_alive()
+                                or worker.ident is not None
+                                or worker_entered.is_set()
+                            )
+                            if (
+                                worker_launched
+                                and not worker_done_received
+                                and (worker.is_alive() or done_box[0] is None)
+                                and not abort_issued
+                            ):
+                                _abort_worker_nonblocking(
+                                    type(coordinator_exc).__name__
+                                    if coordinator_exc is not None
+                                    else "Coordinator exited"
+                                )
+                                abort_issued = True
+                            if worker_launched:
+                                while worker.is_alive() or (
+                                    worker_entered.is_set() and done_box[0] is None
+                                ):
+                                    try:
+                                        worker.join(timeout=0.05)
+                                    except RuntimeError:
+                                        if not worker.is_alive() and done_box[0] is not None:
+                                            break
+                                        time.sleep(0.005)
+                                    except KeyboardInterrupt:
+                                        join_sigint_received = True
+                                        if (
+                                            not worker_done_received
+                                            and (worker.is_alive() or done_box[0] is None)
+                                            and not abort_issued
+                                        ):
+                                            _abort_worker_nonblocking("KeyboardInterrupt")
+                                            abort_issued = True
+                        if join_sigint.received:
+                            join_sigint_received = True
+                        break
+                    except KeyboardInterrupt:
+                        join_sigint_received = True
+                        continue
+
                 if coordinator_exc is not None:
                     if done_box[0] is not None:
                         _w_res, w_exc = done_box[0]
@@ -545,7 +609,13 @@ class SweepEngine:
                 "pyvar3-callback-worker", base_ctx=caller_ctx
             )
             in_flight_hooks: list[
-                tuple[threading.Thread, threading.Event, threading.Event, list[Exception]]
+                tuple[
+                    threading.Thread,
+                    threading.Event,
+                    threading.Event,
+                    list[Exception],
+                    list[BaseException],
+                ]
             ] = []
             deferred_logs: list[tuple[int, str, tuple[Any, ...]]] = []
             teardown_interrupt: BaseException | None = None
@@ -733,7 +803,13 @@ class SweepEngine:
                                     )
 
                                     if not acquisition_terminal:
-                                        for _h_th, h_done, h_wake, _h_exc in curve_hooks:
+                                        for (
+                                            _h_th,
+                                            h_done,
+                                            h_wake,
+                                            _h_exc,
+                                            _h_fatal,
+                                        ) in curve_hooks:
                                             _wait_event_cancellable(
                                                 h_done,
                                                 h_wake,
@@ -846,6 +922,16 @@ class SweepEngine:
                                                         (curve.curve_index, commit_exc),
                                                     )
                                                 )
+
+                                    hook_fatal_excs = [
+                                        h_fatal[0]
+                                        for *_rest, h_fatal in curve_hooks
+                                        if h_fatal
+                                    ]
+                                    if hook_fatal_excs:
+                                        if primary_exc is None:
+                                            primary_exc = hook_fatal_excs[0]
+                                        break
 
                                     # Recheck cancellation after commit BEFORE entering observers.
                                     _handle_mid_step_cancel()
@@ -1119,16 +1205,56 @@ class SweepEngine:
             assert shutdown_report is not None
 
             # Outputs are now confirmed safe / VISA closed; join background workers before finalize.
-            store_runner.close()
-            callback_runner.close()
-            for h_thread, _h_done, _h_wake, h_exc in in_flight_hooks:
-                h_thread.join()
+            for w_runner, w_label in (
+                (store_runner, "store worker"),
+                (callback_runner, "callback worker"),
+            ):
+                try:
+                    w_runner.close()
+                except BaseException as close_w_exc:
+                    deferred_logs.append(
+                        (
+                            logging.ERROR,
+                            "Failed shutting down %s: %s",
+                            (w_label, close_w_exc),
+                        )
+                    )
+                    if primary_exc is None:
+                        primary_exc = close_w_exc
+                    else:
+                        attach_exception_note(
+                            primary_exc, f"Failed shutting down {w_label}: {close_w_exc}"
+                        )
+            for h_thread, _h_done, _h_wake, h_exc, h_fatal in in_flight_hooks:
+                if h_thread.ident is not None or h_thread.is_alive():
+                    try:
+                        h_thread.join()
+                    except BaseException as join_exc:
+                        deferred_logs.append(
+                            (
+                                logging.ERROR,
+                                "Failed joining in-flight hook thread: %s",
+                                (join_exc,),
+                            )
+                        )
+                        if primary_exc is None:
+                            primary_exc = join_exc
+                        else:
+                            attach_exception_note(
+                                primary_exc,
+                                f"Failed joining in-flight hook thread: {join_exc}",
+                            )
                 for hook_err in h_exc:
                     observer_errors.append(f"on_xe_in_flight error: {hook_err}")
+                    deferred_logs.append(
+                        (logging.ERROR, "on_xe_in_flight callback failed: %s", (hook_err,))
+                    )
+                if h_fatal and primary_exc is None:
+                    primary_exc = h_fatal[0]
 
             if primary_exc is not None:
                 req_state = "FAILED"
-                err_str = str(primary_exc)
+                err_str = str(primary_exc) or type(primary_exc).__name__
             elif aborted_flag:
                 req_state = "ABORTED"
                 err_str = f"Aborted ({abort_mode})"

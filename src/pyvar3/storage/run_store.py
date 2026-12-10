@@ -1152,16 +1152,46 @@ def _validate_manifest_metadata(
                         req_const_map[cb["role"].strip()] = cb
 
                 prot_raw = req_plan.get("protection")
-                req_explicit_comp = (
-                    prot_raw.get("require_explicit_compliance", True)
-                    if isinstance(prot_raw, dict)
-                    else True
-                )
+                req_explicit_comp = True
+                if "protection" in req_plan and prot_raw is not None:
+                    if not isinstance(prot_raw, dict):
+                        errors.append("manifest.json requested_plan.protection must be an object")
+                    else:
+                        raw_exp_c = prot_raw.get("require_explicit_compliance", True)
+                        if not isinstance(raw_exp_c, bool):
+                            errors.append(
+                                "manifest.json requested_plan.protection."
+                                f"require_explicit_compliance invalid: {raw_exp_c!r}"
+                            )
+                        else:
+                            req_explicit_comp = raw_exp_c
+
                 acq_raw = req_plan.get("acquisition")
                 acq_dict = acq_raw if isinstance(acq_raw, dict) else {}
-                adc_mode_val = acq_dict.get("adc_mode", 0)
-                adc_n_val = acq_dict.get("adc_n", 1)
-                auto_zero_val = acq_dict.get("auto_zero", False)
+                adc_mode_raw = acq_dict.get("adc_mode", 0)
+                adc_n_raw = acq_dict.get("adc_n", 1)
+                auto_zero_raw = acq_dict.get("auto_zero", False)
+                adc_meta_valid = True
+                if isinstance(adc_mode_raw, bool) or not isinstance(adc_mode_raw, int):
+                    errors.append(
+                        "manifest.json requested_plan.acquisition.adc_mode invalid: "
+                        f"{adc_mode_raw!r}"
+                    )
+                    adc_meta_valid = False
+                if isinstance(adc_n_raw, bool) or not isinstance(adc_n_raw, int):
+                    errors.append(
+                        f"manifest.json requested_plan.acquisition.adc_n invalid: {adc_n_raw!r}"
+                    )
+                    adc_meta_valid = False
+                if not isinstance(auto_zero_raw, bool):
+                    errors.append(
+                        "manifest.json requested_plan.acquisition.auto_zero invalid: "
+                        f"{auto_zero_raw!r}"
+                    )
+                    adc_meta_valid = False
+                adc_mode_val = adc_mode_raw if adc_meta_valid else 0
+                adc_n_val = adc_n_raw if adc_meta_valid else 1
+                auto_zero_val = auto_zero_raw if isinstance(auto_zero_raw, bool) else False
                 used_adcs: set[int] = set()
                 for t_raw in req_terms_raw:
                     if t_raw.get("measure_current", True) or t_raw.get("measure_voltage", False):
@@ -1219,21 +1249,29 @@ def _validate_manifest_metadata(
                             )
                         exp_i_code = t_raw.get("current_range_code", 0)
                         exp_v_code = t_raw.get("voltage_range_code", 0)
-                        if (
-                            not isinstance(exp_i_code, bool)
-                            and isinstance(exp_i_code, int)
-                            and ch_obj.get("programmed_current_range")
-                            != (_describe_current_range(exp_i_code) if t_meas_i else None)
+                        if isinstance(exp_i_code, bool) or not isinstance(exp_i_code, int):
+                            err_msg = (
+                                f"manifest.json requested_plan.terminals[{c_idx}]."
+                                f"current_range_code invalid: {exp_i_code!r}"
+                            )
+                            if err_msg not in errors:
+                                errors.append(err_msg)
+                        elif ch_obj.get("programmed_current_range") != (
+                            _describe_current_range(exp_i_code) if t_meas_i else None
                         ):
                             errors.append(
                                 f"manifest.json effective_plan.channels[{c_idx}] "
                                 "programmed_current_range disagrees with terminal"
                             )
-                        if (
-                            not isinstance(exp_v_code, bool)
-                            and isinstance(exp_v_code, int)
-                            and ch_obj.get("programmed_voltage_range")
-                            != (_describe_voltage_range(exp_v_code) if t_meas_v else None)
+                        if isinstance(exp_v_code, bool) or not isinstance(exp_v_code, int):
+                            err_msg = (
+                                f"manifest.json requested_plan.terminals[{c_idx}]."
+                                f"voltage_range_code invalid: {exp_v_code!r}"
+                            )
+                            if err_msg not in errors:
+                                errors.append(err_msg)
+                        elif ch_obj.get("programmed_voltage_range") != (
+                            _describe_voltage_range(exp_v_code) if t_meas_v else None
                         ):
                             errors.append(
                                 f"manifest.json effective_plan.channels[{c_idx}] "
@@ -1276,10 +1314,12 @@ def _validate_manifest_metadata(
                                 f"manifest.json effective_plan.channels[{c_idx}].axis_kind "
                                 f"({ch_obj.get('axis_kind')!r}) disagrees with {exp_axis_kind!r}"
                             )
-                        if (
-                            not isinstance(exp_src_rng, bool)
-                            and isinstance(exp_src_rng, int)
-                        ):
+                        if isinstance(exp_src_rng, bool) or not isinstance(exp_src_rng, int):
+                            errors.append(
+                                "manifest.json requested_plan source_range_code invalid for "
+                                f"terminal {t_role!r}: {exp_src_rng!r}"
+                            )
+                        else:
                             exp_mode = "AUTO" if exp_src_rng == 0 else "LIMITED_AUTO"
                             exp_floor = (
                                 None
@@ -1305,10 +1345,20 @@ def _validate_manifest_metadata(
                                 else None
                             )
                         )
+                        exp_comp_valid = (
+                            exp_comp is not None
+                            and not isinstance(exp_comp, bool)
+                            and isinstance(exp_comp, (int, float))
+                            and math.isfinite(float(exp_comp))
+                        )
                         actual_comp = ch_obj.get("source_compliance_a")
-                        if (
-                            exp_comp is None
-                            or isinstance(actual_comp, bool)
+                        if not exp_comp_valid:
+                            errors.append(
+                                f"manifest.json requested_plan compliance invalid for {t_role!r}: "
+                                f"{exp_comp!r}"
+                            )
+                        elif (
+                            isinstance(actual_comp, bool)
                             or not isinstance(actual_comp, (int, float))
                             or not math.isfinite(float(actual_comp))
                             or not math.isclose(
@@ -1332,6 +1382,15 @@ def _validate_manifest_metadata(
                                     f"power_compliance_w ({actual_pcomp!r}) expected None"
                                 )
                         elif (
+                            isinstance(exp_pcomp, bool)
+                            or not isinstance(exp_pcomp, (int, float))
+                            or not math.isfinite(float(exp_pcomp))
+                        ):
+                            errors.append(
+                                "manifest.json requested_plan.inner_sweep.power_compliance_w "
+                                f"invalid: {exp_pcomp!r}"
+                            )
+                        elif (
                             isinstance(actual_pcomp, bool)
                             or not isinstance(actual_pcomp, (int, float))
                             or not math.isfinite(float(actual_pcomp))
@@ -1349,48 +1408,98 @@ def _validate_manifest_metadata(
                             )
 
                         t_adc_raw = t_raw.get("adc_type", int(ADCType.HSADC))
-                        try:
-                            t_adc = ADCType(t_adc_raw)
-                        except ValueError:
-                            t_adc = ADCType.HSADC
-                        exp_adc_pair = hsadc_pair if t_adc == ADCType.HSADC else hradc_pair
-                        if (
-                            ch_obj.get("adc_type") != t_adc.name
-                            or ch_obj.get("adc_type_code") != int(t_adc)
-                            or ch_obj.get("adc_integration_mode") != exp_adc_pair[0]
-                            or ch_obj.get("adc_integration_mode_name")
-                            != _ADC_INTEGRATION_MODE_NAMES.get(
-                                exp_adc_pair[0], str(exp_adc_pair[0])
+                        t_adc: ADCType | None = None
+                        if isinstance(t_adc_raw, bool) or not isinstance(t_adc_raw, int):
+                            err_msg = (
+                                f"manifest.json requested_plan.terminals[{c_idx}].adc_type "
+                                f"invalid: {t_adc_raw!r}"
                             )
-                            or ch_obj.get("adc_integration_n") != exp_adc_pair[1]
-                            or ch_obj.get("auto_zero") != auto_zero_val
-                            or ch_obj.get("filter_enabled") != t_raw.get("filter_enabled", False)
-                        ):
+                            if err_msg not in errors:
+                                errors.append(err_msg)
+                        else:
+                            try:
+                                t_adc = ADCType(t_adc_raw)
+                            except ValueError:
+                                err_msg = (
+                                    f"manifest.json requested_plan.terminals[{c_idx}].adc_type "
+                                    f"invalid: {t_adc_raw!r}"
+                                )
+                                if err_msg not in errors:
+                                    errors.append(err_msg)
+
+                        t_filter_raw = t_raw.get("filter_enabled", False)
+                        if not isinstance(t_filter_raw, bool):
                             errors.append(
-                                f"manifest.json effective_plan.channels[{c_idx}] ADC/filter "
-                                f"provenance disagrees with requested_plan"
+                                f"manifest.json requested_plan.terminals[{c_idx}]."
+                                f"filter_enabled invalid: {t_filter_raw!r}"
                             )
 
-                exp_sim_ok = all(
-                    t.get("adc_type", int(ADCType.HSADC)) == int(ADCType.HSADC)
-                    and (
-                        t.get("voltage_range_code", 0)
-                        if t.get("measure_voltage", False)
-                        else t.get("current_range_code", 0)
+                        if t_adc is not None and adc_meta_valid and isinstance(t_filter_raw, bool):
+                            exp_adc_pair = hsadc_pair if t_adc == ADCType.HSADC else hradc_pair
+                            if (
+                                ch_obj.get("adc_type") != t_adc.name
+                                or ch_obj.get("adc_type_code") != int(t_adc)
+                                or ch_obj.get("adc_integration_mode") != exp_adc_pair[0]
+                                or ch_obj.get("adc_integration_mode_name")
+                                != _ADC_INTEGRATION_MODE_NAMES.get(
+                                    exp_adc_pair[0], str(exp_adc_pair[0])
+                                )
+                                or ch_obj.get("adc_integration_n") != exp_adc_pair[1]
+                                or ch_obj.get("auto_zero") != auto_zero_val
+                                or ch_obj.get("filter_enabled") != t_filter_raw
+                            ):
+                                errors.append(
+                                    f"manifest.json effective_plan.channels[{c_idx}] ADC/filter "
+                                    f"provenance disagrees with requested_plan"
+                                )
+
+                sim_inputs_valid = True
+                exp_sim_ok = True
+                for t_idx, t_raw in enumerate(req_terms_raw):
+                    if not (
+                        t_raw.get("measure_current", True) or t_raw.get("measure_voltage", False)
+                    ):
+                        continue
+                    t_adc_v = t_raw.get("adc_type", int(ADCType.HSADC))
+                    if isinstance(t_adc_v, bool) or not isinstance(t_adc_v, int):
+                        err_msg = (
+                            f"manifest.json requested_plan.terminals[{t_idx}].adc_type invalid: "
+                            f"{t_adc_v!r}"
+                        )
+                        if err_msg not in errors:
+                            errors.append(err_msg)
+                        sim_inputs_valid = False
+                        continue
+                    rng_field = (
+                        "voltage_range_code"
+                        if t_raw.get("measure_voltage", False)
+                        else "current_range_code"
                     )
-                    < 0
-                    for t in req_terms_raw
-                    if t.get("measure_current", True) or t.get("measure_voltage", False)
-                )
-                if "simultaneous_measurement_eligible" in eff_plan and (
-                    not isinstance(eff_plan["simultaneous_measurement_eligible"], bool)
-                    or eff_plan["simultaneous_measurement_eligible"] != exp_sim_ok
-                ):
-                    errors.append(
-                        "manifest.json effective_plan.simultaneous_measurement_eligible "
-                        f"({eff_plan.get('simultaneous_measurement_eligible')!r}) disagrees "
-                        f"with requested_plan ({exp_sim_ok})"
-                    )
+                    t_rng_v = t_raw.get(rng_field, 0)
+                    if isinstance(t_rng_v, bool) or not isinstance(t_rng_v, int):
+                        err_msg = (
+                            f"manifest.json requested_plan.terminals[{t_idx}].{rng_field} invalid: "
+                            f"{t_rng_v!r}"
+                        )
+                        if err_msg not in errors:
+                            errors.append(err_msg)
+                        sim_inputs_valid = False
+                        continue
+                    if t_adc_v != int(ADCType.HSADC) or not (t_rng_v < 0):
+                        exp_sim_ok = False
+
+                if "simultaneous_measurement_eligible" in eff_plan:
+                    actual_sim = eff_plan["simultaneous_measurement_eligible"]
+                    if not isinstance(actual_sim, bool):
+                        errors.append(
+                            "manifest.json effective_plan.simultaneous_measurement_eligible "
+                            f"({actual_sim!r}) must be a bool"
+                        )
+                    elif sim_inputs_valid and actual_sim != exp_sim_ok:
+                        errors.append(
+                            "manifest.json effective_plan.simultaneous_measurement_eligible "
+                            f"({actual_sim!r}) disagrees with requested_plan ({exp_sim_ok})"
+                        )
 
                 if "preview_commands" in eff_plan:
                     preview_raw = eff_plan["preview_commands"]
@@ -1403,9 +1512,9 @@ def _validate_manifest_metadata(
                         )
                     elif (
                         not isinstance(eff_fmt, bool)
-                        and isinstance(eff_fmt, int)
+                        and eff_fmt in (1, 5, 11, 15, 21, 25)
                         and not isinstance(eff_fmt_mode, bool)
-                        and isinstance(eff_fmt_mode, int)
+                        and eff_fmt_mode in (0, 1)
                         and eff_family is not None
                         and req_inner_role in req_rts
                     ):
@@ -1418,21 +1527,39 @@ def _validate_manifest_metadata(
                         inner_comp = req_inner_raw.get("current_compliance_a")
                         if inner_comp is None and req_explicit_comp is False:
                             inner_comp = _DEFAULT_UNSPECIFIED_ICOMP_A
+                        inner_src_rng = req_inner_raw.get("source_range_code", 0)
+                        inner_mode_raw = req_inner_raw.get(
+                            "mode", int(SweepMode.LINEAR_SINGLE)
+                        )
+                        inner_pcomp = req_inner_raw.get("power_compliance_w")
                         if (
                             inner_comp is not None
                             and not isinstance(inner_comp, bool)
                             and isinstance(inner_comp, (int, float))
+                            and math.isfinite(float(inner_comp))
+                            and not isinstance(inner_src_rng, bool)
+                            and isinstance(inner_src_rng, int)
+                            and not isinstance(inner_mode_raw, bool)
+                            and isinstance(inner_mode_raw, int)
+                            and (
+                                inner_pcomp is None
+                                or (
+                                    not isinstance(inner_pcomp, bool)
+                                    and isinstance(inner_pcomp, (int, float))
+                                    and math.isfinite(float(inner_pcomp))
+                                )
+                            )
                         ):
                             try:
                                 exp_wv_cmd = fc.cmd_voltage_sweep(
                                     channel=req_rts[req_inner_role],
-                                    mode=req_inner_raw.get("mode", int(SweepMode.LINEAR_SINGLE)),
-                                    v_range=req_inner_raw.get("source_range_code", 0),
+                                    mode=inner_mode_raw,
+                                    v_range=inner_src_rng,
                                     start=req_inner_raw.get("start_v"),
                                     stop=req_inner_raw.get("stop_v"),
                                     step=req_inner_raw.get("steps"),
                                     icomp=inner_comp,
-                                    pcomp=req_inner_raw.get("power_compliance_w"),
+                                    pcomp=inner_pcomp,
                                     family=eff_family,
                                 )
                             except Exception:
@@ -2282,7 +2409,10 @@ class RunStore:
         except Exception as exc:
             spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
 
-        manifest_errors = _validate_manifest_metadata(manifest, spec, spec_error)
+        try:
+            manifest_errors = _validate_manifest_metadata(manifest, spec, spec_error)
+        except Exception as exc:
+            manifest_errors = [f"Invalid manifest.json metadata ({exc})"]
         if status_loaded and "manifest_sha256" in status and status["manifest_sha256"] is not None:
             exp_msha = status["manifest_sha256"]
             if not isinstance(exp_msha, str) or exp_msha != actual_manifest_sha:

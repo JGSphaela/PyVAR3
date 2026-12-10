@@ -821,15 +821,55 @@ class FlexInstrumentEmulator:
             ch_comp_hit: dict[int, bool] = {}
             ch_overrange: dict[int, bool] = {}
 
+            candidate_pair: tuple[int, int] | None = None
+            if (
+                isinstance(self.dut, ResistorDUT)
+                and self.dut.slot_b is not None
+                and self.dut.slot_a in self.enabled_channels
+                and self.dut.slot_b in self.enabled_channels
+            ):
+                candidate_pair = (self.dut.slot_a, self.dut.slot_b)
+            elif len(self.enabled_channels) == 2:
+                ch_a, ch_b = sorted(self.enabled_channels)
+                if math.isclose(
+                    raw_currents.get(ch_a, 0.0),
+                    -raw_currents.get(ch_b, 0.0),
+                    rel_tol=1e-9,
+                    abs_tol=1e-15,
+                ):
+                    candidate_pair = (ch_a, ch_b)
+
+            series_resistor_pair: tuple[int, int] | None = None
+            if candidate_pair is not None:
+                slot_a, slot_b = candidate_pair
+                icomp_a = (
+                    cfg.icomp_a if slot_a == cfg.channel else self.forced_icomp.get(slot_a, 100e-6)
+                )
+                icomp_b = (
+                    cfg.icomp_a if slot_b == cfg.channel else self.forced_icomp.get(slot_b, 100e-6)
+                )
+                i_raw_a = raw_currents.get(slot_a, 0.0)
+                i_lim = min(icomp_a, icomp_b)
+                if abs(i_raw_a) >= i_lim and i_raw_a != 0.0:
+                    i_c = math.copysign(i_lim, i_raw_a)
+                    clamped[slot_a] = i_c
+                    clamped[slot_b] = -i_c
+                    ch_comp_hit[slot_a] = icomp_a <= icomp_b + 1e-18
+                    ch_comp_hit[slot_b] = icomp_b <= icomp_a + 1e-18
+                    series_resistor_pair = (slot_a, slot_b)
+
             for ch in self.enabled_channels:
-                i_raw = raw_currents.get(ch, 0.0)
-                icomp = self.forced_icomp.get(ch, 100e-6)
-                if ch == cfg.channel:
-                    icomp = cfg.icomp_a
-                hit = abs(i_raw) >= icomp
-                i_meas = math.copysign(icomp, i_raw) if hit and i_raw != 0.0 else i_raw
-                clamped[ch] = i_meas
-                ch_comp_hit[ch] = hit
+                if series_resistor_pair is not None and ch in series_resistor_pair:
+                    i_meas = clamped[ch]
+                else:
+                    i_raw = raw_currents.get(ch, 0.0)
+                    icomp = self.forced_icomp.get(ch, 100e-6)
+                    if ch == cfg.channel:
+                        icomp = cfg.icomp_a
+                    hit = abs(i_raw) >= icomp
+                    i_meas = math.copysign(icomp, i_raw) if hit and i_raw != 0.0 else i_raw
+                    clamped[ch] = i_meas
+                    ch_comp_hit[ch] = hit
 
                 # Fixed current range overflow check (RI < 0).
                 ri_code = self.ri.get(ch, 0)

@@ -5,6 +5,7 @@ import contextvars
 import errno
 import json
 import os
+import queue
 import sqlite3
 import subprocess
 import sys
@@ -61,6 +62,7 @@ from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.dut_models import ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
+from pyvar3.storage.run_store import RunStore
 
 
 def _resistor_plan(*, outer: bool = False) -> ExperimentPlan:
@@ -4875,6 +4877,7 @@ from pyvar3.instruments.safety import SafetyState
 from pyvar3.sim.dut_models import ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
+from pyvar3.storage.run_store import RunStore
 
 out_root = Path(sys.argv[1])
 pyvar_log = logging.getLogger("pyvar3")
@@ -5162,3 +5165,378 @@ def test_callback_queue_system_exit_aborts_worker_and_reuse_after_ctrl_c_isolate
     assert res2.completed_chunks == 2
     assert res2.run_dir.parent == tmp_path / "reuse_2"
     assert emu_ok2.enabled_channels == set()
+
+
+def test_callback_queue_sigint_during_start_and_abort_transition_and_normal_completion_token(
+    tmp_path,
+):
+    # (a) Subprocess: real default SIGINT delivered inside delayed Thread.start() after worker
+    #     sends XE MUST still abort/join VISA worker and disconnect outputs before unwinding;
+    # (b) Subprocess: SystemExit in on_xe_in_flight + real default SIGINT delivered at
+    #     _transition_active_abort MUST also abort/join VISA worker and disconnect outputs.
+    child_code = r"""
+import queue
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancellationToken, CancelMode, SafetyState
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+out_root = Path(sys.argv[1])
+plan = ExperimentPlan(
+    name="cbq_sigint_edge",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=11, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+# (a) Delay Thread.start() until worker emits XE, then raise real default SIGINT before returning.
+emu_a = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.04,
+)
+tr_a = MockVisaTransport(emu_a)
+orig_write_a = tr_a.write
+xe_sent_a = threading.Event()
+
+def _watch_xe_a(cmd: str) -> None:
+    orig_write_a(cmd)
+    if cmd.strip().upper() == "XE":
+        xe_sent_a.set()
+
+tr_a.write = _watch_xe_a  # type: ignore[method-assign]
+backend_a = E5270BBackend("MOCK::CBQ_START_KI", transport_factory=lambda _r, _t: tr_a)
+tok_a = CancellationToken()
+cbq_a = SweepCallbackQueue()
+
+orig_thread_start = threading.Thread.start
+
+def _delayed_start_with_sigint(self: threading.Thread) -> None:
+    orig_thread_start(self)
+    if self.name == "pyvar3-visa-worker":
+        assert xe_sent_a.wait(timeout=5.0), "Worker never sent XE"
+        signal.raise_signal(signal.SIGINT)
+
+threading.Thread.start = _delayed_start_with_sigint  # type: ignore[method-assign]
+try:
+    try:
+        cbq_a.run_on_worker(
+            SweepEngine(backend_a),
+            plan,
+            out_root / "start_ki",
+            cancel_token=tok_a,
+        )
+        raise AssertionError("Expected KeyboardInterrupt from delayed worker.start() SIGINT")
+    except KeyboardInterrupt:
+        pass
+finally:
+    threading.Thread.start = orig_thread_start  # type: ignore[method-assign]
+
+assert not any(
+    t.name == "pyvar3-visa-worker" and t.is_alive() for t in threading.enumerate()
+), "VISA worker thread still alive after coordinator return"
+assert tok_a.mode == CancelMode.ACTIVE_ABORT
+assert emu_a.enabled_channels == set()
+assert emu_a.forced_voltages == {}
+assert backend_a.session.is_open is False
+assert backend_a.safety_latch.snapshot().state == SafetyState.SAFE
+writes_a = [cmd for op, cmd in tr_a.history if op == "WRITE"]
+assert "AB" in writes_a and "IN" in writes_a and "CL" in writes_a and "CM 0" in writes_a
+
+# (b) SystemExit inside on_xe_in_flight + real default SIGINT just before abort transition.
+emu_b = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.04,
+)
+tr_b = MockVisaTransport(emu_b)
+backend_b = E5270BBackend("MOCK::CBQ_TRANS_KI", transport_factory=lambda _r, _t: tr_b)
+tok_b = CancellationToken()
+cbq_b = SweepCallbackQueue()
+orig_trans_b = tok_b._transition_active_abort
+sigint_fired_b = {"done": False}
+
+def _trans_with_sigint(reason: str = "Operator requested active abort"):
+    if not sigint_fired_b["done"]:
+        sigint_fired_b["done"] = True
+        signal.raise_signal(signal.SIGINT)
+    return orig_trans_b(reason)
+
+tok_b._transition_active_abort = _trans_with_sigint  # type: ignore[method-assign]
+
+def _raise_exit_b() -> None:
+    raise SystemExit(9)
+
+caught_b: BaseException | None = None
+try:
+    cbq_b.run_on_worker(
+        SweepEngine(backend_b),
+        plan,
+        out_root / "trans_ki",
+        cancel_token=tok_b,
+        on_xe_in_flight=_raise_exit_b,
+    )
+    raise AssertionError("Expected SystemExit from on_xe_in_flight")
+except BaseException as exc:
+    caught_b = exc
+
+assert isinstance(caught_b, SystemExit) and caught_b.code == 9
+notes_b = getattr(caught_b, "__notes__", ()) or ()
+assert any("SIGINT" in str(n) for n in notes_b)
+assert not any(
+    t.name == "pyvar3-visa-worker" and t.is_alive() for t in threading.enumerate()
+)
+assert tok_b.mode == CancelMode.ACTIVE_ABORT
+assert emu_b.enabled_channels == set()
+assert emu_b.forced_voltages == {}
+assert backend_b.session.is_open is False
+assert backend_b.safety_latch.snapshot().state == SafetyState.SAFE
+writes_b = [cmd for op, cmd in tr_b.history if op == "WRITE"]
+assert "IN" in writes_b and "CL" in writes_b and "CM 0" in writes_b
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "cbq_sub")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+    plan = ExperimentPlan(
+        name="cbq_norm_and_start_err",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (c) Delayed worker exit after publishing _done MUST NOT mutate token or fire abort listener.
+    emu_c = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_c = E5270BBackend(
+        "MOCK::CBQ_DONE_DELAY", transport_factory=lambda _r, _t: MockVisaTransport(emu_c)
+    )
+    tok_c = CancellationToken()
+    listener_calls: list[str] = []
+    tok_c.add_listener(lambda: listener_calls.append("aborted"))
+    cbq_c = SweepCallbackQueue()
+
+    orig_q_put = queue.Queue.put
+
+    def _delay_after_done_put(self, item, block=True, timeout=None):  # type: ignore[no-untyped-def]
+        orig_q_put(self, item, block=block, timeout=timeout)
+        if (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and item[0] == "_done"
+            and threading.current_thread().name == "pyvar3-visa-worker"
+        ):
+            time.sleep(0.2)
+
+    queue.Queue.put = _delay_after_done_put  # type: ignore[method-assign]
+    try:
+        res_c = cbq_c.run_on_worker(
+            SweepEngine(backend_c),
+            plan,
+            tmp_path / "done_delay",
+            cancel_token=tok_c,
+            on_chunk=lambda _ch: None,
+        )
+    finally:
+        queue.Queue.put = orig_q_put  # type: ignore[method-assign]
+
+    assert res_c.final_state == "COMPLETED"
+    assert res_c.completed_chunks == 1
+    assert tok_c.mode == CancelMode.NONE
+    assert listener_calls == []
+    assert emu_c.enabled_channels == set()
+    assert backend_c.session.is_open is False
+    assert not any(
+        t.name == "pyvar3-visa-worker" and t.is_alive() for t in threading.enumerate()
+    )
+
+    # (d) Failure inside worker.start() propagates original error without joining unstarted thread.
+    emu_d = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_d = E5270BBackend(
+        "MOCK::CBQ_START_FAIL", transport_factory=lambda _r, _t: MockVisaTransport(emu_d)
+    )
+    tok_d = CancellationToken()
+    cbq_d = SweepCallbackQueue()
+    orig_start_d = threading.Thread.start
+
+    def _fail_worker_start(self: threading.Thread) -> None:
+        if self.name == "pyvar3-visa-worker":
+            raise RuntimeError("cannot start worker")
+        orig_start_d(self)
+
+    threading.Thread.start = _fail_worker_start  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="cannot start worker"):
+            cbq_d.run_on_worker(
+                SweepEngine(backend_d),
+                plan,
+                tmp_path / "start_fail",
+                cancel_token=tok_d,
+            )
+    finally:
+        threading.Thread.start = orig_start_d  # type: ignore[method-assign]
+
+    assert tok_d.mode == CancelMode.NONE
+    assert backend_d.session.is_open is False
+    res_d_ok = cbq_d.run_on_worker(SweepEngine(backend_d), plan, tmp_path / "start_ok")
+    assert res_d_ok.final_state == "COMPLETED"
+
+
+def test_direct_in_flight_hook_control_exits_and_start_failure_finalize_cleanly(tmp_path):
+    plan = ExperimentPlan(
+        name="direct_hook_safety",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (a) Direct SweepEngine.run(on_xe_in_flight=...) raising KeyboardInterrupt & SystemExit
+    for tag, exc_factory in (
+        ("ki", lambda: KeyboardInterrupt("hook ki")),
+        ("sysexit", lambda: SystemExit(3)),
+    ):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.04,
+        )
+        tr = MockVisaTransport(emu)
+        backend = E5270BBackend(f"MOCK::HOOK_{tag.upper()}", transport_factory=lambda _r, _t: tr)
+        tok = CancellationToken()
+        run_root = tmp_path / f"hook_{tag}"
+        expected_exc = exc_factory()
+
+        def _raise_hook(_exc=expected_exc) -> None:
+            raise _exc
+
+        with pytest.raises(type(expected_exc)) as raised_info:
+            SweepEngine(backend).run(
+                plan,
+                run_root,
+                cancel_token=tok,
+                on_xe_in_flight=_raise_hook,
+            )
+        if isinstance(expected_exc, SystemExit):
+            assert raised_info.value.code == 3
+        else:
+            assert "hook ki" in str(raised_info.value)
+
+        assert tok.mode == CancelMode.ACTIVE_ABORT
+        assert emu.enabled_channels == set()
+        assert emu.forced_voltages == {}
+        assert backend.session.is_open is False
+        assert backend.safety_latch.snapshot().state == SafetyState.SAFE
+        writes = [cmd for op, cmd in tr.history if op == "WRITE"]
+        assert "AB" in writes and "IN" in writes and "CL" in writes and "CM 0" in writes
+
+        run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(run_dirs) == 1
+        rec = RunStore.recover(run_dirs[0])
+        assert rec.status_valid is True
+        assert rec.status["state"] == "FAILED"
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        assert rec.status["error"]
+
+    # (b) Hook thread-start failure preserves original error and finalizes archive cleanly.
+    emu_sf = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.03,
+    )
+    tr_sf = MockVisaTransport(emu_sf)
+    backend_sf = E5270BBackend("MOCK::HOOK_START_FAIL", transport_factory=lambda _r, _t: tr_sf)
+    orig_start = threading.Thread.start
+
+    def _fail_hook_start(self: threading.Thread) -> None:
+        if self.name == "pyvar3-in-flight-hook":
+            raise RuntimeError("hook start denied")
+        orig_start(self)
+
+    threading.Thread.start = _fail_hook_start  # type: ignore[method-assign]
+    run_root_sf = tmp_path / "hook_start_fail"
+    try:
+        with pytest.raises(RuntimeError, match="hook start denied"):
+            SweepEngine(backend_sf).run(
+                plan,
+                run_root_sf,
+                on_xe_in_flight=lambda: None,
+            )
+    finally:
+        threading.Thread.start = orig_start  # type: ignore[method-assign]
+
+    assert emu_sf.enabled_channels == set()
+    assert emu_sf.forced_voltages == {}
+    assert backend_sf.session.is_open is False
+    assert backend_sf.safety_latch.snapshot().state == SafetyState.SAFE
+    writes_sf = [cmd for op, cmd in tr_sf.history if op == "WRITE"]
+    assert "AB" in writes_sf and "IN" in writes_sf and "CL" in writes_sf and "CM 0" in writes_sf
+
+    sf_dirs = [p for p in run_root_sf.iterdir() if p.is_dir()]
+    assert len(sf_dirs) == 1
+    rec_sf = RunStore.recover(sf_dirs[0])
+    assert rec_sf.status_valid is True
+    assert rec_sf.status["state"] == "FAILED"
+    assert rec_sf.status["shutdown_report"]["confirmed_safe"] is True
+    assert "hook start denied" in str(rec_sf.status["error"])
+    assert "cannot join thread" not in str(rec_sf.status["error"])

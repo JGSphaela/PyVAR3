@@ -1143,6 +1143,33 @@ def test_run_store_and_export_reject_foreign_and_contradictory_status_metadata(t
     assert any("RUNNING" in e for e in rec_running.integrity_errors)
     assert any("completed_chunks" in e for e in rec_running.integrity_errors)
 
+    # Also verify non-terminal FINALIZING shutdown checkpoint vs tampered FINALIZING state.
+    st_fin = json.loads(orig_status_a_bytes.decode("utf-8"))
+    st_fin["state"] = "FINALIZING"
+    st_fin["error"] = None
+    st_fin["close_errors"] = []
+    (res_a.run_dir / "status.json").write_text(json.dumps(st_fin, indent=2), encoding="utf-8")
+    rec_fin_valid = RunStore.recover(res_a.run_dir)
+    assert rec_fin_valid.status_valid is False
+    assert rec_fin_valid.shutdown_verified is True
+
+    st_fin_bad_err = dict(st_fin, error="spurious error")
+    (res_a.run_dir / "status.json").write_text(
+        json.dumps(st_fin_bad_err, indent=2), encoding="utf-8"
+    )
+    rec_fin_bad_err = RunStore.recover(res_a.run_dir)
+    assert rec_fin_bad_err.status_valid is False
+    assert rec_fin_bad_err.shutdown_verified is False
+
+    st_fin_bad_sd = dict(st_fin)
+    st_fin_bad_sd["shutdown_report"] = dict(st_fin["shutdown_report"], lop_response="LOP99,00")
+    (res_a.run_dir / "status.json").write_text(
+        json.dumps(st_fin_bad_sd, indent=2), encoding="utf-8"
+    )
+    rec_fin_bad_sd = RunStore.recover(res_a.run_dir)
+    assert rec_fin_bad_sd.status_valid is False
+    assert rec_fin_bad_sd.shutdown_verified is False
+
 
 def test_run_store_and_export_reject_tampered_manifest_and_contradictory_lop_evidence(tmp_path):
     emu = FlexInstrumentEmulator(

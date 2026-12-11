@@ -30,6 +30,7 @@ from pyvar3.instruments.safety import (
     ShutdownReport,
     _defer_sigint_during_shutdown,
     _SigintDeferState,
+    _WorkerSigintGuard,
     attach_exception_note,
 )
 from pyvar3.storage.dataframe import build_chunk_dataframe
@@ -378,355 +379,358 @@ class SweepCallbackQueue:
                 )
             self._active_run = True
 
-        deferred_start_sigint: _SigintDeferState | None = None
-        start_sigint_ref: _SigintDeferState | None = None
         done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
         local_observer_errors: list[str] = []
         join_sigint_received = False
         cleanup_interrupt_exc: BaseException | None = None
         run_result: RunResult | None = None
 
-        with _defer_sigint_during_shutdown(only_native_sig_dfl=True) as native_run_sigint:
-            try:
-                if engine.backend.session.is_open:
-                    raise ValueError(
-                        "SweepCallbackQueue.run_on_worker requires an unconnected backend so "
-                        "the VISA worker exclusively owns the session"
-                    )
-                token = cancel_token or CancellationToken()
-                caller_ctx = contextvars.copy_context()
-                run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-                worker_entered = threading.Event()
-                worker_started = False
-                worker_done_received = False
-
-                def _emit_local_chunk(ch: SweepChunk) -> None:
-                    run_queue.put(("chunk", ch))
-
-                def _emit_local_progress(completed: int, total: int, elapsed_s: float) -> None:
-                    run_queue.put(("progress", (completed, total, elapsed_s)))
-
-                def _emit_local_xe() -> None:
-                    run_queue.put(("xe_in_flight", None))
-
-                def _visa_worker() -> None:
-                    worker_entered.set()
-                    res: RunResult | None = None
-                    exc: BaseException | None = None
-                    try:
-                        res = engine.run(
-                            plan,
-                            out_dir,
-                            cancel_token=token,
-                            on_chunk=(_emit_local_chunk if on_chunk is not None else None),
-                            on_progress=(_emit_local_progress if on_progress is not None else None),
-                            on_xe_in_flight=(
-                                _emit_local_xe if on_xe_in_flight is not None else None
-                            ),
-                            **run_kwargs,
-                        )
-                    except BaseException as worker_exc:
-                        exc = worker_exc
-                    finally:
-                        done_box[0] = (res, exc)
-                        run_queue.put(("_done", None))
-
-                worker = threading.Thread(
-                    target=lambda: caller_ctx.run(_visa_worker),
-                    name="pyvar3-visa-worker",
-                    daemon=True,
+        try:
+            if engine.backend.session.is_open:
+                raise ValueError(
+                    "SweepCallbackQueue.run_on_worker requires an unconnected backend so "
+                    "the VISA worker exclusively owns the session"
                 )
+            token = cancel_token or CancellationToken()
 
-                def _abort_worker_nonblocking(reason_str: str) -> None:
-                    _changed, listeners = token._transition_active_abort(reason_str)
-                    if listeners:
-                        try:
-                            threading.Thread(
-                                target=CancellationToken._invoke_listeners,
-                                args=(listeners,),
-                                name="pyvar3-abort-listeners",
-                                daemon=True,
-                            ).start()
-                        except Exception:
-                            pass
+            def _abort_worker_nonblocking(reason_str: str) -> None:
+                changed, listeners = token._transition_active_abort(reason_str)
+                if changed and listeners:
+                    try:
+                        threading.Thread(
+                            target=CancellationToken._invoke_listeners,
+                            args=(listeners,),
+                            name="pyvar3-abort-listeners",
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        pass
 
-                coordinator_exc: BaseException | None = None
-                join_sigint_state: _SigintDeferState | None = None
-                cleanup_retry_count = 0
-                abort_issued = False
+            with _WorkerSigintGuard(_abort_worker_nonblocking) as worker_sigint_guard:
                 try:
-                    with _defer_sigint_during_shutdown(
-                        keep_deferred_on_custom_sigint=True
-                    ) as start_sigint:
-                        start_sigint_ref = start_sigint
-                        worker.start()
-                        worker_started = True
-                    if start_sigint.received:
-                        if start_sigint.is_default_handler:
-                            raise KeyboardInterrupt("SIGINT received while starting VISA worker")
-                        deferred_start_sigint = start_sigint
+                    caller_ctx = contextvars.copy_context()
+                    run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+                    worker_entered = threading.Event()
+                    worker_started = False
+                    worker_done_received = False
 
-                    while deferred_start_sigint is None and not native_run_sigint.poll_received():
-                        while True:
-                            if native_run_sigint.poll_received():
-                                kind = "_sigint"
-                                payload = None
-                                break
-                            try:
-                                kind, payload = run_queue.get(timeout=0.025)
-                                break
-                            except queue.Empty:
-                                if native_run_sigint.poll_received():
+                    def _emit_local_chunk(ch: SweepChunk) -> None:
+                        run_queue.put(("chunk", ch))
+
+                    def _emit_local_progress(
+                        completed: int, total: int, elapsed_s: float
+                    ) -> None:
+                        run_queue.put(("progress", (completed, total, elapsed_s)))
+
+                    def _emit_local_xe() -> None:
+                        run_queue.put(("xe_in_flight", None))
+
+                    def _visa_worker() -> None:
+                        worker_entered.set()
+                        res: RunResult | None = None
+                        exc: BaseException | None = None
+                        try:
+                            res = engine.run(
+                                plan,
+                                out_dir,
+                                cancel_token=token,
+                                on_chunk=(_emit_local_chunk if on_chunk is not None else None),
+                                on_progress=(
+                                    _emit_local_progress if on_progress is not None else None
+                                ),
+                                on_xe_in_flight=(
+                                    _emit_local_xe if on_xe_in_flight is not None else None
+                                ),
+                                **run_kwargs,
+                            )
+                        except BaseException as worker_exc:
+                            exc = worker_exc
+                        finally:
+                            done_box[0] = (res, exc)
+                            run_queue.put(("_done", None))
+
+                    worker = threading.Thread(
+                        target=lambda: caller_ctx.run(_visa_worker),
+                        name="pyvar3-visa-worker",
+                        daemon=True,
+                    )
+
+                    coordinator_exc: BaseException | None = None
+                    join_sigint_state: _SigintDeferState | None = None
+                    cleanup_retry_count = 0
+                    abort_issued = False
+                    try:
+                        with _defer_sigint_during_shutdown() as start_sigint:
+                            worker.start()
+                            worker_started = True
+                        if start_sigint.received:
+                            raise KeyboardInterrupt("SIGINT received while starting VISA worker")
+
+                        while not worker_sigint_guard.poll_received():
+                            while True:
+                                if worker_sigint_guard.poll_received():
                                     kind = "_sigint"
                                     payload = None
                                     break
-                                if not worker.is_alive():
-                                    try:
-                                        kind, payload = run_queue.get_nowait()
+                                try:
+                                    kind, payload = run_queue.get(timeout=0.025)
+                                    break
+                                except queue.Empty:
+                                    if worker_sigint_guard.poll_received():
+                                        kind = "_sigint"
+                                        payload = None
                                         break
-                                    except queue.Empty as empty_exc:
-                                        raise RuntimeError(
-                                            "VISA worker exited unexpectedly before publishing "
-                                            "completion"
-                                        ) from empty_exc
-                                continue
-                        if native_run_sigint.poll_received() or kind == "_sigint":
-                            break
-                        if kind == "_done":
-                            worker_done_received = True
-                            break
-                        self._dispatch_item(
-                            kind,
-                            payload,
-                            on_chunk=on_chunk,
-                            on_progress=on_progress,
-                            on_xe_in_flight=on_xe_in_flight,
-                            observer_errors=local_observer_errors,
-                        )
-                except BaseException as exc:
-                    coordinator_exc = exc
-                    raise
-                finally:
-                    while True:
-                        try:
-                            with _defer_sigint_during_shutdown() as join_sigint:
-                                worker_launched = (
-                                    worker_started
-                                    or worker.is_alive()
-                                    or worker.ident is not None
-                                    or worker_entered.is_set()
-                                )
-                                if (
-                                    worker_launched
-                                    and not worker_done_received
-                                    and (worker.is_alive() or done_box[0] is None)
-                                    and not abort_issued
-                                ):
-                                    _abort_worker_nonblocking(
-                                        type(coordinator_exc).__name__
-                                        if coordinator_exc is not None
-                                        else (
-                                            "SIGINT"
-                                            if (
-                                                deferred_start_sigint is not None
-                                                or native_run_sigint.poll_received()
-                                            )
-                                            else "Coordinator exited"
-                                        )
-                                    )
-                                    abort_issued = True
-                                if worker_launched:
-                                    while worker.is_alive() or (
-                                        worker_entered.is_set() and done_box[0] is None
-                                    ):
+                                    if not worker.is_alive():
                                         try:
-                                            worker.join(timeout=0.05)
-                                        except RuntimeError:
-                                            if not worker.is_alive() and done_box[0] is not None:
-                                                break
-                                            time.sleep(0.005)
-                                        except BaseException as join_exc:
-                                            if isinstance(join_exc, KeyboardInterrupt):
-                                                join_sigint_received = True
-                                            else:
-                                                if cleanup_interrupt_exc is None:
-                                                    cleanup_interrupt_exc = join_exc
-                                                cleanup_retry_count += 1
-                                                if cleanup_retry_count > 16:
-                                                    raise
-                                            if (
-                                                not worker_done_received
-                                                and (worker.is_alive() or done_box[0] is None)
-                                                and not abort_issued
-                                            ):
-                                                _abort_worker_nonblocking(type(join_exc).__name__)
-                                                abort_issued = True
-                            if join_sigint.received:
-                                join_sigint_received = True
-                                if join_sigint_state is None:
-                                    join_sigint_state = join_sigint
-                            break
-                        except BaseException as outer_join_exc:
-                            if isinstance(outer_join_exc, KeyboardInterrupt):
-                                join_sigint_received = True
-                            else:
-                                if cleanup_interrupt_exc is None:
-                                    cleanup_interrupt_exc = outer_join_exc
-                                cleanup_retry_count += 1
-                                if cleanup_retry_count > 16:
-                                    raise
-                            continue
-
-                    if coordinator_exc is not None:
-                        if done_box[0] is not None:
-                            _w_res, w_exc = done_box[0]
-                        else:
-                            _w_res, w_exc = None, None
-                        w_run_dir = (
-                            getattr(w_exc, "run_dir", None)
-                            if w_exc is not None
-                            else (getattr(_w_res, "run_dir", None) if _w_res is not None else None)
-                        )
-                        w_sd_rep = (
-                            getattr(w_exc, "shutdown_report", None)
-                            if w_exc is not None
-                            else (
-                                getattr(_w_res, "shutdown_report", None)
-                                if _w_res is not None
-                                else None
+                                            kind, payload = run_queue.get_nowait()
+                                            break
+                                        except queue.Empty as empty_exc:
+                                            raise RuntimeError(
+                                                "VISA worker exited unexpectedly before "
+                                                "publishing completion"
+                                            ) from empty_exc
+                                    continue
+                            if worker_sigint_guard.poll_received() or kind == "_sigint":
+                                break
+                            if kind == "_done":
+                                worker_done_received = True
+                                worker_sigint_guard.disarm_abort()
+                                break
+                            self._dispatch_item(
+                                kind,
+                                payload,
+                                on_chunk=on_chunk,
+                                on_progress=on_progress,
+                                on_xe_in_flight=on_xe_in_flight,
+                                observer_errors=local_observer_errors,
                             )
-                        )
-                        if (
-                            w_sd_rep is None
-                            and engine.backend.session_unconfirmed_shutdown is not None
-                        ):
-                            w_sd_rep = engine.backend.session_unconfirmed_shutdown
-                        w_close_raw = (
-                            getattr(w_exc, "close_errors", ())
-                            if w_exc is not None
-                            else (
-                                getattr(_w_res, "close_errors", ()) if _w_res is not None else ()
-                            )
-                        )
-                        w_close_errs = tuple(w_close_raw) if w_close_raw else ()
-                        _attach_teardown_evidence(
-                            coordinator_exc,
-                            run_dir=w_run_dir,
-                            shutdown_report=w_sd_rep,
-                            close_errors=w_close_errs,
-                        )
-                        if w_exc is not None and not isinstance(w_exc, MeasurementAbortedError):
-                            attach_exception_note(
-                                coordinator_exc,
-                                f"VISA worker error during abort cleanup: {w_exc}",
-                            )
-                        if join_sigint_received or (
-                            native_run_sigint.active and native_run_sigint.poll_received()
-                        ):
-                            attach_exception_note(
-                                coordinator_exc,
-                                "SIGINT received while awaiting VISA worker safe shutdown",
-                            )
-                        if cleanup_interrupt_exc is not None:
-                            attach_exception_note(
-                                coordinator_exc,
-                                f"{type(cleanup_interrupt_exc).__name__} received while awaiting "
-                                f"VISA worker safe shutdown: {cleanup_interrupt_exc}",
-                            )
-
-                if deferred_start_sigint is None and not native_run_sigint.poll_received():
-                    assert done_box[0] is not None
-                    res, exc = done_box[0]
-                    if exc is not None:
-                        if join_sigint_received:
-                            attach_exception_note(
-                                exc,
-                                "SIGINT received while awaiting VISA worker safe shutdown",
-                            )
-                        if cleanup_interrupt_exc is not None:
-                            attach_exception_note(
-                                exc,
-                                f"{type(cleanup_interrupt_exc).__name__} received while awaiting "
-                                f"VISA worker safe shutdown: {cleanup_interrupt_exc}",
-                            )
-                        raise exc
-                    if join_sigint_received:
-                        if (
-                            join_sigint_state is not None
-                            and not join_sigint_state.is_default_handler
-                        ):
+                    except BaseException as exc:
+                        coordinator_exc = exc
+                        raise
+                    finally:
+                        while True:
                             try:
-                                join_sigint_state.replay_deferred()
-                            except BaseException as sig_exc:
+                                with _defer_sigint_during_shutdown() as join_sigint:
+                                    worker_launched = (
+                                        worker_started
+                                        or worker.is_alive()
+                                        or worker.ident is not None
+                                        or worker_entered.is_set()
+                                    )
+                                    if (
+                                        worker_launched
+                                        and not worker_done_received
+                                        and (worker.is_alive() or done_box[0] is None)
+                                        and not abort_issued
+                                    ):
+                                        _abort_worker_nonblocking(
+                                            type(coordinator_exc).__name__
+                                            if coordinator_exc is not None
+                                            else (
+                                                "SIGINT"
+                                                if worker_sigint_guard.poll_received()
+                                                else "Coordinator exited"
+                                            )
+                                        )
+                                        abort_issued = True
+                                    if worker_launched:
+                                        while worker.is_alive() or (
+                                            worker_entered.is_set() and done_box[0] is None
+                                        ):
+                                            try:
+                                                worker.join(timeout=0.05)
+                                            except RuntimeError:
+                                                if (
+                                                    not worker.is_alive()
+                                                    and done_box[0] is not None
+                                                ):
+                                                    break
+                                                time.sleep(0.005)
+                                            except BaseException as join_exc:
+                                                if isinstance(join_exc, KeyboardInterrupt):
+                                                    join_sigint_received = True
+                                                else:
+                                                    if cleanup_interrupt_exc is None:
+                                                        cleanup_interrupt_exc = join_exc
+                                                    cleanup_retry_count += 1
+                                                    if cleanup_retry_count > 16:
+                                                        raise
+                                                if (
+                                                    not worker_done_received
+                                                    and (worker.is_alive() or done_box[0] is None)
+                                                    and not abort_issued
+                                                ):
+                                                    _abort_worker_nonblocking(
+                                                        type(join_exc).__name__
+                                                    )
+                                                    abort_issued = True
+                                if join_sigint.received:
+                                    join_sigint_received = True
+                                    if join_sigint_state is None:
+                                        join_sigint_state = join_sigint
+                                break
+                            except BaseException as outer_join_exc:
+                                if isinstance(outer_join_exc, KeyboardInterrupt):
+                                    join_sigint_received = True
+                                else:
+                                    if cleanup_interrupt_exc is None:
+                                        cleanup_interrupt_exc = outer_join_exc
+                                    cleanup_retry_count += 1
+                                    if cleanup_retry_count > 16:
+                                        raise
+                                continue
+
+                        if coordinator_exc is not None:
+                            if done_box[0] is not None:
+                                _w_res, w_exc = done_box[0]
+                            else:
+                                _w_res, w_exc = None, None
+                            w_run_dir = (
+                                getattr(w_exc, "run_dir", None)
+                                if w_exc is not None
+                                else (
+                                    getattr(_w_res, "run_dir", None)
+                                    if _w_res is not None
+                                    else None
+                                )
+                            )
+                            w_sd_rep = (
+                                getattr(w_exc, "shutdown_report", None)
+                                if w_exc is not None
+                                else (
+                                    getattr(_w_res, "shutdown_report", None)
+                                    if _w_res is not None
+                                    else None
+                                )
+                            )
+                            if (
+                                w_sd_rep is None
+                                and engine.backend.session_unconfirmed_shutdown is not None
+                            ):
+                                w_sd_rep = engine.backend.session_unconfirmed_shutdown
+                            w_close_raw = (
+                                getattr(w_exc, "close_errors", ())
+                                if w_exc is not None
+                                else (
+                                    getattr(_w_res, "close_errors", ())
+                                    if _w_res is not None
+                                    else ()
+                                )
+                            )
+                            w_close_errs = tuple(w_close_raw) if w_close_raw else ()
+                            _attach_teardown_evidence(
+                                coordinator_exc,
+                                run_dir=w_run_dir,
+                                shutdown_report=w_sd_rep,
+                                close_errors=w_close_errs,
+                            )
+                            if w_exc is not None and not isinstance(
+                                w_exc, MeasurementAbortedError
+                            ):
+                                attach_exception_note(
+                                    coordinator_exc,
+                                    f"VISA worker error during abort cleanup: {w_exc}",
+                                )
+                            if join_sigint_received or (
+                                worker_sigint_guard.active
+                                and worker_sigint_guard.poll_received()
+                            ):
+                                attach_exception_note(
+                                    coordinator_exc,
+                                    "SIGINT received while awaiting VISA worker safe shutdown",
+                                )
+                            if cleanup_interrupt_exc is not None:
+                                attach_exception_note(
+                                    coordinator_exc,
+                                    f"{type(cleanup_interrupt_exc).__name__} received while "
+                                    f"awaiting VISA worker safe shutdown: {cleanup_interrupt_exc}",
+                                )
+
+                    if not worker_sigint_guard.poll_received():
+                        assert done_box[0] is not None
+                        res, exc = done_box[0]
+                        if exc is not None:
+                            if join_sigint_received:
+                                attach_exception_note(
+                                    exc,
+                                    "SIGINT received while awaiting VISA worker safe shutdown",
+                                )
+                            if cleanup_interrupt_exc is not None:
+                                attach_exception_note(
+                                    exc,
+                                    f"{type(cleanup_interrupt_exc).__name__} received while "
+                                    f"awaiting VISA worker safe shutdown: {cleanup_interrupt_exc}",
+                                )
+                            raise exc
+                        if join_sigint_received:
+                            if (
+                                join_sigint_state is not None
+                                and not join_sigint_state.is_default_handler
+                            ):
+                                try:
+                                    join_sigint_state.replay_deferred()
+                                except BaseException as sig_exc:
+                                    if res is not None:
+                                        attach_exception_note(
+                                            sig_exc,
+                                            f"Measurement run finished in {res.run_dir} "
+                                            "with confirmed safe shutdown",
+                                        )
+                                        _attach_teardown_evidence(
+                                            sig_exc,
+                                            run_dir=res.run_dir,
+                                            shutdown_report=res.shutdown_report,
+                                            close_errors=res.close_errors,
+                                        )
+                                    raise
+                            else:
+                                inter_exc = KeyboardInterrupt(
+                                    "SIGINT received while awaiting VISA worker safe shutdown"
+                                )
                                 if res is not None:
                                     attach_exception_note(
-                                        sig_exc,
+                                        inter_exc,
                                         f"Measurement run finished in {res.run_dir} "
                                         "with confirmed safe shutdown",
                                     )
                                     _attach_teardown_evidence(
-                                        sig_exc,
+                                        inter_exc,
                                         run_dir=res.run_dir,
                                         shutdown_report=res.shutdown_report,
                                         close_errors=res.close_errors,
                                     )
-                                raise
-                        else:
-                            inter_exc = KeyboardInterrupt(
-                                "SIGINT received while awaiting VISA worker safe shutdown"
-                            )
+                                raise inter_exc
+                        if cleanup_interrupt_exc is not None:
                             if res is not None:
                                 attach_exception_note(
-                                    inter_exc,
+                                    cleanup_interrupt_exc,
                                     f"Measurement run finished in {res.run_dir} "
                                     "with confirmed safe shutdown",
                                 )
                                 _attach_teardown_evidence(
-                                    inter_exc,
+                                    cleanup_interrupt_exc,
                                     run_dir=res.run_dir,
                                     shutdown_report=res.shutdown_report,
                                     close_errors=res.close_errors,
                                 )
-                            raise inter_exc
-                    if cleanup_interrupt_exc is not None:
-                        if res is not None:
-                            attach_exception_note(
-                                cleanup_interrupt_exc,
-                                f"Measurement run finished in {res.run_dir} "
-                                "with confirmed safe shutdown",
+                            raise cleanup_interrupt_exc
+                        assert res is not None
+                        if local_observer_errors:
+                            run_result = replace(
+                                res,
+                                observer_errors=res.observer_errors + tuple(local_observer_errors),
                             )
-                            _attach_teardown_evidence(
-                                cleanup_interrupt_exc,
-                                run_dir=res.run_dir,
-                                shutdown_report=res.shutdown_report,
-                                close_errors=res.close_errors,
-                            )
-                        raise cleanup_interrupt_exc
-                    assert res is not None
-                    if local_observer_errors:
-                        run_result = replace(
-                            res,
-                            observer_errors=res.observer_errors + tuple(local_observer_errors),
-                        )
-                    else:
-                        run_result = res
-            finally:
-                with self._run_lock:
-                    self._active_run = False
-                if (
-                    deferred_start_sigint is not None
-                    and deferred_start_sigint.handoff_active
-                ):
-                    deferred_start_sigint.release_handoff()
-                elif start_sigint_ref is not None and start_sigint_ref.handoff_active:
-                    start_sigint_ref.release_handoff()
+                        else:
+                            run_result = res
+                finally:
+                    with self._run_lock:
+                        self._active_run = False
+        except BaseException as early_exc:
+            with self._run_lock:
+                self._active_run = False
+            raise early_exc
 
-        if native_run_sigint.received:
-            native_run_sigint.replay_deferred()
-            if done_box[0] is not None and done_box[0][1] is not None:
-                raise done_box[0][1]
-            raise KeyboardInterrupt("SIGINT received during queued measurement run")
-        if deferred_start_sigint is not None:
+        if worker_sigint_guard.received:
             if done_box[0] is not None:
                 _w_res, w_exc = done_box[0]
             else:
@@ -750,7 +754,7 @@ class SweepCallbackQueue:
             )
             w_close_errs = tuple(w_close_raw) if w_close_raw else ()
             try:
-                deferred_start_sigint.replay_deferred()
+                worker_sigint_guard.replay_deferred()
             except BaseException as sig_exc:
                 _attach_teardown_evidence(
                     sig_exc,
@@ -809,7 +813,7 @@ class SweepCallbackQueue:
                         observer_errors=_w_res.observer_errors + tuple(local_observer_errors),
                     )
                 return _w_res
-            raise KeyboardInterrupt("SIGINT received while starting VISA worker")
+            raise KeyboardInterrupt("SIGINT received during queued measurement run")
         assert run_result is not None
         return run_result
 
@@ -907,6 +911,9 @@ class SweepEngine:
             deferred_logs: list[tuple[int, str, tuple[Any, ...]]] = []
             teardown_interrupt: BaseException | None = None
             teardown_sigint_state: _SigintDeferState | None = None
+            pre_finalize_failed = False
+            provisional_checkpoint: tuple[str, str | None, tuple[str, ...]] | None = None
+            provisional_final_state = "FAILED"
 
             def _flush_all_logs() -> None:
                 for level, msg, args in deferred_logs:
@@ -1014,6 +1021,85 @@ class SweepEngine:
                     primary_exc = last_exc
                 assert report is not None
                 return report
+
+            def _persist_checkpoint(
+                ck_state: str,
+                ck_err: str | None,
+                ck_close_errors: tuple[str, ...],
+                *,
+                non_terminal: bool = False,
+            ) -> None:
+                nonlocal primary_exc, pre_finalize_failed
+                nonlocal provisional_checkpoint, provisional_final_state
+                if pre_finalize_failed or shutdown_report is None:
+                    return
+                ck_key = (
+                    ("FINALIZING", None, ck_close_errors)
+                    if non_terminal
+                    else (ck_state, ck_err, ck_close_errors)
+                )
+                if provisional_checkpoint == ck_key:
+                    return
+                try:
+                    if non_terminal:
+                        provisional_final_state = store.checkpoint_shutdown(
+                            shutdown_report=shutdown_report,
+                            close_errors=ck_close_errors,
+                        )
+                    else:
+                        provisional_final_state = store.finalize(
+                            ck_state,
+                            shutdown_report=shutdown_report,
+                            error=ck_err,
+                            close_errors=ck_close_errors,
+                        )
+                    provisional_checkpoint = ck_key
+                except Exception as fin_exc:
+                    deferred_logs.append(
+                        (
+                            logging.ERROR,
+                            "Failed finalizing RunStore checkpoint %s: %s",
+                            (store.run_dir, fin_exc),
+                        )
+                    )
+                    if primary_exc is None:
+                        primary_exc = fin_exc
+                    pre_finalize_failed = True
+
+            def _persist_pre_observer_checkpoint() -> None:
+                nonlocal teardown_sigint_state
+                if shutdown_report is None:
+                    return
+                with _defer_sigint_during_shutdown() as ckpt_sigint:
+                    interrupted_now = bool(
+                        teardown_interrupt is not None
+                        or teardown_sigint_state is not None
+                        or ckpt_sigint.poll_received()
+                    )
+                    if primary_exc is not None:
+                        _persist_checkpoint(
+                            "FAILED",
+                            str(primary_exc) or type(primary_exc).__name__,
+                            (),
+                        )
+                    elif aborted_flag:
+                        _persist_checkpoint("ABORTED", f"Aborted ({abort_mode})", ())
+                    elif not shutdown_report.confirmed_safe:
+                        _persist_checkpoint(
+                            "FAILED",
+                            "; ".join(shutdown_report.errors) or shutdown_report.reason,
+                            (),
+                        )
+                    elif interrupted_now:
+                        _persist_checkpoint(
+                            "FAILED",
+                            "Interrupted during safe shutdown teardown",
+                            (),
+                        )
+                    else:
+                        _persist_checkpoint("FINALIZING", None, (), non_terminal=True)
+                if ckpt_sigint.received and teardown_sigint_state is None:
+                    teardown_sigint_state = ckpt_sigint
 
             try:
                 try:
@@ -1190,14 +1276,38 @@ class SweepEngine:
                                                     on_cancel=_handle_mid_step_cancel,
                                                 )
                                             else:
-                                                receipt = store.commit_chunk(chunk)
+                                                with _defer_sigint_during_shutdown() as commit_sig:
+                                                    receipt = store.commit_chunk(chunk)
+                                                if commit_sig.received:
+                                                    if teardown_sigint_state is None:
+                                                        teardown_sigint_state = commit_sig
+                                                    if (
+                                                        commit_sig.is_default_handler
+                                                        and teardown_interrupt is None
+                                                    ):
+                                                        teardown_interrupt = KeyboardInterrupt(
+                                                            "SIGINT received during terminal "
+                                                            "chunk commit"
+                                                        )
                                             if receipt.is_complete:
                                                 completed_chunks += 1
                                             else:
                                                 incomplete_chunks += 1
                                         else:
                                             try:
-                                                receipt = store.commit_chunk(chunk)
+                                                with _defer_sigint_during_shutdown() as commit_sig:
+                                                    receipt = store.commit_chunk(chunk)
+                                                if commit_sig.received:
+                                                    if teardown_sigint_state is None:
+                                                        teardown_sigint_state = commit_sig
+                                                    if (
+                                                        commit_sig.is_default_handler
+                                                        and teardown_interrupt is None
+                                                    ):
+                                                        teardown_interrupt = KeyboardInterrupt(
+                                                            "SIGINT received during terminal "
+                                                            "chunk commit"
+                                                        )
                                                 if receipt.is_complete:
                                                     completed_chunks += 1
                                                 else:
@@ -1245,6 +1355,11 @@ class SweepEngine:
                                         break
 
                                     # Observer errors must never block cleanup or corrupt RunStore.
+                                    if acquisition_terminal and (
+                                        on_chunk is not None or on_progress is not None
+                                    ):
+                                        _persist_pre_observer_checkpoint()
+
                                     if on_chunk is not None:
                                         def _invoke_on_chunk(
                                             ch: SweepChunk = chunk,
@@ -1293,6 +1408,9 @@ class SweepEngine:
                                         break
 
                                     if on_progress is not None:
+                                        if acquisition_terminal:
+                                            _persist_pre_observer_checkpoint()
+
                                         def _invoke_on_progress(
                                             c_done: int = curve.curve_index + 1,
                                             c_tot: int = compiled.total_curves,
@@ -1474,9 +1592,6 @@ class SweepEngine:
                 ):
                     shutdown_report = _ensure_verified_shutdown(reason)
 
-            pre_finalize_failed = False
-            provisional_checkpoint: tuple[str, str | None] | None = None
-            provisional_final_state = "FAILED"
             with _defer_sigint_during_shutdown() as teardown_sigint:
                 try:
                     _run_electrical_teardown()
@@ -1541,49 +1656,36 @@ class SweepEngine:
                     for h_thread, *_ in in_flight_hooks
                 )
                 if primary_exc is not None:
-                    pre_req_state = "FAILED"
-                    pre_err_str: str | None = str(primary_exc) or type(primary_exc).__name__
+                    _persist_checkpoint(
+                        "FAILED",
+                        str(primary_exc) or type(primary_exc).__name__,
+                        close_errors,
+                    )
                 elif aborted_flag:
-                    pre_req_state = "ABORTED"
-                    pre_err_str = f"Aborted ({abort_mode})"
+                    _persist_checkpoint("ABORTED", f"Aborted ({abort_mode})", close_errors)
                 elif not shutdown_report.confirmed_safe:
-                    pre_req_state = "FAILED"
-                    pre_err_str = "; ".join(shutdown_report.errors) or shutdown_report.reason
+                    _persist_checkpoint(
+                        "FAILED",
+                        "; ".join(shutdown_report.errors) or shutdown_report.reason,
+                        close_errors,
+                    )
                 elif close_errors:
-                    pre_req_state = "FAILED"
-                    pre_err_str = (
-                        "Hardware safe shutdown verified, but releasing the VISA "
-                        "resource failed: " + "; ".join(close_errors)
+                    _persist_checkpoint(
+                        "FAILED",
+                        "Hardware safe shutdown verified, but releasing the VISA resource "
+                        "failed: " + "; ".join(close_errors),
+                        close_errors,
                     )
                 elif teardown_interrupted_now:
-                    pre_req_state = "FAILED"
-                    pre_err_str = "Interrupted during safe shutdown teardown"
+                    _persist_checkpoint(
+                        "FAILED",
+                        "Interrupted during safe shutdown teardown",
+                        close_errors,
+                    )
                 elif has_user_hook_waits:
-                    pre_req_state = "FAILED"
-                    pre_err_str = "Interrupted while awaiting observer/hook shutdown"
+                    _persist_checkpoint("FINALIZING", None, close_errors, non_terminal=True)
                 else:
-                    pre_req_state = "COMPLETED"
-                    pre_err_str = None
-
-                try:
-                    provisional_final_state = store.finalize(
-                        pre_req_state,
-                        shutdown_report=shutdown_report,
-                        error=pre_err_str,
-                        close_errors=close_errors,
-                    )
-                    provisional_checkpoint = (pre_req_state, pre_err_str)
-                except Exception as fin_exc:
-                    deferred_logs.append(
-                        (
-                            logging.ERROR,
-                            "Failed finalizing RunStore checkpoint %s: %s",
-                            (store.run_dir, fin_exc),
-                        )
-                    )
-                    if primary_exc is None:
-                        primary_exc = fin_exc
-                    pre_finalize_failed = True
+                    _persist_checkpoint("COMPLETED", None, close_errors)
 
             if teardown_sigint.received and teardown_sigint_state is None:
                 teardown_sigint_state = teardown_sigint
@@ -1640,7 +1742,6 @@ class SweepEngine:
 
             replayed_sig_done = False
             replayed_sig_exc: BaseException | None = None
-            pre_replay_finalize_failed = pre_finalize_failed
             if (
                 primary_exc is None
                 and not aborted_flag
@@ -1652,32 +1753,11 @@ class SweepEngine:
                 and not teardown_sigint_state.is_default_handler
                 and not teardown_sigint_state.is_native_default
             ):
-                if (
-                    not pre_replay_finalize_failed
-                    and provisional_checkpoint
-                    != ("FAILED", "Interrupted during safe shutdown teardown")
-                ):
-                    try:
-                        provisional_final_state = store.finalize(
-                            "FAILED",
-                            shutdown_report=shutdown_report,
-                            error="Interrupted during safe shutdown teardown",
-                            close_errors=close_errors,
-                        )
-                        provisional_checkpoint = (
-                            "FAILED",
-                            "Interrupted during safe shutdown teardown",
-                        )
-                    except Exception as fin_exc:
-                        deferred_logs.append(
-                            (
-                                logging.ERROR,
-                                "Failed finalizing RunStore checkpoint %s: %s",
-                                (store.run_dir, fin_exc),
-                            )
-                        )
-                        primary_exc = fin_exc
-                        pre_replay_finalize_failed = True
+                _persist_checkpoint(
+                    "FAILED",
+                    "Interrupted during safe shutdown teardown",
+                    close_errors,
+                )
                 if primary_exc is None:
                     replayed_sig_done = True
                     try:
@@ -1714,9 +1794,9 @@ class SweepEngine:
                 req_state = "COMPLETED"
                 err_str = None
 
-            if pre_replay_finalize_failed:
+            if pre_finalize_failed:
                 final_state = "FAILED"
-            elif provisional_checkpoint == (req_state, err_str):
+            elif provisional_checkpoint == (req_state, err_str, close_errors):
                 final_state = provisional_final_state
             else:
                 try:

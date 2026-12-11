@@ -175,6 +175,7 @@ def _cmd_recover(args: argparse.Namespace) -> int:
         "run_dir": str(rec.run_dir),
         "state": rec.status.get("state") if rec.status_valid else "UNVERIFIED",
         "status_verified": rec.status_valid,
+        "shutdown_verified": rec.shutdown_verified,
         "unverified_status_state": None if rec.status_valid else rec.status.get("state"),
         "manifest_verified": rec.manifest_valid,
         "committed_chunks": len(rec.committed_chunks),

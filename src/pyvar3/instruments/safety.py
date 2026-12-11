@@ -186,7 +186,6 @@ class _SigintDeferState:
     nested: bool = False
     received: bool = False
     prev_handler: Any = None
-    handoff_active: bool = False
 
     @property
     def is_default_handler(self) -> bool:
@@ -201,23 +200,6 @@ class _SigintDeferState:
     def poll_received(self) -> bool:
         """Return True if a deferred SIGINT has been captured for this scope."""
         return bool(self.received or (self.active and _SIGINT_DEFER_RECEIVED))
-
-    def release_handoff(self) -> None:
-        """Restore prev_handler for a scope that kept SIGINT deferred across handoff."""
-        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
-        if not self.handoff_active:
-            return
-        self.handoff_active = False
-        try:
-            try:
-                signal.signal(signal.SIGINT, self.prev_handler)
-            except Exception:
-                pass
-            if _SIGINT_DEFER_RECEIVED:
-                self.received = True
-        finally:
-            _SIGINT_DEFER_RECEIVED = False
-            _SIGINT_DEFER_DEPTH = 0
 
     def replay_deferred(self) -> None:
         """Replay a captured SIGINT after the deferred boundary restores prev_handler."""
@@ -236,11 +218,7 @@ _SIGINT_DEFER_RECEIVED = False
 
 
 @contextmanager
-def _defer_sigint_during_shutdown(
-    *,
-    only_native_sig_dfl: bool = False,
-    keep_deferred_on_custom_sigint: bool = False,
-) -> Iterator[_SigintDeferState]:
+def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
     """Defer SIGINT delivery on the main thread during bounded safe shutdown."""
     global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
 
@@ -250,9 +228,6 @@ def _defer_sigint_during_shutdown(
         return
 
     if _SIGINT_DEFER_DEPTH > 0:
-        if only_native_sig_dfl:
-            yield state
-            return
         _SIGINT_DEFER_DEPTH += 1
         state.active = True
         state.nested = True
@@ -265,10 +240,6 @@ def _defer_sigint_during_shutdown(
     try:
         prev_handler = signal.getsignal(signal.SIGINT)
     except Exception:
-        yield state
-        return
-
-    if only_native_sig_dfl and prev_handler != signal.SIG_DFL:
         yield state
         return
 
@@ -304,32 +275,165 @@ def _defer_sigint_during_shutdown(
     try:
         yield state
     finally:
-        should_handoff = (
-            keep_deferred_on_custom_sigint
-            and callable(prev_handler)
-            and prev_handler is not signal.default_int_handler
-        )
-        if should_handoff and _SIGINT_DEFER_RECEIVED:
-            state.received = True
-            state.handoff_active = True
-        else:
+        try:
             try:
-                try:
-                    signal.signal(signal.SIGINT, prev_handler)
-                except Exception:
-                    pass
-                state.received = _SIGINT_DEFER_RECEIVED
-            finally:
-                if should_handoff and state.received:
+                signal.signal(signal.SIGINT, prev_handler)
+            except Exception:
+                pass
+            state.received = _SIGINT_DEFER_RECEIVED
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+
+
+class _WorkerSigintGuard:
+    """Continuous pipe-backed SIGINT guard for SweepCallbackQueue under SIG_DFL or callables."""
+
+    def __init__(self, on_abort: Callable[[str], None]) -> None:
+        self.active = False
+        self.received = False
+        self.prev_handler: Any = None
+        self._on_abort = on_abort
+        self._abort_disarmed = False
+        self._abort_triggered = False
+        self._r_fd: int | None = None
+        self._w_fd: int | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_native_default(self) -> bool:
+        """Return True if the guarded handler is the OS native SIG_DFL action."""
+        return self.prev_handler == signal.SIG_DFL
+
+    def poll_received(self) -> bool:
+        """Return True if a deferred SIGINT was captured while guarding this worker."""
+        return bool(self.received or (self.active and _SIGINT_DEFER_RECEIVED))
+
+    def disarm_abort(self) -> None:
+        """Prevent late SIGINTs from mutating CancellationToken after clean worker exit."""
+        self._abort_disarmed = True
+
+    def _watcher_loop(self, r_fd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(r_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            for byte in chunk:
+                if byte == 0:
+                    return
+                if byte == 1 and not self._abort_disarmed and not self._abort_triggered:
+                    self._abort_triggered = True
                     try:
-                        signal.signal(signal.SIGINT, _on_deferred_sigint)
-                        state.handoff_active = True
+                        self._on_abort("SIGINT")
                     except Exception:
-                        _SIGINT_DEFER_RECEIVED = False
-                        _SIGINT_DEFER_DEPTH = 0
-                else:
-                    _SIGINT_DEFER_RECEIVED = False
-                    _SIGINT_DEFER_DEPTH = 0
+                        logger.exception("Worker SIGINT abort dispatch failed")
+
+    def _stop_watcher(self) -> None:
+        w_fd = self._w_fd
+        if w_fd is not None:
+            try:
+                os.write(w_fd, b"\x00")
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        for fd_attr in ("_w_fd", "_r_fd"):
+            fd = getattr(self, fd_attr)
+            if fd is not None:
+                setattr(self, fd_attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def replay_deferred(self) -> None:
+        """Replay captured SIGINT after prev_handler is restored outside the worker scope."""
+        if not self.received:
+            return
+        if self.prev_handler is None or self.prev_handler == signal.SIG_IGN:
+            return
+        if self.prev_handler is signal.default_int_handler:
+            raise KeyboardInterrupt("SIGINT received during deferred worker scope")
+        if self.prev_handler == signal.SIG_DFL or callable(self.prev_handler):
+            signal.raise_signal(signal.SIGINT)
+
+    def __enter__(self) -> _WorkerSigintGuard:
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+        if threading.current_thread() is not threading.main_thread() or _SIGINT_DEFER_DEPTH > 0:
+            return self
+        try:
+            prev_handler = signal.getsignal(signal.SIGINT)
+        except Exception:
+            return self
+        if (
+            prev_handler is None
+            or prev_handler == signal.SIG_IGN
+            or prev_handler is signal.default_int_handler
+            or getattr(prev_handler, "_pyvar3_sigint_bridge", False)
+        ):
+            return self
+        if prev_handler != signal.SIG_DFL and not callable(prev_handler):
+            return self
+
+        r_fd, w_fd = os.pipe()
+        self._r_fd = r_fd
+        self._w_fd = w_fd
+        self._thread = threading.Thread(
+            target=self._watcher_loop,
+            args=(r_fd,),
+            name="pyvar3-worker-sigint-guard",
+            daemon=True,
+        )
+        self._thread.start()
+
+        _SIGINT_DEFER_RECEIVED = False
+        _SIGINT_DEFER_DEPTH = 1
+        self.active = True
+        self.prev_handler = prev_handler
+
+        def _on_sigint(_signum: int, _frame: Any) -> None:
+            global _SIGINT_DEFER_RECEIVED
+            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stdio writes.
+            _SIGINT_DEFER_RECEIVED = True
+            self.received = True
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+        except Exception:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+            self.active = False
+            self.prev_handler = None
+            self._stop_watcher()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+        if not self.active:
+            return
+        try:
+            try:
+                signal.signal(signal.SIGINT, self.prev_handler)
+            except Exception:
+                pass
+            if _SIGINT_DEFER_RECEIVED:
+                self.received = True
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+            self.active = False
+            self._stop_watcher()
 
 
 class SigintCancellationBridge:

@@ -100,6 +100,7 @@ class RecoveryReport:
     integrity_errors: tuple[str, ...] = field(default_factory=tuple)
     status_valid: bool = True
     manifest_valid: bool = True
+    shutdown_verified: bool = False
 
     @property
     def is_clean(self) -> bool:
@@ -107,7 +108,11 @@ class RecoveryReport:
 
 
 _VALID_STATUS_STATES = frozenset(
-    {"RUNNING", "COMPLETED", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
+    {"RUNNING", "FINALIZING", "COMPLETED", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
+)
+_FINALIZING_STATUS_ERROR = (
+    "status.json state is FINALIZING "
+    "(hardware shutdown checkpoint recorded, but run was not finalized)"
 )
 
 
@@ -136,6 +141,8 @@ def _validate_status_metadata(
         errors.append(f"Invalid status.json state: {state!r}")
     elif state == "RUNNING":
         errors.append("status.json state is RUNNING (run was not finalized)")
+    elif state == "FINALIZING":
+        errors.append(_FINALIZING_STATUS_ERROR)
 
     if "expected_chunks" in status and expected_total is not None:
         exp_c = status["expected_chunks"]
@@ -313,19 +320,19 @@ def _validate_status_metadata(
                                     f"despite nonzero err_response={err_resp!r}"
                                 )
 
-    if state == "COMPLETED":
+    if state in ("COMPLETED", "FINALIZING"):
         if sd_confirmed is not True:
             errors.append(
-                "status.json claims COMPLETED without verified shutdown_report.confirmed_safe=True"
+                f"status.json claims {state} without verified shutdown_report.confirmed_safe=True"
             )
         if status.get("error") is not None:
             errors.append(
-                f"status.json claims COMPLETED despite error={status.get('error')!r}"
+                f"status.json claims {state} despite error={status.get('error')!r}"
             )
         if "close_errors" in status:
             c_errs = status["close_errors"]
             if not isinstance(c_errs, list) or len(c_errs) > 0:
-                errors.append(f"status.json claims COMPLETED despite close_errors={c_errs!r}")
+                errors.append(f"status.json claims {state} despite close_errors={c_errs!r}")
 
     return errors
 
@@ -2167,6 +2174,42 @@ class RunStore:
             committed_utc=committed_utc,
         )
 
+    def checkpoint_shutdown(
+        self,
+        *,
+        shutdown_report: ShutdownReport,
+        close_errors: Sequence[str] = (),
+    ) -> str:
+        """Record verified electrical shutdown state before blocking on user callbacks."""
+        if not shutdown_report.confirmed_safe:
+            err_msg = "; ".join(shutdown_report.errors) or shutdown_report.reason
+            self._write_status(
+                state="UNKNOWN_OUTPUT_STATE",
+                shutdown_report=shutdown_report,
+                error=err_msg,
+                close_errors=close_errors,
+            )
+            return "UNKNOWN_OUTPUT_STATE"
+        if close_errors:
+            close_msg = (
+                "Hardware safe shutdown verified, but releasing the VISA resource failed: "
+                + "; ".join(close_errors)
+            )
+            self._write_status(
+                state="FAILED",
+                shutdown_report=shutdown_report,
+                error=close_msg,
+                close_errors=close_errors,
+            )
+            return "FAILED"
+        self._write_status(
+            state="FINALIZING",
+            shutdown_report=shutdown_report,
+            error=None,
+            close_errors=(),
+        )
+        return "FINALIZING"
+
     def finalize(
         self,
         requested_state: str,
@@ -3002,6 +3045,17 @@ class RunStore:
             if claim_err not in integrity_errors:
                 integrity_errors.append(claim_err)
 
+        non_finalizing_status_errors = [
+            e for e in status_errors if e != _FINALIZING_STATUS_ERROR
+        ]
+        shutdown_verified = bool(
+            status_loaded
+            and manifest_valid
+            and isinstance(status.get("shutdown_report"), dict)
+            and status["shutdown_report"].get("confirmed_safe") is True
+            and len(non_finalizing_status_errors) == 0
+        )
+
         return RecoveryReport(
             run_dir=rdir,
             manifest=manifest,
@@ -3011,4 +3065,5 @@ class RunStore:
             integrity_errors=tuple(integrity_errors),
             status_valid=(len(status_errors) == 0),
             manifest_valid=manifest_valid,
+            shutdown_verified=shutdown_verified,
         )

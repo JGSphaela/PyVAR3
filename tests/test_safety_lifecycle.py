@@ -6707,28 +6707,21 @@ def _watch_signal(sig_num, handler):
 signal.signal = _watch_signal  # type: ignore[assignment]
 
 orig_defer = se_mod._defer_sigint_during_shutdown
-saw_start_defer = {"fired_late": False}
+saw_start_defer = {"fired": False}
 
 @contextlib.contextmanager
-def _defer_with_handoff_sigint(**kwargs):
-    if kwargs.get("only_native_sig_dfl"):
-        with orig_defer(**kwargs) as st:
-            yield st
-        return
-    if kwargs.get("keep_deferred_on_custom_sigint"):
-        with orig_defer(**kwargs) as st:
-            yield st
-        if mode == "late_restore_pair" and not saw_start_defer["fired_late"]:
-            saw_start_defer["fired_late"] = True
+def _defer_with_handoff_sigint():
+    with orig_defer() as st:
+        yield st
+    if not saw_start_defer["fired"]:
+        saw_start_defer["fired"] = True
+        if mode == "late_restore_pair":
             _log("FIRING_LATE_FIRST_AND_SECOND_SIGINT")
             signal.raise_signal(signal.SIGINT)
             signal.raise_signal(signal.SIGINT)
         elif mode == "startup_and_handoff":
             _log("FIRING_SECOND_SIGINT")
             signal.raise_signal(signal.SIGINT)
-        return
-    with orig_defer(**kwargs) as st:
-        yield st
 
 se_mod._defer_sigint_during_shutdown = _defer_with_handoff_sigint  # type: ignore[assignment]
 
@@ -7179,19 +7172,8 @@ def hard_exit_handler(signum, _frame):
 signal.signal(signal.SIGINT, hard_exit_handler)
 
 orig_sig = signal.signal
-late_state = {"in_start": False, "armed": False}
 
 def _watch_signal(sig_num, handler):
-    if (
-        mode == "late_restore_pair"
-        and sig_num == signal.SIGINT
-        and handler is hard_exit_handler
-        and late_state["in_start"]
-        and not late_state["armed"]
-    ):
-        late_state["armed"] = True
-        _log("FIRING_LATE_RESTORE_SIGINT_1")
-        signal.raise_signal(signal.SIGINT)
     if sig_num == signal.SIGINT and handler is hard_exit_handler:
         _log(f"HANDLER_RESTORED:close_done={int(close_done['done'])}")
     return orig_sig(sig_num, handler)
@@ -7200,20 +7182,17 @@ signal.signal = _watch_signal  # type: ignore[assignment]
 
 orig_defer = se_mod._defer_sigint_during_shutdown
 orig_join = threading.Thread.join
+fired_start_hook = {"done": False}
 fired_join = {"done": False}
 
 @contextlib.contextmanager
-def _wrap_defer(**kwargs):
-    if kwargs.get("keep_deferred_on_custom_sigint"):
-        late_state["in_start"] = True
-        try:
-            with orig_defer(**kwargs) as st:
-                yield st
-        finally:
-            late_state["in_start"] = False
-        return
-    with orig_defer(**kwargs) as st:
+def _wrap_defer():
+    with orig_defer() as st:
         yield st
+    if mode == "late_restore_pair" and not fired_start_hook["done"]:
+        fired_start_hook["done"] = True
+        _log("FIRING_LATE_RESTORE_SIGINT_1")
+        signal.raise_signal(signal.SIGINT)
 
 def _join_with_second_sigint(self, timeout=None):
     if (
@@ -7335,6 +7314,12 @@ finally:
         assert "CLOSE_DONE" in trace_lines
         assert "HARD_EXIT_CALLED:close_done=1" in trace_lines
         assert trace_lines.index("HARD_EXIT_CALLED:close_done=1") > trace_lines.index("CLOSE_DONE")
+        restores = [line for line in trace_lines if line.startswith("HANDLER_RESTORED")]
+        assert restores == ["HANDLER_RESTORED:close_done=1"]
+        assert (
+            trace_lines.index("HANDLER_RESTORED:close_done=1")
+            > trace_lines.index("CLOSE_DONE")
+        )
 
         snap = SafetyLatch(f"MOCK::CUSTOM_HARD_{mode.upper()}", state_dir=latch_dir).snapshot()
         assert snap.state == SafetyState.SAFE
@@ -7702,7 +7687,493 @@ finally:
         run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
         assert len(run_dirs) == 1
         rec = RunStore.recover(run_dirs[0])
-        assert rec.status_valid is True
-        assert rec.status["state"] == "FAILED"
+        assert rec.shutdown_verified is True
         assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        if mode == "double_in_plus_hook":
+            assert rec.status_valid is True
+            assert rec.status["state"] == "FAILED"
+        else:
+            assert rec.status_valid is False
+            assert rec.status["state"] == "FINALIZING"
+            assert rec.status["error"] is None
         assert len(rec.dataframe) == 9
+
+
+def test_worker_sigint_guard_aborts_while_public_callback_blocked_for_sig_dfl_and_custom_exit(
+    tmp_path,
+):
+    """Blocked synchronous callbacks must still trigger active abort on SIGINT without bridge."""
+    out_root = tmp_path / "blocked_cb_guard"
+
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+mode = sys.argv[1]
+run_root = Path(sys.argv[2])
+latch_dir = Path(sys.argv[3])
+trace_path = Path(sys.argv[4])
+trace_path.parent.mkdir(parents=True, exist_ok=True)
+trace_lock = threading.Lock()
+close_done = {"done": False}
+
+def _log(msg):
+    with trace_lock:
+        with trace_path.open("a", encoding="utf-8") as fh:
+            fh.write(msg + "\\n")
+            fh.flush()
+
+def hard_exit_handler(signum, _frame):
+    del signum
+    _log(f"HARD_EXIT_CALLED:close_done={int(close_done['done'])}")
+    os._exit(130)
+
+if mode == "sig_dfl":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+else:
+    signal.signal(signal.SIGINT, hard_exit_handler)
+
+plan = ExperimentPlan(
+    name=f"blocked_cb_{mode}",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.5, steps=11, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.08,
+)
+tr = MockVisaTransport(emu)
+orig_write = tr.write
+orig_close = tr.close
+
+def _watch_write(cmd):
+    orig_write(cmd)
+    _log(f"WRITE:{cmd.strip().upper()}")
+
+def _watch_close():
+    _log(f"CLOSE_STATE:{len(emu.enabled_channels)}:{len(emu.forced_voltages)}")
+    orig_close()
+    close_done["done"] = True
+    _log("CLOSE_DONE")
+
+tr.write = _watch_write  # type: ignore[method-assign]
+tr.close = _watch_close  # type: ignore[method-assign]
+
+latch = SafetyLatch(f"MOCK::BLOCKED_CB_{mode.upper()}", state_dir=latch_dir)
+backend = E5270BBackend(
+    f"MOCK::BLOCKED_CB_{mode.upper()}",
+    safety_latch=latch,
+    transport_factory=lambda _r, _t: tr,
+)
+tok = CancellationToken()
+
+def _blocked_callback():
+    def _send_sigint():
+        if os.name == "nt":
+            signal.raise_signal(signal.SIGINT)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    def _send_two_sigints():
+        time.sleep(0.05)
+        _send_sigint()
+        time.sleep(0.04)
+        _send_sigint()
+
+    threading.Thread(target=_send_two_sigints, daemon=True).start()
+    time.sleep(0.55)
+    _log(
+        f"CB_RETURN:abort={int(tok.is_active_abort)}:"
+        f"close={int(close_done['done'])}:en={len(emu.enabled_channels)}:"
+        f"latch={latch.snapshot().state.value}"
+    )
+
+SweepCallbackQueue().run_on_worker(
+    SweepEngine(backend),
+    plan,
+    run_root,
+    cancel_token=tok,
+    on_xe_in_flight=_blocked_callback,
+)
+"""
+    for mode in ("sig_dfl", "custom_hard_exit"):
+        case_dir = out_root / mode
+        run_root = case_dir / "runs"
+        latch_dir = case_dir / "latch"
+        trace_path = case_dir / "trace.log"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                mode,
+                str(run_root),
+                str(latch_dir),
+                str(trace_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if mode == "sig_dfl":
+            if os.name != "nt":
+                import signal
+
+                assert proc.returncode == -signal.SIGINT, (
+                    f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                )
+            else:
+                assert proc.returncode != 0
+        else:
+            assert proc.returncode == 130, (
+                f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+
+        trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
+        assert "CB_RETURN:abort=1:close=1:en=0:latch=SAFE" in trace_lines, (
+            f"[{mode}] trace_lines={trace_lines}"
+        )
+        assert "WRITE:AB" in trace_lines
+        assert "WRITE:IN" in trace_lines
+        assert "WRITE:CL" in trace_lines
+        assert "WRITE:CM 0" in trace_lines
+        assert "CLOSE_DONE" in trace_lines
+        assert trace_lines.index("CB_RETURN:abort=1:close=1:en=0:latch=SAFE") > trace_lines.index(
+            "CLOSE_DONE"
+        )
+
+        snap = SafetyLatch(f"MOCK::BLOCKED_CB_{mode.upper()}", state_dir=latch_dir).snapshot()
+        assert snap.state == SafetyState.SAFE
+
+        run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(run_dirs) == 1
+        rec = RunStore.recover(run_dirs[0])
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert rec.status["state"] == "ABORTED"
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        assert len(rec.dataframe) < 11
+
+
+def test_direct_sweep_terminal_observers_persist_shutdown_checkpoint_on_hard_exit(tmp_path):
+    """Terminating SIGINT inside terminal on_chunk/on_progress preserves shutdown checkpoint."""
+    out_root = tmp_path / "term_observer_ckpt"
+
+    child_code = """
+import os
+import signal
+import sys
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+which_obs = sys.argv[1]
+sig_mode = sys.argv[2]
+run_root = Path(sys.argv[3])
+latch_dir = Path(sys.argv[4])
+
+def hard_exit_handler(signum, _frame):
+    del signum
+    os._exit(130)
+
+signal.signal(signal.SIGINT, hard_exit_handler)
+
+plan = ExperimentPlan(
+    name=f"term_{which_obs}_{sig_mode}",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr = MockVisaTransport(emu)
+orig_write = tr.write
+in_fired = {"done": False}
+
+def _watch_write(cmd):
+    if sig_mode == "double" and cmd.strip().upper().startswith("IN") and not in_fired["done"]:
+        in_fired["done"] = True
+        signal.raise_signal(signal.SIGINT)
+    orig_write(cmd)
+
+tr.write = _watch_write  # type: ignore[method-assign]
+tag = f"MOCK::TERM_{which_obs.upper()}_{sig_mode.upper()}"
+backend = E5270BBackend(
+    tag,
+    safety_latch=SafetyLatch(tag, state_dir=latch_dir),
+    transport_factory=lambda _r, _t: tr,
+)
+
+def _obs_chunk(_ch):
+    if which_obs == "on_chunk":
+        signal.raise_signal(signal.SIGINT)
+
+def _obs_progress(_c, _tot, _el):
+    if which_obs == "on_progress":
+        signal.raise_signal(signal.SIGINT)
+
+SweepEngine(backend).run(
+    plan,
+    run_root,
+    on_chunk=(_obs_chunk if which_obs == "on_chunk" else None),
+    on_progress=(_obs_progress if which_obs == "on_progress" else None),
+)
+"""
+    for which_obs in ("on_chunk", "on_progress"):
+        for sig_mode in ("double", "single"):
+            case_dir = out_root / f"{which_obs}_{sig_mode}"
+            run_root = case_dir / "runs"
+            latch_dir = case_dir / "latch"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child_code,
+                    which_obs,
+                    sig_mode,
+                    str(run_root),
+                    str(latch_dir),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=25.0,
+                check=False,
+            )
+            assert proc.returncode == 130, (
+                f"[{which_obs}/{sig_mode}] rc={proc.returncode} "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+
+            tag = f"MOCK::TERM_{which_obs.upper()}_{sig_mode.upper()}"
+            assert SafetyLatch(tag, state_dir=latch_dir).snapshot().state == SafetyState.SAFE
+
+            run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+            assert len(run_dirs) == 1
+            rec = RunStore.recover(run_dirs[0])
+            assert rec.shutdown_verified is True
+            assert rec.status["shutdown_report"]["confirmed_safe"] is True
+            assert len(rec.dataframe) == 9
+            if sig_mode == "double":
+                assert rec.status_valid is True
+                assert rec.status["state"] == "FAILED"
+            else:
+                assert rec.status_valid is False
+                assert rec.status["state"] == "FINALIZING"
+                assert rec.status["error"] is None
+
+
+def test_live_reader_during_healthy_hook_and_observer_never_sees_terminal_failed(
+    tmp_path, capsys
+):
+    """Healthy running callbacks/hooks show non-terminal FINALIZING + shutdown_verified=True."""
+    from pyvar3.cli import main as cli_main
+
+    plan = ExperimentPlan(
+        name="live_reader_finalizing",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (a) Healthy slow on_xe_in_flight hook still running after verified disconnect + VISA close.
+    emu_a = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.04,
+    )
+    tr_a = MockVisaTransport(emu_a)
+    orig_close_a = tr_a.close
+    hook_entered = threading.Event()
+    hook_release = threading.Event()
+    close_done_a = threading.Event()
+
+    def _watch_close_a():
+        orig_close_a()
+        close_done_a.set()
+
+    tr_a.close = _watch_close_a  # type: ignore[method-assign]
+    backend_a = E5270BBackend(
+        "MOCK::LIVE_HOOK",
+        safety_latch=SafetyLatch("MOCK::LIVE_HOOK", state_dir=tmp_path / "latch_a"),
+        transport_factory=lambda _r, _t: tr_a,
+    )
+
+    def _slow_healthy_hook():
+        hook_entered.set()
+        assert hook_release.wait(timeout=10.0)
+
+    res_box = []
+    err_box = []
+    run_root_a = tmp_path / "runs_a"
+
+    def _run_a():
+        try:
+            res_box.append(
+                SweepEngine(backend_a).run(
+                    plan, run_root_a, on_xe_in_flight=_slow_healthy_hook
+                )
+            )
+        except BaseException as exc:
+            err_box.append(exc)
+
+    th_a = threading.Thread(target=_run_a, daemon=True)
+    th_a.start()
+    try:
+        assert hook_entered.wait(timeout=5.0)
+        assert close_done_a.wait(timeout=5.0)
+        run_dirs_a = [p for p in run_root_a.iterdir() if p.is_dir()]
+        assert len(run_dirs_a) == 1
+        # Wait briefly until status.json transitions from RUNNING to FINALIZING before join.
+        live_rec = None
+        for _ in range(100):
+            cand = RunStore.recover(run_dirs_a[0])
+            if cand.status.get("state") != "RUNNING":
+                live_rec = cand
+                break
+            time.sleep(0.01)
+        assert live_rec is not None
+        assert live_rec.status["state"] == "FINALIZING"
+        assert live_rec.status["error"] is None
+        assert live_rec.status_valid is False
+        assert live_rec.shutdown_verified is True
+        assert len(live_rec.dataframe) == 9
+
+        capsys.readouterr()
+        rc_mid = cli_main(["recover", str(run_dirs_a[0])])
+        out_mid = json.loads(capsys.readouterr().out)
+        assert rc_mid == 2
+        assert out_mid["state"] == "UNVERIFIED"
+        assert out_mid["unverified_status_state"] == "FINALIZING"
+        assert out_mid["status_verified"] is False
+        assert out_mid["shutdown_verified"] is True
+    finally:
+        hook_release.set()
+        th_a.join(timeout=10.0)
+
+    assert not err_box and len(res_box) == 1
+    assert res_box[0].final_state == "COMPLETED"
+    fin_rec_a = RunStore.recover(res_box[0].run_dir)
+    assert fin_rec_a.status_valid is True
+    assert fin_rec_a.shutdown_verified is True
+    assert fin_rec_a.status["state"] == "COMPLETED"
+    capsys.readouterr()
+    assert cli_main(["recover", str(res_box[0].run_dir)]) == 0
+    assert json.loads(capsys.readouterr().out)["shutdown_verified"] is True
+
+    # (b) Healthy terminal on_chunk observer sees FINALIZING + shutdown_verified=True mid-callback.
+    emu_b = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_b = E5270BBackend(
+        "MOCK::LIVE_OBS",
+        safety_latch=SafetyLatch("MOCK::LIVE_OBS", state_dir=tmp_path / "latch_b"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_b),
+    )
+    run_root_b = tmp_path / "runs_b"
+    seen_mid_obs = []
+
+    def _inspect_mid_chunk(_chunk):
+        assert emu_b.enabled_channels == set()
+        assert backend_b.safety_latch.snapshot().state == SafetyState.SAFE
+        run_dirs_b = [p for p in run_root_b.iterdir() if p.is_dir()]
+        assert len(run_dirs_b) == 1
+        rec_mid = RunStore.recover(run_dirs_b[0])
+        capsys.readouterr()
+        rc = cli_main(["recover", str(run_dirs_b[0])])
+        cli_json = json.loads(capsys.readouterr().out)
+        seen_mid_obs.append((rec_mid, rc, cli_json))
+
+    res_b = SweepEngine(backend_b).run(plan, run_root_b, on_chunk=_inspect_mid_chunk)
+    assert res_b.final_state == "COMPLETED"
+    assert len(seen_mid_obs) == 1
+    rec_obs, rc_obs, cli_obs = seen_mid_obs[0]
+    assert rec_obs.status["state"] == "FINALIZING"
+    assert rec_obs.status["error"] is None
+    assert rec_obs.status_valid is False
+    assert rec_obs.shutdown_verified is True
+    assert rc_obs == 2
+    assert cli_obs["state"] == "UNVERIFIED"
+    assert cli_obs["unverified_status_state"] == "FINALIZING"
+    assert cli_obs["shutdown_verified"] is True
+
+    fin_rec_b = RunStore.recover(res_b.run_dir)
+    assert fin_rec_b.status_valid is True
+    assert fin_rec_b.shutdown_verified is True
+    assert fin_rec_b.status["state"] == "COMPLETED"

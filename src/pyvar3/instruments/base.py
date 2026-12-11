@@ -1577,6 +1577,7 @@ class SMUInstrumentBackend(ABC):
         exit_shutdown_interrupted: BaseException | None = None
         exit_need_shutdown = False
         exit_latch_read_exc: Exception | None = None
+        exit_latch_state: SafetyState | None = None
         exit_shutdown_report: ShutdownReport | None = None
         close_errors: tuple[str, ...] = ()
 
@@ -1590,9 +1591,8 @@ class SMUInstrumentBackend(ABC):
                     latch_read_exc: Exception | None = None
                     if not need_shutdown:
                         try:
-                            need_shutdown = (
-                                self.safety_latch.snapshot().state == SafetyState.ENERGIZED
-                            )
+                            exit_latch_state = self.safety_latch.snapshot().state
+                            need_shutdown = exit_latch_state == SafetyState.ENERGIZED
                         except KeyboardInterrupt as ki:
                             exit_synthetic_ki = ki
                             need_shutdown = self.session.is_open
@@ -1727,19 +1727,50 @@ class SMUInstrumentBackend(ABC):
             or exit_synthetic_ki is not None
             or exit_shutdown_interrupted is not None
         )
-        disconnect_confirmed = (
-            (exit_shutdown_report is not None and exit_shutdown_report.confirmed_safe)
-            if exit_need_shutdown
-            else (
-                exit_latch_read_exc is None
-                and self._session_unconfirmed_shutdown is None
+        verified_disconnect = (
+            exit_need_shutdown
+            and exit_shutdown_report is not None
+            and exit_shutdown_report.confirmed_safe
+        )
+        read_only_known_safe = (
+            not exit_need_shutdown
+            and exit_latch_read_exc is None
+            and self._session_unconfirmed_shutdown is None
+            and exit_latch_state == SafetyState.SAFE
+        )
+        if verified_disconnect:
+            exit_sigint_detail = "context exit safe shutdown; electrical disconnect completed"
+            close_err_prefix = (
+                "Hardware safe shutdown verified, but releasing the VISA resource failed: "
             )
-        )
-        disconnect_suffix = (
-            "electrical disconnect completed"
-            if disconnect_confirmed
-            else "electrical disconnect was NOT verified"
-        )
+        elif read_only_known_safe:
+            exit_sigint_detail = (
+                "read-only context exit (no outputs energized by this session; safety latch SAFE)"
+            )
+            close_err_prefix = (
+                "Read-only context exit (no outputs energized by this session; "
+                "safety latch SAFE), but releasing the VISA resource failed: "
+            )
+        elif exit_need_shutdown:
+            exit_sigint_detail = (
+                "context exit safe shutdown; electrical disconnect was NOT verified"
+            )
+            close_err_prefix = (
+                "Hardware safe shutdown was NOT verified, and releasing the VISA resource failed: "
+            )
+        else:
+            latch_desc = (
+                exit_latch_state.value if exit_latch_state is not None else "unreadable"
+            )
+            exit_sigint_detail = (
+                "read-only context exit; electrical disconnect was NOT performed and "
+                f"output safety is NOT verified (safety latch={latch_desc})"
+            )
+            close_err_prefix = (
+                "Read-only context exit did not verify electrical disconnect "
+                f"(safety latch={latch_desc}), and releasing the VISA resource failed: "
+            )
+
         if close_errors:
             if active_exc is not None:
                 attach_exception_note(
@@ -1754,8 +1785,7 @@ class SMUInstrumentBackend(ABC):
                 if interrupted:
                     attach_exception_note(
                         active_exc,
-                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
-                        f"{disconnect_suffix}",
+                        f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
                     )
             elif interrupted:
                 if (
@@ -1772,38 +1802,41 @@ class SMUInstrumentBackend(ABC):
                             "VISA session release failed during context exit: "
                             + "; ".join(close_errors),
                         )
+                        attach_exception_note(
+                            sig_exc,
+                            f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
+                        )
                         try:
                             setattr(sig_exc, "close_errors", close_errors)
                         except Exception:
                             pass
                         raise
-                    err = TransportError(
-                        "Hardware safe shutdown verified, but releasing the VISA resource failed: "
-                        + "; ".join(close_errors)
-                    )
+                    err = TransportError(close_err_prefix + "; ".join(close_errors))
                     try:
                         setattr(err, "close_errors", close_errors)
                     except Exception:
                         pass
                     raise err
                 inter_exc: BaseException = exit_synthetic_ki or KeyboardInterrupt(
-                    f"SIGINT received during context exit safe shutdown; {disconnect_suffix}"
+                    f"SIGINT received during {exit_sigint_detail}"
                 )
                 attach_exception_note(
                     inter_exc,
                     "VISA session release failed during context exit: "
                     + "; ".join(close_errors),
                 )
+                if exit_synthetic_ki is not None:
+                    attach_exception_note(
+                        inter_exc,
+                        f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
+                    )
                 try:
                     setattr(inter_exc, "close_errors", close_errors)
                 except Exception:
                     pass
                 raise inter_exc
             else:
-                err = TransportError(
-                    "Hardware safe shutdown verified, but releasing the VISA resource failed: "
-                    + "; ".join(close_errors)
-                )
+                err = TransportError(close_err_prefix + "; ".join(close_errors))
                 try:
                     setattr(err, "close_errors", close_errors)
                 except Exception:
@@ -1813,8 +1846,7 @@ class SMUInstrumentBackend(ABC):
             if active_exc is not None:
                 attach_exception_note(
                     active_exc,
-                    "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
-                    f"{disconnect_suffix}",
+                    f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
                 )
             elif (
                 exit_sigint_received
@@ -1827,18 +1859,21 @@ class SMUInstrumentBackend(ABC):
                 except BaseException as sig_exc:
                     attach_exception_note(
                         sig_exc,
-                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
-                        f"{disconnect_suffix}",
+                        f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
                     )
                     raise
             else:
-                raise (
+                out_inter_exc: BaseException = (
                     exit_synthetic_ki
                     or exit_shutdown_interrupted
-                    or KeyboardInterrupt(
-                        f"SIGINT received during context exit safe shutdown; {disconnect_suffix}"
-                    )
+                    or KeyboardInterrupt(f"SIGINT received during {exit_sigint_detail}")
                 )
+                if exit_synthetic_ki is not None or exit_shutdown_interrupted is not None:
+                    attach_exception_note(
+                        out_inter_exc,
+                        f"KeyboardInterrupt/SIGINT received during {exit_sigint_detail}",
+                    )
+                raise out_inter_exc
 
         if exit_to_raise is not None:
             raise exit_to_raise

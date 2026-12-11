@@ -198,6 +198,10 @@ class _SigintDeferState:
         """Return True if the deferred handler is the OS native SIG_DFL action."""
         return self.prev_handler == signal.SIG_DFL
 
+    def poll_received(self) -> bool:
+        """Return True if a deferred SIGINT has been captured for this scope."""
+        return bool(self.received or (self.active and _SIGINT_DEFER_RECEIVED))
+
     def release_handoff(self) -> None:
         """Restore prev_handler for a scope that kept SIGINT deferred across handoff."""
         global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
@@ -233,7 +237,9 @@ _SIGINT_DEFER_RECEIVED = False
 
 @contextmanager
 def _defer_sigint_during_shutdown(
-    *, keep_deferred_on_native_sigint: bool = False
+    *,
+    only_native_sig_dfl: bool = False,
+    keep_deferred_on_custom_sigint: bool = False,
 ) -> Iterator[_SigintDeferState]:
     """Defer SIGINT delivery on the main thread during bounded safe shutdown."""
     global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
@@ -244,6 +250,9 @@ def _defer_sigint_during_shutdown(
         return
 
     if _SIGINT_DEFER_DEPTH > 0:
+        if only_native_sig_dfl:
+            yield state
+            return
         _SIGINT_DEFER_DEPTH += 1
         state.active = True
         state.nested = True
@@ -256,6 +265,10 @@ def _defer_sigint_during_shutdown(
     try:
         prev_handler = signal.getsignal(signal.SIGINT)
     except Exception:
+        yield state
+        return
+
+    if only_native_sig_dfl and prev_handler != signal.SIG_DFL:
         yield state
         return
 
@@ -291,11 +304,12 @@ def _defer_sigint_during_shutdown(
     try:
         yield state
     finally:
-        if (
-            keep_deferred_on_native_sigint
-            and _SIGINT_DEFER_RECEIVED
-            and prev_handler == signal.SIG_DFL
-        ):
+        should_handoff = (
+            keep_deferred_on_custom_sigint
+            and callable(prev_handler)
+            and prev_handler is not signal.default_int_handler
+        )
+        if should_handoff and _SIGINT_DEFER_RECEIVED:
             state.received = True
             state.handoff_active = True
         else:
@@ -306,8 +320,16 @@ def _defer_sigint_during_shutdown(
                     pass
                 state.received = _SIGINT_DEFER_RECEIVED
             finally:
-                _SIGINT_DEFER_RECEIVED = False
-                _SIGINT_DEFER_DEPTH = 0
+                if should_handoff and state.received:
+                    try:
+                        signal.signal(signal.SIGINT, _on_deferred_sigint)
+                        state.handoff_active = True
+                    except Exception:
+                        _SIGINT_DEFER_RECEIVED = False
+                        _SIGINT_DEFER_DEPTH = 0
+                else:
+                    _SIGINT_DEFER_RECEIVED = False
+                    _SIGINT_DEFER_DEPTH = 0
 
 
 class SigintCancellationBridge:

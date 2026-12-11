@@ -1,94 +1,70 @@
-# Architecture
+# PyVAR3 v2 Architecture
 
 ## Overview
 
-PyVAR3 is a layered application for controlling semiconductor test instruments via GPIB/PyVISA. The architecture separates hardware communication, instrument command building, measurement orchestration, data processing, and user interface into distinct layers.
+PyVAR3 v2 separates hardware-free experiment compilation, stateful instrument lifecycle management, crash-recoverable storage, and offline protocol simulation cleanly under `src/pyvar3/` with zero mandatory Qt/GUI runtime dependencies.
 
-## Layer Diagram
-
-```
-┌─────────────────────────────────────────────────┐
-│                   GUI Layer                      │
-│  main_window_pyside.py  sweep_widget.py          │
-│  sweep_window.py        plotly_viewer.py         │
-├─────────────────────────────────────────────────┤
-│              Measurement Layer                   │
-│  basic_sweep.py    advance_sweep.py              │
-│  preparation.py                                 │
-├─────────────────────────────────────────────────┤
-│            Data Processing Layer                 │
-│  read_data_process.py    plot2d.py               │
-│  plot3d.py    plot3d2.py    plot3d3.py           │
-├─────────────────────────────────────────────────┤
-│           GPIB Command Layer                     │
-│  gpib_command_b1500.py    gpib_command_model335.py│
-│  exceptions.py                                   │
-├─────────────────────────────────────────────────┤
-│         Communication Layer                      │
-│  gpib_communication.py (PyVISA wrapper)          │
-├─────────────────────────────────────────────────┤
-│              Physical Instruments                │
-│  B1500A/B1505A/B1506A/B1507A   Model 335        │
-└─────────────────────────────────────────────────┘
-```
-
-## Data Flow
+## Package Layers
 
 ```
-User/GUI
-  │
-  ▼
-AdvanceTest.three_way_sweep()
-  │  ┌─ for each sweep3 voltage
-  │  │   ┌─ for each sweep2 voltage
-  │  │   │
-  │  │   ▼
-  │  │   BasicTest.multichannel_sweep_voltage()
-  │  │     │
-  │  │     ├─ B1500GPIBCommand: configure channels, ADC, sweep
-  │  │     ├─ B1500GPIBCommand: force constant voltages
-  │  │     ├─ B1500GPIBCommand.trigger_measurement() → raw SCPI string
-  │  │     │
-  │  │     ▼
-  │  │   DataProcess.data_into_dataframe()
-  │  │     │  Parse "WWA+1.00E-06,WWD+1.00E+00,..." → DataFrame
-  │  │     ▼
-  │  │   DataFrame (one sweep step)
-  │  │
-  │  └─ pd.concat(all sweep2 results) → backup CSV
-  │
-  └─ pd.concat(all sweep3 results) → final DataFrame
-       │
-       ▼
-     CSV file / Plotly visualization
++-------------------------------------------------------------------+
+|                     CLI & Automation Layer                         |
+|   pyvar3.cli (validate, run, probe, hil-resistor, capture-golden,  |
+|   recover, safe-shutdown)  &  pyvar3.hil.bringup                   |
++-------------------------------------------------------------------+
+|                   Experiment & Engine Layer                        |
+|   experiment.plan (ExperimentPlan / ProtectionPolicy)              |
+|   experiment.compiler (PlanCompiler -> CompiledExperimentPlan)     |
+|   engine.sweep_engine (SweepEngine -> N-D host outer / XE inner)   |
++-------------------------------------------------------------------+
+|                  Durability & Storage Layer                        |
+|   storage.run_store (RunStore: manifest, status, chunks.jsonl,     |
+|                      data.csv, raw/chunk_*.txt SHA-256 + recover)  |
+|   storage.dataframe (set_* vs meas_*/status_*/valid_*/comp_*)      |
+|   storage.exporters (derivative CSV export)                        |
++-------------------------------------------------------------------+
+|                 Instrument & Safety Core                           |
+|   instruments.capabilities (E5281B / E5287A / ASU / B1500 tables)  |
+|   instruments.flex_commands (E5260-90010 Ed. 4 pure encoders)      |
+|   instruments.flex_parser (strict FMT 1/5/11/15/21/25 parser)      |
+|   instruments.safety (CancellationToken, ShutdownReport,             |
+|                       persistent SafetyLatch)                      |
+|   instruments.session (VisaSessionOwner, TimeoutPolicy)            |
+|   instruments.base / e5270b / b1500                                |
++-------------------------------------------------------------------+
+|             Transport / Offline FLEX Simulator Layer               |
+|   sim.transport (PyVISA / MockVisaTransport + FaultInjection)      |
+|   sim.flex_emulator (E5270B / B1500 state, error queue, STB, DCL)  |
+|   sim.dut_models (ResistorDUT, MosfetDUT, OpenCircuitDUT)          |
++-------------------------------------------------------------------+
 ```
 
-## Key Design Decisions
+## Measurement & Safety Lifecycle
 
-### Direct SCPI commands
-Rather than using a higher-level instrument abstraction library, PyVAR3 sends raw SCPI commands directly through PyVISA. This gives full control over the B1500's command set and avoids abstraction overhead, at the cost of coupling tightly to the B1500's command syntax.
-
-### Measurement-first design
-The measurement layer (`basic_sweep.py`, `advance_sweep.py`) was built before the GUI. This means the measurement logic is fully functional as standalone scripts — the GUI is a convenience layer on top, not a requirement.
-
-### Pandas DataFrames as the data model
-All measurement data flows through pandas DataFrames. The `DataProcess` parser converts raw B1500 SCPI responses directly into DataFrames, and the sweep methods concatenate them with `pd.concat`. This makes data manipulation, filtering, and export straightforward.
-
-### Safety via voltage limits
-The B1500 command layer enforces a 2V safety limit on `force_voltage` and `set_voltage_sweep`. This protects the device under test from accidental overvoltage. The limit is currently hardcoded but should be made configurable per device type.
+1. **Pre-Flight Resource Check:** `SafetyLatch` loads any persisted `UNKNOWN_OUTPUT_STATE` fault for the normalized VISA resource before allowing `SweepEngine.run()` to energize outputs.
+2. **Exclusive Session & Live Identity Probe:** `VisaSessionOwner` locks the normalized resource string with finite timeouts (`TimeoutPolicy`). Even when `--inventory` is supplied, `SweepEngine` executes read-only `*IDN?` and `UNT? 1` to confirm the live mainframe family, model, and slot modules match before sending output-enabling commands.
+3. **Pre-Energize Compilation (`PlanCompiler`):** Validates terminal slot uniqueness, `E5281B` vs. `E5287A` (+ explicitly verified `E5288A` ASU) range limits, resolved compliance values (even when omitted under `require_explicit_compliance=False`), `Icomp` voltage derating, `>42 V` interlock flags, differential stress across `[0 V, sweep]`, active-ADC `AIT` bounds, buffer cap (`34,034`), and family `WV` step limits (`1,001` on E5270B; `10,001` on B1500).
+4. **Streaming Outer / Interruptible Inner Sweep:**
+   - Outer axes execute host-side `DV` constant-bias updates; the innermost axis executes hardware `WV` + standalone `XE`.
+   - Completion is monitored out-of-band via `read_stb()`, never queued `*OPC?`.
+   - Active aborts or poll/shutdown faults trigger `_interrupt_active_operation()` (`AB` with automatic escalation to VISA Device Clear if `Set Ready` cannot be confirmed).
+   - Every chunk is fsynced (`raw/chunk_*.txt` → `data.csv` → `chunks.jsonl` → `status.json`) before invoking observer callbacks.
+5. **Verified Safe Shutdown:** `verified_safe_shutdown()` interrupts any active `XE`, forces `IN` (0 V), sends bare `CL` (safe even above ±42 V), verifies full-slot `LOP?` (`00` across all 8/2/10 slots), `WZ? 2.00 == 0`, and `ERR? == 0`. Unconfirmed shutdowns persist `UNKNOWN_OUTPUT_STATE` across process restarts until cleared via `pyvar3 safe-shutdown`.
 
 ## Exception Hierarchy
 
 ```
-PyVARError (base)
-├── GPIBError
-│   ├── DeviceNotConnectedError
-│   └── InstrumentError
-└── VoltageLimitError
+PyVARError
+├── TransportError (DeviceNotConnectedError, ResourceBusyError, CommunicationLostError)
+├── InstrumentTimeoutError
+├── ProtocolError (InstrumentError)
+├── PlanValidationError (SafetyViolationError)
+├── MeasurementAbortedError
+├── SafetyLatchError
+├── ShutdownError
+└── StorageError
 ```
 
-All hardware communication errors bubble up through this hierarchy. The GUI catches `PyVARError` to display error messages, while measurement scripts catch specific subclasses as needed.
+## Hardware Qualification Boundary
 
-## Threading Model
-
-The application is currently single-threaded. Long-running sweeps block the main thread, which means the GUI freezes during measurements. This is a known limitation that should be addressed by running measurements in a `QThread` or using signals/slots for progress updates.
+Live VISA communication on physical E5270B/B1500 hardware requires Phase B verification on the Windows lab PC (`pyvar3 probe`, `pyvar3 hil-resistor --confirm-sacrificial-load`, `pyvar3 capture-golden`, and matched reference transistor sweeps). Thermal control (Lakeshore Model 335) and PySide6/`pyqtgraph` GUI integration are scheduled for subsequent milestones.

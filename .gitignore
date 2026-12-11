@@ -161,14 +161,17 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 
-# Measurement data
+# Measurement data & run stores
 *.csv
 *.dat
 data/
+runs/
 output*.csv
 error_input_data.txt
+dist_ci/
+.worktrees/
 
-# Claude Code
+# Agents / Claude Code
 .claude/
 
 # macOS

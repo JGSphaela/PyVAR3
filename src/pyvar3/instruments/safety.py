@@ -1,0 +1,1435 @@
+"""Safety latch, shutdown reporting, and acquisition cancellation primitives (Issue #5)."""
+
+from __future__ import annotations
+
+import errno
+import json
+import logging
+import math
+import os
+import queue
+import signal
+import stat
+import sys
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from pyvar3.exceptions import SafetyLatchError
+from pyvar3.instruments.resource_id import (
+    canonicalize_resource_name,
+    is_concrete_visa_resource,
+    is_sim_resource,
+    raw_legacy_resource_key,
+    resource_digest,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class CancelMode(str, Enum):
+    """Distinct cancellation modes separating curve boundary stop vs active abort."""
+
+    NONE = "NONE"
+    STOP_AFTER_CURVE = "STOP_AFTER_CURVE"
+    ACTIVE_ABORT = "ACTIVE_ABORT"
+
+
+class SafetyState(str, Enum):
+    """Tracked electrical output safety state for an instrument resource."""
+
+    SAFE = "SAFE"
+    ENERGIZED = "ENERGIZED"
+    UNKNOWN_OUTPUT_STATE = "UNKNOWN_OUTPUT_STATE"
+
+
+class CancellationToken:
+    """Thread-safe cancellation coordinator shared between runner and backend."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._mode = CancelMode.NONE
+        self._reason: str | None = None
+        self._listeners: list[Callable[[], None]] = []
+        self._internal_wake_events: list[tuple[threading.Event, bool]] = []
+
+    @property
+    def mode(self) -> CancelMode:
+        with self._lock:
+            return self._mode
+
+    @property
+    def reason(self) -> str | None:
+        with self._lock:
+            return self._reason
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.mode != CancelMode.NONE
+
+    @property
+    def is_active_abort(self) -> bool:
+        return self.mode == CancelMode.ACTIVE_ABORT
+
+    def _register_wake_event(
+        self,
+        event: threading.Event,
+        *,
+        active_abort_only: bool = False,
+    ) -> Callable[[], None]:
+        """Register an internal Event signaled ahead of any user listeners."""
+        with self._lock:
+            entry = (event, active_abort_only)
+            self._internal_wake_events.append(entry)
+            already = (
+                self._mode == CancelMode.ACTIVE_ABORT
+                if active_abort_only
+                else self._mode != CancelMode.NONE
+            )
+        if already:
+            event.set()
+
+        def _unregister() -> None:
+            with self._lock:
+                try:
+                    self._internal_wake_events.remove(entry)
+                except ValueError:
+                    pass
+
+        return _unregister
+
+    def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a listener invoked outside internal locks on cancellation transitions."""
+        with self._lock:
+            self._listeners.append(callback)
+            already_cancelled = self._mode != CancelMode.NONE
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._listeners.remove(callback)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
+
+    @staticmethod
+    def _invoke_listeners(listeners: tuple[Callable[[], None], ...]) -> None:
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("CancellationToken listener failed")
+
+    def _transition_stop_after_curve(
+        self, reason: str = "Operator requested stop after curve"
+    ) -> tuple[bool, tuple[Callable[[], None], ...]]:
+        internal_events: tuple[threading.Event, ...] = ()
+        listeners: tuple[Callable[[], None], ...] = ()
+        changed = False
+        with self._lock:
+            if self._mode == CancelMode.NONE:
+                self._mode = CancelMode.STOP_AFTER_CURVE
+                self._reason = reason
+                self._event.set()
+                internal_events = tuple(
+                    ev for ev, abort_only in self._internal_wake_events if not abort_only
+                )
+                listeners = tuple(self._listeners)
+                changed = True
+        for ev in internal_events:
+            ev.set()
+        return changed, listeners
+
+    def _transition_active_abort(
+        self, reason: str = "Operator requested active abort"
+    ) -> tuple[bool, tuple[Callable[[], None], ...]]:
+        with self._lock:
+            was_abort = self._mode == CancelMode.ACTIVE_ABORT
+            self._mode = CancelMode.ACTIVE_ABORT
+            self._reason = reason
+            self._event.set()
+            internal_events = tuple(ev for ev, _ in self._internal_wake_events)
+            listeners = tuple(self._listeners)
+        for ev in internal_events:
+            ev.set()
+        return (not was_abort), listeners
+
+    def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:
+        _changed, listeners = self._transition_stop_after_curve(reason)
+        self._invoke_listeners(listeners)
+
+    def request_active_abort(self, reason: str = "Operator requested active abort") -> None:
+        _changed, listeners = self._transition_active_abort(reason)
+        self._invoke_listeners(listeners)
+
+    def wait(self, timeout_s: float) -> bool:
+        return self._event.wait(timeout=timeout_s)
+
+
+@dataclass
+class _SigintDeferState:
+    """Tracks whether an outer shutdown defer-SIGINT scope captured a signal."""
+
+    active: bool = False
+    nested: bool = False
+    received: bool = False
+    prev_handler: Any = None
+
+    @property
+    def is_default_handler(self) -> bool:
+        """Return True if the deferred handler is Python's default SIGINT handler."""
+        return self.prev_handler is signal.default_int_handler
+
+    @property
+    def is_native_default(self) -> bool:
+        """Return True if the deferred handler is the OS native SIG_DFL action."""
+        return self.prev_handler == signal.SIG_DFL
+
+    def poll_received(self) -> bool:
+        """Return True if a deferred SIGINT has been captured for this scope."""
+        return bool(self.received or (self.active and _SIGINT_DEFER_RECEIVED))
+
+    def replay_deferred(self) -> None:
+        """Replay a captured SIGINT after the deferred boundary restores prev_handler."""
+        if not self.received or self.nested:
+            return
+        if self.prev_handler is None or self.prev_handler == signal.SIG_IGN:
+            return
+        if self.prev_handler is signal.default_int_handler:
+            raise KeyboardInterrupt("SIGINT received during deferred shutdown scope")
+        if self.prev_handler == signal.SIG_DFL or callable(self.prev_handler):
+            signal.raise_signal(signal.SIGINT)
+
+
+_SIGINT_DEFER_DEPTH = 0
+_SIGINT_DEFER_RECEIVED = False
+
+
+@contextmanager
+def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
+    """Defer SIGINT delivery on the main thread during bounded safe shutdown."""
+    global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+
+    state = _SigintDeferState()
+    if threading.current_thread() is not threading.main_thread():
+        yield state
+        return
+
+    if _SIGINT_DEFER_DEPTH > 0:
+        _SIGINT_DEFER_DEPTH += 1
+        state.active = True
+        state.nested = True
+        try:
+            yield state
+        finally:
+            _SIGINT_DEFER_DEPTH -= 1
+        return
+
+    try:
+        prev_handler = signal.getsignal(signal.SIGINT)
+    except Exception:
+        yield state
+        return
+
+    if (
+        prev_handler is None
+        or prev_handler == signal.SIG_IGN
+        or getattr(prev_handler, "_pyvar3_sigint_bridge", False)
+    ):
+        yield state
+        return
+    if prev_handler != signal.SIG_DFL and not callable(prev_handler):
+        yield state
+        return
+
+    _SIGINT_DEFER_RECEIVED = False
+    _SIGINT_DEFER_DEPTH = 1
+    state.active = True
+    state.prev_handler = prev_handler
+
+    def _on_deferred_sigint(_signum: int, _frame: Any) -> None:
+        global _SIGINT_DEFER_RECEIVED
+        # Signal context: strictly lock-free bool assignment only.
+        _SIGINT_DEFER_RECEIVED = True
+
+    try:
+        signal.signal(signal.SIGINT, _on_deferred_sigint)
+    except Exception:
+        _SIGINT_DEFER_DEPTH = 0
+        state.active = False
+        yield state
+        return
+
+    try:
+        yield state
+    finally:
+        try:
+            try:
+                signal.signal(signal.SIGINT, prev_handler)
+            except Exception:
+                pass
+            state.received = _SIGINT_DEFER_RECEIVED
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+
+
+class _WorkerSigintGuard:
+    """Continuous pipe-backed SIGINT guard for SweepCallbackQueue under SIG_DFL or callables."""
+
+    def __init__(self, on_abort: Callable[[str], None]) -> None:
+        self.active = False
+        self.received = False
+        self.prev_handler: Any = None
+        self._on_abort = on_abort
+        self._abort_disarmed = False
+        self._abort_triggered = False
+        self._r_fd: int | None = None
+        self._w_fd: int | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def is_native_default(self) -> bool:
+        """Return True if the guarded handler is the OS native SIG_DFL action."""
+        return self.prev_handler == signal.SIG_DFL
+
+    def poll_received(self) -> bool:
+        """Return True if a deferred SIGINT was captured while guarding this worker."""
+        return bool(self.received or (self.active and _SIGINT_DEFER_RECEIVED))
+
+    def disarm_abort(self) -> None:
+        """Prevent late SIGINTs from mutating CancellationToken after clean worker exit."""
+        self._abort_disarmed = True
+
+    def _watcher_loop(self, r_fd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(r_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            for byte in chunk:
+                if byte == 0:
+                    return
+                if byte == 1 and not self._abort_disarmed and not self._abort_triggered:
+                    self._abort_triggered = True
+                    try:
+                        self._on_abort("SIGINT")
+                    except Exception:
+                        logger.exception("Worker SIGINT abort dispatch failed")
+
+    def _stop_watcher(self) -> None:
+        w_fd = self._w_fd
+        if w_fd is not None:
+            try:
+                os.write(w_fd, b"\x00")
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        for fd_attr in ("_w_fd", "_r_fd"):
+            fd = getattr(self, fd_attr)
+            if fd is not None:
+                setattr(self, fd_attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def replay_deferred(self) -> None:
+        """Replay captured SIGINT after prev_handler is restored outside the worker scope."""
+        if not self.received:
+            return
+        if self.prev_handler is None or self.prev_handler == signal.SIG_IGN:
+            return
+        if self.prev_handler is signal.default_int_handler:
+            raise KeyboardInterrupt("SIGINT received during deferred worker scope")
+        if self.prev_handler == signal.SIG_DFL or callable(self.prev_handler):
+            signal.raise_signal(signal.SIGINT)
+
+    def __enter__(self) -> _WorkerSigintGuard:
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+        if threading.current_thread() is not threading.main_thread() or _SIGINT_DEFER_DEPTH > 0:
+            return self
+        try:
+            prev_handler = signal.getsignal(signal.SIGINT)
+        except Exception:
+            return self
+        if (
+            prev_handler is None
+            or prev_handler == signal.SIG_IGN
+            or prev_handler is signal.default_int_handler
+            or getattr(prev_handler, "_pyvar3_sigint_bridge", False)
+        ):
+            return self
+        if prev_handler != signal.SIG_DFL and not callable(prev_handler):
+            return self
+
+        r_fd, w_fd = os.pipe()
+        self._r_fd = r_fd
+        self._w_fd = w_fd
+        self._thread = threading.Thread(
+            target=self._watcher_loop,
+            args=(r_fd,),
+            name="pyvar3-worker-sigint-guard",
+            daemon=True,
+        )
+        self._thread.start()
+
+        _SIGINT_DEFER_RECEIVED = False
+        _SIGINT_DEFER_DEPTH = 1
+        self.active = True
+        self.prev_handler = prev_handler
+
+        def _on_sigint(_signum: int, _frame: Any) -> None:
+            global _SIGINT_DEFER_RECEIVED
+            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stdio writes.
+            _SIGINT_DEFER_RECEIVED = True
+            self.received = True
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+        except Exception:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+            self.active = False
+            self.prev_handler = None
+            self._stop_watcher()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+        if not self.active:
+            return
+        try:
+            try:
+                signal.signal(signal.SIGINT, self.prev_handler)
+            except Exception:
+                pass
+            if _SIGINT_DEFER_RECEIVED:
+                self.received = True
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+            self.active = False
+            self._stop_watcher()
+
+
+class SigintCancellationBridge:
+    """Lock-free SIGINT bridge translating Ctrl-C into two-stage CancellationToken calls.
+
+    The signal handler itself never acquires ``CancellationToken._lock``, ``threading.Event``
+    locks, or stdio locks; it only writes a single byte to a dedicated OS pipe so signals
+    arriving while locks are held cannot self-deadlock the VISA-owning thread. The pipe watcher
+    updates token state & internal wakes BEFORE dispatching diagnostics or public listeners to
+    dedicated daemon workers so a stalled stream or user listener can never block subsequent
+    Ctrl-C escalation.
+    """
+
+    def __init__(self, token: CancellationToken, *, stream: Any = None) -> None:
+        self._token = token
+        self._stream = sys.stderr if stream is None else stream
+        self._r_fd: int | None = None
+        self._w_fd: int | None = None
+        self._prev_handler: Any = None
+        self._thread: threading.Thread | None = None
+        self._diag_queue: queue.Queue[str | None] | None = None
+        self._diag_thread: threading.Thread | None = None
+        self._listener_queue: queue.Queue[tuple[Callable[[], None], ...] | None] | None = None
+        self._listener_thread: threading.Thread | None = None
+        self._pending: list[int] = []
+        self._processed: int = 0
+
+    def _emit_line(self, message: str) -> None:
+        if self._stream is None:
+            return
+        try:
+            self._stream.write(message)
+            flush = getattr(self._stream, "flush", None)
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    def _diag_worker_loop(self, q: queue.Queue[str | None]) -> None:
+        while True:
+            msg = q.get()
+            if msg is None:
+                return
+            self._emit_line(msg)
+
+    def _listener_worker_loop(
+        self, q: queue.Queue[tuple[Callable[[], None], ...] | None]
+    ) -> None:
+        while True:
+            listeners = q.get()
+            if listeners is None:
+                return
+            CancellationToken._invoke_listeners(listeners)
+
+    def _watcher_loop(self, r_fd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(r_fd, 64)
+            except InterruptedError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            for byte in chunk:
+                if byte == 0:
+                    return
+                if byte == 1:
+                    self._processed += 1
+                    if not self._token.is_cancelled:
+                        changed, listeners = self._token._transition_stop_after_curve("SIGINT")
+                        if changed:
+                            if self._diag_queue is not None:
+                                self._diag_queue.put_nowait(
+                                    "\nSIGINT received: stopping gracefully after current curve "
+                                    "(press Ctrl-C again for active abort)\n"
+                                )
+                            if listeners and self._listener_queue is not None:
+                                self._listener_queue.put_nowait(listeners)
+                    elif not self._token.is_active_abort:
+                        changed, listeners = self._token._transition_active_abort(
+                            "Second SIGINT"
+                        )
+                        if changed:
+                            if self._diag_queue is not None:
+                                self._diag_queue.put_nowait(
+                                    "\nSecond SIGINT received: triggering immediate active abort!\n"
+                                )
+                            if listeners and self._listener_queue is not None:
+                                self._listener_queue.put_nowait(listeners)
+                    else:
+                        self._token._transition_active_abort("Second SIGINT")
+
+    def __enter__(self) -> SigintCancellationBridge:
+        r_fd, w_fd = os.pipe()
+        self._r_fd = r_fd
+        self._w_fd = w_fd
+        self._pending = []
+        self._processed = 0
+
+        diag_q: queue.Queue[str | None] = queue.Queue()
+        listener_q: queue.Queue[tuple[Callable[[], None], ...] | None] = queue.Queue()
+        self._diag_queue = diag_q
+        self._listener_queue = listener_q
+        self._diag_thread = threading.Thread(
+            target=self._diag_worker_loop,
+            args=(diag_q,),
+            name="pyvar3-sigint-stderr",
+            daemon=True,
+        )
+        self._listener_thread = threading.Thread(
+            target=self._listener_worker_loop,
+            args=(listener_q,),
+            name="pyvar3-sigint-listeners",
+            daemon=True,
+        )
+        self._diag_thread.start()
+        self._listener_thread.start()
+
+        self._thread = threading.Thread(
+            target=self._watcher_loop,
+            args=(r_fd,),
+            name="pyvar3-sigint-bridge",
+            daemon=True,
+        )
+        self._thread.start()
+
+        def _on_sigint(signum: int, frame: Any) -> None:
+            del signum, frame
+            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stderr writes.
+            if len(self._pending) - self._processed < 16:
+                self._pending.append(1)
+                try:
+                    os.write(w_fd, b"\x01")
+                except OSError:
+                    pass
+
+        _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
+        self._prev_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        if self._prev_handler is not None:
+            try:
+                signal.signal(signal.SIGINT, self._prev_handler)
+            except Exception:
+                pass
+            self._prev_handler = None
+        if self._w_fd is not None:
+            try:
+                os.write(self._w_fd, b"\x00")
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        for fd_attr in ("_w_fd", "_r_fd"):
+            fd = getattr(self, fd_attr)
+            if fd is not None:
+                setattr(self, fd_attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if self._diag_queue is not None:
+            self._diag_queue.put_nowait(None)
+        if self._listener_queue is not None:
+            self._listener_queue.put_nowait(None)
+        if self._diag_thread is not None:
+            self._diag_thread.join(timeout=0.15)
+            self._diag_thread = None
+        if self._listener_thread is not None:
+            self._listener_thread.join(timeout=0.15)
+            self._listener_thread = None
+        self._diag_queue = None
+        self._listener_queue = None
+
+
+@dataclass(frozen=True)
+class ShutdownReport:
+    """Auditable verification result from verified_safe_shutdown()."""
+
+    confirmed_safe: bool
+    reason: str
+    steps_executed: tuple[str, ...] = field(default_factory=tuple)
+    lop_response: str | None = None
+    wz_response: str | None = None
+    err_response: str | None = None
+    errors: tuple[str, ...] = field(default_factory=tuple)
+    abort_escalated_to_device_clear: bool = False
+    abort_latency_s: float | None = None
+    timestamp_utc: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "confirmed_safe": self.confirmed_safe,
+            "reason": self.reason,
+            "steps_executed": list(self.steps_executed),
+            "lop_response": self.lop_response,
+            "wz_response": self.wz_response,
+            "err_response": self.err_response,
+            "errors": list(self.errors),
+            "abort_escalated_to_device_clear": self.abort_escalated_to_device_clear,
+            "abort_latency_s": self.abort_latency_s,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ShutdownReport:
+        if not isinstance(data, dict):
+            raise ValueError(f"last_report must be an object, got {type(data).__name__}")
+        steps_raw = data.get("steps_executed")
+        if steps_raw is None:
+            steps_executed: tuple[str, ...] = ()
+        elif isinstance(steps_raw, (list, tuple)):
+            steps_executed = tuple(str(s) for s in steps_raw)
+        else:
+            raise ValueError(
+                f"last_report.steps_executed must be a list or null, got {type(steps_raw).__name__}"
+            )
+        errors_raw = data.get("errors")
+        if errors_raw is None:
+            errors: tuple[str, ...] = ()
+        elif isinstance(errors_raw, (list, tuple)):
+            errors = tuple(str(e) for e in errors_raw)
+        else:
+            raise ValueError(
+                f"last_report.errors must be a list or null, got {type(errors_raw).__name__}"
+            )
+        lat = data.get("abort_latency_s")
+        if lat is None:
+            abort_latency_s: float | None = None
+        elif (
+            isinstance(lat, bool)
+            or not isinstance(lat, (int, float))
+            or not math.isfinite(float(lat))
+        ):
+            raise ValueError(
+                f"last_report.abort_latency_s must be finite or null, got {lat!r}"
+            )
+        else:
+            abort_latency_s = float(lat)
+        return cls(
+            confirmed_safe=bool(data.get("confirmed_safe", False)),
+            reason=str(data.get("reason", "")),
+            steps_executed=steps_executed,
+            lop_response=data.get("lop_response"),
+            wz_response=data.get("wz_response"),
+            err_response=data.get("err_response"),
+            errors=errors,
+            abort_escalated_to_device_clear=bool(
+                data.get("abort_escalated_to_device_clear", False)
+            ),
+            abort_latency_s=abort_latency_s,
+            timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
+        )
+
+
+@dataclass(frozen=True)
+class SafetyLatchSnapshot:
+    """Atomic point-in-time view of SafetyLatch state from a single disk sync."""
+
+    state: SafetyState
+    last_report: ShutdownReport | None
+    fault_reason: str | None
+
+
+def attach_exception_note(exc: BaseException, note: str) -> None:
+    """Attach a diagnostic note without altering exception type or message."""
+    if hasattr(exc, "add_note"):
+        exc.add_note(note)  # type: ignore[attr-defined]
+        return
+    existing = list(getattr(exc, "__notes__", ()))
+    existing.append(note)
+    try:
+        setattr(exc, "__notes__", existing)
+    except Exception:
+        pass
+
+
+def _normalize_latch_resource(resource: str) -> str:
+    return canonicalize_resource_name(resource.strip() or "default")
+
+
+def _extract_marker_identity(raw: dict[str, Any]) -> tuple[tuple[str, ...], set[str]]:
+    """Extract authoritative concrete VISA address(es) and non-concrete aliases from marker JSON."""
+    concrete_values: list[str] = []
+    nonconcrete: set[str] = set()
+    for key_field in ("normalized_resource", "resource"):
+        val = raw.get(key_field)
+        if isinstance(val, str) and val.strip():
+            if is_concrete_visa_resource(val):
+                canon = canonicalize_resource_name(val)
+                if canon not in concrete_values:
+                    concrete_values.append(canon)
+            else:
+                nonconcrete.add(raw_legacy_resource_key(val))
+    raw_aliases = raw.get("aliases")
+    if isinstance(raw_aliases, list):
+        for entry in raw_aliases:
+            if isinstance(entry, str) and entry.strip() and not is_concrete_visa_resource(entry):
+                nonconcrete.add(raw_legacy_resource_key(entry))
+    return tuple(concrete_values), nonconcrete
+
+
+def _describe_marker(path: Path, raw: dict[str, Any] | None) -> str:
+    """Return human-readable description of a persisted latch marker file."""
+    if raw is None:
+        return f"{path.name} (unreadable)"
+    concrete_values, _ = _extract_marker_identity(raw)
+    if concrete_values:
+        label = ", ".join(concrete_values)
+    else:
+        label = str(raw.get("normalized_resource") or raw.get("resource") or path.name)
+    return f"{label} ({path.name})"
+
+
+def default_state_root() -> Path:
+    """Return base directory for persisted PyVAR3 safety latches and resource locks."""
+    override = os.environ.get("PYVAR3_STATE_DIR", "").strip()
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    return base / "pyvar3"
+
+
+def default_latch_dir() -> Path:
+    """Return directory for persisted per-resource safety latch fault files."""
+    return default_state_root() / "safety_latches"
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Flush POSIX directory entry metadata after atomic replace/unlink operations."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS, errno.ENOENT):
+            return
+        raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+class SafetyLatch:
+    """Persistent per-resource safety latch blocking runs after an unconfirmed shutdown.
+
+    A durable marker is written to disk BEFORE enabling any SMU output (`CN`/`DV`) so
+    abrupt termination (`SIGKILL`, crash, power loss) forces the next process into
+    `UNKNOWN_OUTPUT_STATE` until verified shutdown or explicit operator recovery.
+
+    Note: A software latch and software abort are NOT substitutes for a physical
+    hardware interlock or emergency power cutoff.
+    """
+
+    def __init__(
+        self,
+        resource: str = "default",
+        *,
+        state_dir: str | Path | None = None,
+        persist: bool = True,
+    ) -> None:
+        self.resource = resource
+        res_nonempty = resource.strip() or "default"
+        self._normalized_resource = _normalize_latch_resource(res_nonempty)
+        self._legacy_raw_key = raw_legacy_resource_key(res_nonempty)
+        self._aliases: frozenset[str] = (
+            frozenset({self._legacy_raw_key})
+            if self._legacy_raw_key != self._normalized_resource
+            else frozenset()
+        )
+        self._persist = persist
+        self._owner_id = uuid.uuid4().hex
+        self._latch_root: Path | None = None
+        self._latch_file: Path | None = None
+        if persist:
+            root = Path(state_dir) if state_dir is not None else default_latch_dir()
+            self._latch_root = root
+            self._latch_file = root / f"{resource_digest(self._normalized_resource)}.json"
+
+        self._lock = threading.Lock()
+        self._state = SafetyState.SAFE
+        self._last_report: ShutdownReport | None = None
+        self._fault_reason: str | None = None
+        self._unpersisted_fault_reason: str | None = None
+        self._audit_log: list[str] = []
+        self._sync_from_disk_locked()
+
+    @property
+    def normalized_resource(self) -> str:
+        with self._lock:
+            return self._normalized_resource
+
+    @property
+    def has_concrete_identity(self) -> bool:
+        with self._lock:
+            return is_concrete_visa_resource(self._normalized_resource)
+
+    def _self_concrete_locked(self) -> str | None:
+        if is_concrete_visa_resource(self._normalized_resource):
+            return self._normalized_resource
+        return None
+
+    def _self_nonconcrete_aliases_locked(self) -> set[str]:
+        return {
+            k
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+            if k and not is_concrete_visa_resource(k)
+        }
+
+    def bind_canonical_resource(
+        self,
+        canonical_resource: str,
+        *,
+        aliases: frozenset[str] = frozenset(),
+    ) -> None:
+        """Bind latch to resolved canonical resource identity (e.g. after VISA alias lookup)."""
+        with self._lock:
+            canon = canonicalize_resource_name(canonical_resource)
+            canon_is_concrete = is_concrete_visa_resource(canon)
+            raw_candidates = set(self._aliases) | set(aliases)
+            if self._normalized_resource != canon and not is_concrete_visa_resource(
+                self._normalized_resource
+            ):
+                raw_candidates.add(self._normalized_resource)
+
+            # Never retain a conflicting concrete VISA address inside self._aliases.
+            filtered: set[str] = set()
+            for entry in raw_candidates:
+                stripped_entry = entry.strip()
+                if not stripped_entry:
+                    continue
+                if not is_concrete_visa_resource(stripped_entry):
+                    filtered.add(raw_legacy_resource_key(stripped_entry))
+                elif canon_is_concrete and canonicalize_resource_name(stripped_entry) == canon:
+                    legacy_key = raw_legacy_resource_key(stripped_entry)
+                    if legacy_key != canon:
+                        filtered.add(legacy_key)
+            filtered.discard(canon)
+
+            if self._normalized_resource != canon:
+                self._last_report = None
+            self._normalized_resource = canon
+            self._aliases = frozenset(filtered)
+            if self._persist and self._latch_root is not None:
+                self._latch_file = self._latch_root / f"{resource_digest(canon)}.json"
+            self._sync_from_disk_locked()
+
+    def _matches_for_blocking_locked(
+        self,
+        path: Path,
+        raw: dict[str, Any] | None,
+        parse_err: str | None,
+    ) -> bool:
+        """Return True if a persisted marker should block energization for this latch."""
+        self_is_sim = is_sim_resource(self._normalized_resource)
+        if parse_err is not None or raw is None:
+            return (path == self._latch_file) if self_is_sim else True
+
+        concrete_values, marker_nonconcrete = _extract_marker_identity(raw)
+        if len(concrete_values) > 1:
+            return (path == self._latch_file) if self_is_sim else True
+
+        marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
+        if marker_concrete is None:
+            return (path == self._latch_file) if self_is_sim else True
+
+        self_concrete = self._self_concrete_locked()
+        if self_concrete is not None:
+            return marker_concrete == self_concrete or path == self._latch_file
+
+        self_nonconcrete = self._self_nonconcrete_aliases_locked()
+        return path == self._latch_file or bool(self_nonconcrete & marker_nonconcrete)
+
+    def _can_clear_marker_locked(
+        self,
+        path: Path,
+        raw: dict[str, Any] | None,
+        parse_err: str | None,
+        *,
+        explicit_offline: bool,
+    ) -> bool:
+        """Return True only when recovery is unambiguously scoped to clear this marker."""
+        self_concrete = self._self_concrete_locked()
+        explicit_raw_key = self._legacy_raw_key
+        explicit_raw_is_concrete = is_concrete_visa_resource(explicit_raw_key)
+        concrete_spelling_digests = {
+            f"{resource_digest(k)}.json"
+            for k in (self._normalized_resource, self._legacy_raw_key, *self._aliases)
+            if (
+                self_concrete is not None
+                and is_concrete_visa_resource(k)
+                and canonicalize_resource_name(k) == self_concrete
+            )
+        }
+
+        if parse_err is not None or raw is None:
+            if path == self._latch_file or path.name in concrete_spelling_digests:
+                return True
+            return explicit_offline and path.name == f"{resource_digest(explicit_raw_key)}.json"
+
+        concrete_values, marker_nonconcrete = _extract_marker_identity(raw)
+        if len(concrete_values) > 1:
+            return bool(explicit_offline and path == self._latch_file)
+
+        marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
+
+        # Cases 1 & 2: both sides carry concrete VISA addresses -> must match identically.
+        if self_concrete is not None and marker_concrete is not None:
+            return marker_concrete == self_concrete
+
+        # Case 3: concrete latch vs unresolved alias marker -> preserve during live shutdown;
+        # clear offline only if caller explicitly named that unresolved non-concrete alias.
+        if self_concrete is not None and marker_concrete is None:
+            if not explicit_offline:
+                return False
+            return (not explicit_raw_is_concrete) and (explicit_raw_key in marker_nonconcrete)
+
+        # Case 4: unresolved latch vs concrete marker -> never clear a concrete instrument's
+        # marker from an unresolved alias.
+        if self_concrete is None and marker_concrete is not None:
+            return False
+
+        # Case 5: neither side has a concrete VISA address.
+        if path == self._latch_file:
+            return True
+        return (
+            explicit_offline
+            and (not explicit_raw_is_concrete)
+            and (explicit_raw_key in marker_nonconcrete)
+        )
+
+    def _matching_disk_markers_locked(
+        self,
+    ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
+        if not self._persist or self._latch_file is None or self._latch_root is None:
+            return []
+        has_self_latch = False
+        other_entries: list[Path] = []
+        try:
+            with os.scandir(self._latch_root) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    entry_path = self._latch_root / entry.name
+                    if entry_path == self._latch_file:
+                        has_self_latch = True
+                    else:
+                        other_entries.append(entry_path)
+        except FileNotFoundError as scan_exc:
+            try:
+                os.lstat(self._latch_root)
+            except FileNotFoundError:
+                return []
+            raise scan_exc
+
+        candidates: list[Path] = []
+        if has_self_latch:
+            candidates.append(self._latch_file)
+        candidates.extend(sorted(other_entries))
+
+        matched: list[tuple[Path, dict[str, Any] | None, str | None]] = []
+        for path in candidates:
+            raw: dict[str, Any] | None = None
+            parse_err: str | None = None
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("Latch file JSON root is not an object")
+                raw = loaded
+            except Exception as exc:
+                parse_err = str(exc)
+
+            if self._matches_for_blocking_locked(path, raw, parse_err):
+                matched.append((path, raw, parse_err))
+        return matched
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self._persist or self._latch_file is None:
+            return
+        try:
+            markers = self._matching_disk_markers_locked()
+        except OSError as exc:
+            self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            self._last_report = None
+            self._fault_reason = (
+                f"Failed reading safety latch state for {self.resource!r} "
+                f"({self._latch_root}): {exc}"
+            )
+            return
+        if not markers:
+            if self._unpersisted_fault_reason is not None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = self._unpersisted_fault_reason
+                return
+            if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                self._state = SafetyState.SAFE
+                self._fault_reason = None
+            return
+
+        active_owner_only = True
+        for path, raw, parse_err in markers:
+            if parse_err is not None or raw is None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._last_report = None
+                self._fault_reason = f"Corrupt safety latch file {path}: {parse_err}"
+                return
+            concrete_values, _ = _extract_marker_identity(raw)
+            if len(concrete_values) > 1:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._last_report = None
+                self._fault_reason = (
+                    f"Corrupt safety latch file {path}: conflicting concrete addresses "
+                    f"{', '.join(concrete_values)}"
+                )
+                return
+            marker_concrete = concrete_values[0] if len(concrete_values) == 1 else None
+            disk_state = str(raw.get("state") or "")
+            disk_owner = raw.get("owner_id")
+            disk_pid = raw.get("pid")
+            is_this_owner = (
+                path == self._latch_file
+                and disk_state == SafetyState.ENERGIZED.value
+                and disk_owner == self._owner_id
+                and disk_pid == os.getpid()
+            )
+            if not is_this_owner:
+                active_owner_only = False
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                if marker_concrete is None and path != self._latch_file:
+                    alias_label = str(
+                        raw.get("normalized_resource") or raw.get("resource") or path.name
+                    )
+                    orig_reason = str(raw.get("fault_reason") or "Unverified previous shutdown")
+                    self._last_report = None
+                    self._fault_reason = (
+                        f"Unresolved safety latch marker {alias_label} ({path.name}): "
+                        f"{orig_reason}. Verify hardware is OFF and reconcile via "
+                        f'`pyvar3 safe-shutdown --resource {alias_label} '
+                        f'--acknowledge-offline-note "<note>"`'
+                    )
+                    return
+                if disk_state == SafetyState.ENERGIZED.value:
+                    self._fault_reason = str(
+                        raw.get("fault_reason")
+                        or (
+                            f"Previous session (pid={disk_pid}) left outputs energized "
+                            "without verified safe shutdown"
+                        )
+                    )
+                else:
+                    self._fault_reason = str(
+                        raw.get("fault_reason") or "Unverified previous shutdown"
+                    )
+                if isinstance(raw.get("last_report"), dict):
+                    try:
+                        self._last_report = ShutdownReport.from_dict(raw["last_report"])
+                    except Exception as exc:
+                        self._last_report = None
+                        self._fault_reason = (
+                            f"Corrupt safety latch file {path} (invalid last_report): {exc}"
+                        )
+                else:
+                    self._last_report = None
+                return
+
+        if active_owner_only:
+            if self._unpersisted_fault_reason is not None:
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = self._unpersisted_fault_reason
+                return
+            self._state = SafetyState.ENERGIZED
+            self._fault_reason = None
+
+    def _persist_state_locked(self, state: SafetyState, reason: str | None) -> None:
+        if not self._persist or self._latch_file is None:
+            return
+        tmp: Path | None = None
+        try:
+            self._latch_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "resource": self.resource,
+                "normalized_resource": self._normalized_resource,
+                "canonical_resolved": is_concrete_visa_resource(self._normalized_resource),
+                "aliases": sorted(self._aliases),
+                "state": state.value,
+                "owner_id": self._owner_id,
+                "pid": os.getpid(),
+                "fault_reason": reason,
+                "last_report": self._last_report.to_dict() if self._last_report else None,
+                "updated_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            tmp = self._latch_file.with_name(f".{self._latch_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(payload, indent=2, ensure_ascii=False))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._latch_file)
+            _fsync_directory(self._latch_file.parent)
+            tmp = None
+        except OSError as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise SafetyLatchError(
+                f"Failed persisting safety marker ({state.value}) for {self.resource!r}: {exc}"
+            ) from exc
+
+    def _clear_persisted_fault_locked(
+        self,
+        *,
+        explicit_offline: bool = False,
+    ) -> list[tuple[Path, dict[str, Any] | None, str | None]]:
+        if not self._persist or self._latch_file is None:
+            return []
+        try:
+            markers = self._matching_disk_markers_locked()
+            clearable: list[Path] = []
+            preserved: list[tuple[Path, dict[str, Any] | None, str | None]] = []
+            for path, raw, parse_err in markers:
+                if self._can_clear_marker_locked(
+                    path, raw, parse_err, explicit_offline=explicit_offline
+                ):
+                    clearable.append(path)
+                else:
+                    preserved.append((path, raw, parse_err))
+
+            if not markers:
+                try:
+                    os.lstat(self._latch_file)
+                except FileNotFoundError:
+                    pass
+                else:
+                    clearable.append(self._latch_file)
+        except OSError as exc:
+            raise SafetyLatchError(
+                f"Failed scanning safety latch directory {self._latch_root}: {exc}"
+            ) from exc
+
+        unlinked_parents: set[Path] = set()
+        for path in clearable:
+            try:
+                path.unlink()
+                unlinked_parents.add(path.parent)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise SafetyLatchError(
+                    f"Failed clearing safety latch file {path}: {exc}"
+                ) from exc
+        for parent_dir in sorted(unlinked_parents):
+            try:
+                _fsync_directory(parent_dir)
+            except OSError as exc:
+                raise SafetyLatchError(
+                    f"Failed syncing safety latch directory {parent_dir}: {exc}"
+                ) from exc
+        return preserved
+
+    def snapshot(self) -> SafetyLatchSnapshot:
+        """Synchronize once from disk and return an atomic view of latch state."""
+        with self._lock:
+            self._sync_from_disk_locked()
+            return SafetyLatchSnapshot(
+                state=self._state,
+                last_report=self._last_report,
+                fault_reason=self._fault_reason,
+            )
+
+    @property
+    def state(self) -> SafetyState:
+        with self._lock:
+            self._sync_from_disk_locked()
+            return self._state
+
+    @property
+    def last_report(self) -> ShutdownReport | None:
+        with self._lock:
+            self._sync_from_disk_locked()
+            return self._last_report
+
+    @property
+    def fault_reason(self) -> str | None:
+        with self._lock:
+            self._sync_from_disk_locked()
+            return self._fault_reason
+
+    def assert_can_energize(self) -> None:
+        with self._lock:
+            self._sync_from_disk_locked()
+            if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                raise SafetyLatchError(
+                    f"Safety latch for {self.resource!r} is in UNKNOWN_OUTPUT_STATE "
+                    f"({self._fault_reason or 'unverified shutdown'}). "
+                    f"Run `pyvar3 safe-shutdown --resource {self.resource}` or inspect hardware "
+                    "outputs physically before retrying."
+                )
+
+    def mark_energized(self) -> None:
+        with self._lock:
+            self._sync_from_disk_locked()
+            if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                raise SafetyLatchError(
+                    f"Cannot energize {self.resource!r} while latched in UNKNOWN_OUTPUT_STATE"
+                )
+            marker_missing = False
+            if self._persist and self._latch_file is not None:
+                try:
+                    st = os.stat(self._latch_file)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise SafetyLatchError(
+                            f"Safety latch path {self._latch_file} is not a regular file"
+                        )
+                except FileNotFoundError:
+                    marker_missing = True
+                except OSError as exc:
+                    raise SafetyLatchError(
+                        f"Failed inspecting safety marker {self._latch_file}: {exc}"
+                    ) from exc
+            needs_write = self._state != SafetyState.ENERGIZED or marker_missing
+            if needs_write:
+                self._persist_state_locked(
+                    SafetyState.ENERGIZED,
+                    "Outputs energized; verified safe shutdown pending",
+                )
+            self._state = SafetyState.ENERGIZED
+
+    def clear_provisional_marker(self) -> None:
+        """Remove a provisional current-owner ENERGIZED marker without altering last_report."""
+        with self._lock:
+            if self._state != SafetyState.ENERGIZED:
+                return
+            if self._persist and self._latch_file is not None:
+                raw_text: str | None = None
+                try:
+                    raw_text = self._latch_file.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    raw_text = None
+                except OSError as exc:
+                    raise SafetyLatchError(
+                        f"Failed reading provisional safety marker {self._latch_file}: {exc}"
+                    ) from exc
+                if raw_text is not None:
+                    try:
+                        loaded = json.loads(raw_text)
+                    except Exception:
+                        loaded = None
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("state") == SafetyState.ENERGIZED.value
+                        and loaded.get("owner_id") == self._owner_id
+                        and loaded.get("pid") == os.getpid()
+                    ):
+                        try:
+                            self._latch_file.unlink()
+                            _fsync_directory(self._latch_file.parent)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            raise SafetyLatchError(
+                                f"Failed clearing provisional safety marker "
+                                f"{self._latch_file}: {exc}"
+                            ) from exc
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
+            self._sync_from_disk_locked()
+
+    def record_shutdown(
+        self,
+        report: ShutdownReport,
+        *,
+        defer_log: list[tuple[int, str, tuple[Any, ...]]] | None = None,
+    ) -> None:
+        pending_logs: list[tuple[int, str, tuple[Any, ...]]] = []
+        try:
+            with self._lock:
+                self._last_report = report
+                if report.confirmed_safe:
+                    try:
+                        preserved = self._clear_persisted_fault_locked(explicit_offline=False)
+                    except SafetyLatchError as exc:
+                        detail = str(exc)
+                        self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                        self._fault_reason = detail
+                        self._unpersisted_fault_reason = detail
+                        self._audit_log.append(
+                            f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {report.timestamp_utc}"
+                        )
+                        raise
+                    self._unpersisted_fault_reason = None
+                    self._state = SafetyState.SAFE
+                    self._fault_reason = None
+                    self._sync_from_disk_locked()
+                    if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                        preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
+                        target = preserved_desc or self._latch_file
+                        detail = (
+                            f"Shutdown verified for {self._normalized_resource}, but preserved "
+                            f"ambiguous/unresolved safety marker(s): {target}"
+                        )
+                        self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                        self._fault_reason = detail
+                        self._audit_log.append(
+                            f"PRESERVED AMBIGUOUS LATCH ({detail}) @ {report.timestamp_utc}"
+                        )
+                        pending_logs.append(
+                            (logging.WARNING, "SafetyLatch for %s: %s", (self.resource, detail))
+                        )
+                    else:
+                        self._state = SafetyState.SAFE
+                        self._fault_reason = None
+                        self._audit_log.append(f"SAFE: {report.reason} @ {report.timestamp_utc}")
+                else:
+                    reason = "; ".join(report.errors) or f"Unverified shutdown ({report.reason})"
+                    # Latch in memory FIRST so failed writes keep same-backend retries blocked.
+                    self._fault_reason = reason
+                    self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                    self._unpersisted_fault_reason = reason
+                    self._audit_log.append(
+                        f"LATCHED UNKNOWN_OUTPUT_STATE: {reason} @ {report.timestamp_utc}"
+                    )
+                    pending_logs.append(
+                        (
+                            logging.CRITICAL,
+                            "SafetyLatch for %s latched in UNKNOWN_OUTPUT_STATE: %s",
+                            (self.resource, reason),
+                        )
+                    )
+                    try:
+                        self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+                    except SafetyLatchError as exc:
+                        merged_errors = tuple(dict.fromkeys((*report.errors, str(exc))))
+                        self._last_report = replace(report, errors=merged_errors)
+                        combined_reason = "; ".join(merged_errors)
+                        self._fault_reason = combined_reason
+                        self._unpersisted_fault_reason = combined_reason
+                        self._audit_log.append(
+                            f"LATCH_PERSIST_ERROR: {exc} @ {report.timestamp_utc}"
+                        )
+                        raise
+                    self._unpersisted_fault_reason = None
+        finally:
+            if pending_logs:
+                if defer_log is not None:
+                    defer_log.extend(pending_logs)
+                else:
+                    for level, msg, args in pending_logs:
+                        logger.log(level, msg, *args)
+
+    def acknowledge_recovery(self, operator_note: str) -> None:
+        note = operator_note.strip()
+        if not note:
+            raise ValueError("Operator recovery note must be non-empty")
+        with self._lock:
+            try:
+                preserved = self._clear_persisted_fault_locked(explicit_offline=True)
+            except SafetyLatchError as exc:
+                detail = str(exc)
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = detail
+                self._unpersisted_fault_reason = detail
+                raise
+            self._unpersisted_fault_reason = None
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
+            self._sync_from_disk_locked()
+            if preserved or self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                preserved_desc = ", ".join(_describe_marker(p, r) for p, r, _ in preserved)
+                detail = (
+                    f"Cannot auto-clear preserved safety marker(s) for {self.resource!r}: "
+                    f"{preserved_desc or self._latch_file}. Target the concrete canonical VISA "
+                    "address or explicit alias directly to acknowledge recovery."
+                )
+                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                self._fault_reason = detail
+                raise SafetyLatchError(detail)
+            self._state = SafetyState.SAFE
+            self._fault_reason = None
+            ts = datetime.now(timezone.utc).isoformat()
+            self._audit_log.append(f"OPERATOR_RECOVERY ({note}) @ {ts}")
+            logger.warning(
+                "SafetyLatch for %s manually cleared by operator: %s", self.resource, note
+            )

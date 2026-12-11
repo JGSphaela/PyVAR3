@@ -1,0 +1,1000 @@
+"""Pre-energize ExperimentPlan compiler and safety validator (Issues #6 & #12)."""
+
+from __future__ import annotations
+
+import itertools
+import math
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pyvar3.exceptions import PlanValidationError, SafetyViolationError
+from pyvar3.experiment.plan import EXPERIMENT_SCHEMA_VERSION, ExperimentPlan
+from pyvar3.instruments import flex_commands as fc
+from pyvar3.instruments.base import BiasCommandSpec, ChannelSetupSpec, SweepExecutionConfig
+from pyvar3.instruments.capabilities import (
+    CURRENT_RANGE_FULLSCALE_A,
+    FAMILY_COMPATIBLE_MODULE_TYPES,
+    VOLTAGE_RANGE_FULLSCALE_V,
+    ADCType,
+    InstrumentFamily,
+    MainframeInventory,
+    SMUModuleType,
+    SMUSlotCapability,
+    expected_slots_for_mainframe,
+    max_sweep_steps_for_family,
+    validate_slot_footprints,
+)
+from pyvar3.instruments.flex_parser import (
+    ExpectedSweepSchema,
+    check_source_grid_distinguishable,
+)
+
+_MAX_BUFFER_ITEMS_E5270B = 34034  # E5260-90010 Error 260 limit
+_DEFAULT_UNSPECIFIED_ICOMP_A = 1e-4  # Fallback current compliance when explicitly permitted
+_ADC_INTEGRATION_MODE_NAMES: dict[int, str] = {
+    0: "AUTO",
+    1: "MANUAL",
+    2: "PLC",
+}
+
+
+def _describe_current_range(code: int) -> dict[str, Any]:
+    if code == 0:
+        return {
+            "code": 0,
+            "mode": "AUTO",
+            "floor_a": None,
+            "full_scale_a": None,
+        }
+    full_scale = CURRENT_RANGE_FULLSCALE_A.get(abs(code))
+    if code > 0:
+        return {
+            "code": code,
+            "mode": "LIMITED_AUTO",
+            "floor_a": full_scale,
+            "full_scale_a": full_scale,
+        }
+    return {
+        "code": code,
+        "mode": "FIXED",
+        "floor_a": None,
+        "full_scale_a": full_scale,
+    }
+
+
+def _describe_voltage_range(code: int) -> dict[str, Any]:
+    if code == 0:
+        return {
+            "code": 0,
+            "mode": "AUTO",
+            "floor_v": None,
+            "full_scale_v": None,
+        }
+    full_scale = VOLTAGE_RANGE_FULLSCALE_V.get(abs(code))
+    if code > 0:
+        return {
+            "code": code,
+            "mode": "LIMITED_AUTO",
+            "floor_v": full_scale,
+            "full_scale_v": full_scale,
+        }
+    return {
+        "code": code,
+        "mode": "FIXED",
+        "floor_v": None,
+        "full_scale_v": full_scale,
+    }
+
+
+@dataclass(frozen=True)
+class CurvePointSet:
+    """One outer-loop point's constant/outer biases plus sweep trajectory info."""
+
+    curve_index: int
+    outer_coords: dict[str, float]
+    constant_biases: dict[str, float]
+    bias_commands: tuple[BiasCommandSpec, ...]
+
+
+@dataclass(frozen=True)
+class CompiledExperimentPlan:
+    """Validated, ready-to-run experiment specification derived before energizing."""
+
+    plan: ExperimentPlan
+    inventory: MainframeInventory
+    role_to_slot: dict[str, int]
+    slot_to_role: dict[int, str]
+    execution_config: SweepExecutionConfig
+    curves: tuple[CurvePointSet, ...]
+    inner_grid_v: tuple[float, ...]
+    simultaneous_measurement_eligible: bool
+    simultaneous_measurement_reasons: tuple[str, ...]
+    preview_commands: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+    @property
+    def total_curves(self) -> int:
+        return len(self.curves)
+
+    @property
+    def total_points(self) -> int:
+        return len(self.curves) * self.execution_config.expected_schema.expected_points
+
+    def _channel_provenance(self) -> list[dict[str, Any]]:
+        setup_by_slot = {s.slot: s for s in self.execution_config.channel_setups}
+        outer_by_role = {ax.role: ax for ax in self.plan.outer_axes}
+        const_by_role = {cb.role: cb for cb in self.plan.constant_biases}
+        bias_by_slot = {b.slot: b for b in self.curves[0].bias_commands} if self.curves else {}
+
+        channels: list[dict[str, Any]] = []
+        for term in self.plan.terminals:
+            spec = setup_by_slot.get(term.slot)
+            cap = self.inventory.slots.get(term.slot)
+            if term.role == self.plan.inner_sweep.role:
+                axis_kind = "inner_sweep"
+                src_rng = self.execution_config.inner_v_range
+                src_icomp = self.execution_config.inner_icomp_a
+                src_pcomp = self.execution_config.inner_pcomp_w
+            elif term.role in outer_by_role:
+                ax = outer_by_role[term.role]
+                axis_kind = "outer_axis"
+                src_rng = ax.source_range_code
+                bias_cmd = bias_by_slot.get(term.slot)
+                src_icomp = (
+                    bias_cmd.current_compliance_a
+                    if bias_cmd is not None
+                    else (
+                        ax.current_compliance_a
+                        if ax.current_compliance_a is not None
+                        else _DEFAULT_UNSPECIFIED_ICOMP_A
+                    )
+                )
+                src_pcomp = None
+            else:
+                cb = const_by_role.get(term.role)
+                axis_kind = "constant_bias"
+                src_rng = cb.source_range_code if cb is not None else 0
+                bias_cmd = bias_by_slot.get(term.slot)
+                src_icomp = (
+                    bias_cmd.current_compliance_a
+                    if bias_cmd is not None
+                    else (
+                        cb.current_compliance_a
+                        if cb is not None and cb.current_compliance_a is not None
+                        else _DEFAULT_UNSPECIFIED_ICOMP_A
+                    )
+                )
+                src_pcomp = None
+
+            if term.adc_type == ADCType.HSADC:
+                adc_mode = self.execution_config.hsadc_mode
+                adc_n = self.execution_config.hsadc_n
+            else:
+                adc_mode = self.execution_config.hradc_mode
+                adc_n = self.execution_config.hradc_n
+
+            i_code = spec.current_range_code if spec is not None else term.current_range_code
+            v_code = spec.voltage_range_code if spec is not None else term.voltage_range_code
+            cmm_mode = spec.cmm_mode if spec is not None else (2 if term.measure_voltage else 1)
+
+            channels.append(
+                {
+                    "role": term.role,
+                    "slot": term.slot,
+                    "module_type": cap.module_type.value if cap is not None else None,
+                    "axis_kind": axis_kind,
+                    "measure_quantity": (
+                        "V" if term.measure_voltage else ("I" if term.measure_current else "NONE")
+                    ),
+                    "cmm_mode": cmm_mode,
+                    "programmed_current_range": (
+                        _describe_current_range(i_code) if term.measure_current else None
+                    ),
+                    "actual_current_range": "unknown" if term.measure_current else None,
+                    "programmed_voltage_range": (
+                        _describe_voltage_range(v_code) if term.measure_voltage else None
+                    ),
+                    "actual_voltage_range": "unknown" if term.measure_voltage else None,
+                    "source_range_code": src_rng,
+                    "source_range_mode": "AUTO" if src_rng == 0 else "LIMITED_AUTO",
+                    "source_range_floor_v": (
+                        None if src_rng == 0 else VOLTAGE_RANGE_FULLSCALE_V.get(src_rng)
+                    ),
+                    "source_compliance_a": src_icomp,
+                    "power_compliance_w": src_pcomp,
+                    "adc_type": term.adc_type.name,
+                    "adc_type_code": int(term.adc_type),
+                    "adc_integration_mode": adc_mode,
+                    "adc_integration_mode_name": _ADC_INTEGRATION_MODE_NAMES.get(
+                        adc_mode, str(adc_mode)
+                    ),
+                    "adc_integration_n": adc_n,
+                    "auto_zero": self.execution_config.auto_zero,
+                    "filter_enabled": term.filter_enabled,
+                }
+            )
+        return channels
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.plan.schema_version,
+            "name": self.plan.name,
+            "instrument_family": self.inventory.family.value,
+            "fmt": self.execution_config.fmt,
+            "fmt_mode": self.execution_config.fmt_mode,
+            "role_to_slot": dict(self.role_to_slot),
+            "measured_slots": list(self.execution_config.mm_channels),
+            "channels": self._channel_provenance(),
+            "inner_grid_points": len(self.inner_grid_v),
+            "total_curves": self.total_curves,
+            "total_points": self.total_points,
+            "simultaneous_measurement_eligible": self.simultaneous_measurement_eligible,
+            "simultaneous_measurement_reasons": list(self.simultaneous_measurement_reasons),
+            "preview_commands": list(self.preview_commands),
+            "warnings": list(self.warnings),
+        }
+
+
+def _parse_differential_key(pair_key: str) -> tuple[str, str]:
+    for sep in ("-", "/"):
+        if sep in pair_key:
+            left, right = [p.strip() for p in pair_key.split(sep, 1)]
+            if left and right:
+                return left, right
+    raise ValueError(
+        f"Differential voltage limit key {pair_key!r} must use 'RoleA-RoleB' format"
+    )
+
+
+class PlanCompiler:
+    """Validates an ExperimentPlan against hardware inventory and electrical safety rules."""
+
+    @staticmethod
+    def compile(plan: ExperimentPlan, inventory: MainframeInventory) -> CompiledExperimentPlan:
+        errors: list[str] = []
+        safety_errors: list[str] = []
+        warnings: list[str] = []
+
+        if plan.schema_version != EXPERIMENT_SCHEMA_VERSION:
+            errors.append(
+                f"Unsupported schema_version {plan.schema_version}; "
+                f"expected {EXPERIMENT_SCHEMA_VERSION}"
+            )
+        if not plan.name.strip():
+            errors.append("Plan name must be non-empty")
+        if plan.instrument_family != inventory.family:
+            errors.append(
+                f"Plan targets {plan.instrument_family.value}, "
+                f"but inventory is {inventory.family.value}"
+            )
+
+        max_slots = expected_slots_for_mainframe(inventory.family, inventory.model)
+        compatible_modules = FAMILY_COMPATIBLE_MODULE_TYPES[inventory.family]
+        for inv_slot, inv_cap in sorted(inventory.slots.items()):
+            if not (1 <= inv_slot <= max_slots):
+                errors.append(
+                    f"Inventory slot {inv_slot} is outside {inventory.family.value} "
+                    f"({inventory.model or 'default'}) frame range 1..{max_slots}"
+                )
+            if inv_cap.slot != inv_slot:
+                errors.append(
+                    f"Inventory slot key {inv_slot} does not match capability slot {inv_cap.slot}"
+                )
+            if inv_cap.module_type not in compatible_modules:
+                errors.append(
+                    f"Inventory slot {inv_slot} module {inv_cap.module_type.value} is "
+                    f"incompatible with {inventory.family.value}"
+                )
+        try:
+            validate_slot_footprints(
+                inventory.slots,
+                family=inventory.family,
+                max_slots=max_slots,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+        # 1. Terminal uniqueness & slot existence checks.
+        role_to_term = {}
+        role_to_slot: dict[str, int] = {}
+        slot_to_role: dict[int, str] = {}
+        slot_caps: dict[int, SMUSlotCapability] = {}
+
+        for term in plan.terminals:
+            if not term.role.strip():
+                errors.append("Terminal role must be non-empty")
+                continue
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in term.role):
+                errors.append(
+                    f"Terminal role {term.role!r} must not contain newlines or control characters"
+                )
+                continue
+            if term.role in role_to_term:
+                errors.append(f"Duplicate terminal role {term.role!r}")
+                continue
+            if term.slot in slot_to_role:
+                errors.append(
+                    f"Duplicate physical slot {term.slot} assigned to {slot_to_role[term.slot]!r} "
+                    f"and {term.role!r}"
+                )
+                continue
+            cap = inventory.slots.get(term.slot)
+            if cap is None:
+                errors.append(
+                    f"Terminal {term.role!r} requests slot {term.slot}, which is absent from "
+                    f"inventory slots {sorted(inventory.slots)}"
+                )
+                continue
+            if term.measure_current and term.measure_voltage:
+                errors.append(
+                    f"Terminal {term.role!r} cannot select both measure_current and "
+                    "measure_voltage in a single MM pass"
+                )
+            if term.measure_current and term.current_range_code not in cap.valid_i_meas_ranges:
+                errors.append(
+                    f"Slot {term.slot} ({cap.module_type.value}) does not support current range "
+                    f"code {term.current_range_code} (has_verified_asu={cap.has_verified_asu})"
+                )
+            if term.measure_voltage and term.voltage_range_code not in cap.valid_v_meas_ranges:
+                errors.append(
+                    f"Slot {term.slot} ({cap.module_type.value}) does not support voltage meas "
+                    f"range code {term.voltage_range_code}"
+                )
+            if term.adc_type == ADCType.HRADC and not cap.supports_hradc:
+                errors.append(f"Slot {term.slot} ({cap.module_type.value}) does not support HRADC")
+            if term.adc_type == ADCType.HSADC and not cap.supports_hsadc:
+                errors.append(f"Slot {term.slot} ({cap.module_type.value}) does not support HSADC")
+
+            role_to_term[term.role] = term
+            role_to_slot[term.role] = term.slot
+            slot_to_role[term.slot] = term.role
+            slot_caps[term.slot] = cap
+
+        measured_terms = [t for t in plan.terminals if t.measure_current or t.measure_voltage]
+        if not measured_terms:
+            errors.append("At least one terminal must measure current or voltage")
+
+        # 2. Validate role assignments across inner sweep, outer axes, and constant biases.
+        assigned_roles: set[str] = set()
+        inner = plan.inner_sweep
+        if inner.role not in role_to_term:
+            errors.append(f"inner_sweep.role {inner.role!r} is not declared in terminals")
+        assigned_roles.add(inner.role)
+
+        if (
+            isinstance(inner.start_v, bool)
+            or isinstance(inner.stop_v, bool)
+            or not (math.isfinite(inner.start_v) and math.isfinite(inner.stop_v))
+        ):
+            errors.append("inner_sweep start_v and stop_v must be finite")
+        max_steps = max_sweep_steps_for_family(inventory.family)
+        if isinstance(inner.steps, bool) or inner.steps < 1 or inner.steps > max_steps:
+            errors.append(
+                f"inner_sweep.steps must be 1..{max_steps} for {inventory.family.value}, "
+                f"got {inner.steps}"
+            )
+        if inner.mode.is_log and (
+            inner.start_v == 0.0 or inner.stop_v == 0.0 or (inner.start_v * inner.stop_v) < 0
+        ):
+            errors.append(
+                "Log sweep start_v and stop_v must be non-zero and have identical polarity"
+            )
+        if inner.source_range_code < 0:
+            errors.append(
+                "inner_sweep.source_range_code must be non-negative (>= 0), "
+                f"got {inner.source_range_code}"
+            )
+        if inner.role in role_to_slot:
+            inner_cap = slot_caps[role_to_slot[inner.role]]
+            if inner.source_range_code not in inner_cap.valid_v_source_ranges:
+                errors.append(
+                    f"Slot {inner_cap.slot} ({inner_cap.module_type.value}) does not support "
+                    f"source voltage range code {inner.source_range_code}"
+                )
+
+        outer_grids: list[tuple[str, tuple[float, ...], int, float | None]] = []
+        for ax in plan.outer_axes:
+            if ax.role not in role_to_term:
+                errors.append(f"outer axis role {ax.role!r} is not declared in terminals")
+            elif ax.role in assigned_roles:
+                errors.append(f"Role {ax.role!r} assigned multiple times across sweep/bias")
+            assigned_roles.add(ax.role)
+            if ax.source_range_code < 0:
+                errors.append(f"outer axis {ax.role!r} source_range_code must be >= 0")
+            try:
+                vals = ax.resolved_values()
+                outer_grids.append((ax.role, vals, ax.source_range_code, ax.current_compliance_a))
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        const_map: dict[str, tuple[float, int, float | None]] = {}
+        for cb in plan.constant_biases:
+            if cb.role not in role_to_term:
+                errors.append(f"constant bias role {cb.role!r} is not declared in terminals")
+            elif cb.role in assigned_roles:
+                errors.append(f"Role {cb.role!r} assigned multiple times across sweep/bias")
+            assigned_roles.add(cb.role)
+            if isinstance(cb.voltage_v, bool) or not math.isfinite(cb.voltage_v):
+                errors.append(f"constant bias {cb.role!r} voltage_v must be finite")
+            if cb.source_range_code < 0:
+                errors.append(f"constant bias {cb.role!r} source_range_code must be >= 0")
+            const_map[cb.role] = (cb.voltage_v, cb.source_range_code, cb.current_compliance_a)
+
+        for role in role_to_term:
+            if role not in assigned_roles:
+                errors.append(
+                    f"Declared terminal {role!r} has no voltage assignment "
+                    "(inner, outer, or constant)"
+                )
+
+        # 3. Acquisition parameter validation before compiling.
+        acq = plan.acquisition
+        default_fmt = 21 if inventory.family == InstrumentFamily.E5270B else 11
+        fmt = default_fmt if acq.output_format is None else acq.output_format
+        if fmt not in (1, 5, 11, 15, 21, 25):
+            errors.append(f"Unsupported ASCII output_format {fmt} (expected 1,5,11,15,21,25)")
+        if acq.post_sweep_state not in (1, 2):
+            errors.append(
+                f"acquisition.post_sweep_state must be 1 or 2, got {acq.post_sweep_state}"
+            )
+        time_limits: tuple[tuple[str, float], ...] = (
+            ("hold_s", 655.35),
+            ("delay_s", 65.535),
+            ("step_delay_s", 1.0),
+            ("wait_source_offset_s", 1.0),
+            ("wait_meas_offset_s", 1.0),
+        )
+        for tname, tmax in time_limits:
+            tval = getattr(acq, tname)
+            if (
+                isinstance(tval, bool)
+                or not isinstance(tval, (int, float))
+                or not math.isfinite(float(tval))
+                or not (0.0 <= float(tval) <= tmax)
+            ):
+                errors.append(f"acquisition.{tname} must be in 0..{tmax} s, got {tval!r}")
+        for cname in ("wait_source_coeff", "wait_meas_coeff"):
+            cval = getattr(acq, cname)
+            if (
+                isinstance(cval, bool)
+                or not isinstance(cval, (int, float))
+                or not math.isfinite(float(cval))
+                or not (0.0 <= float(cval) <= 10.0)
+            ):
+                errors.append(f"acquisition.{cname} must be in 0..10, got {cval!r}")
+
+        # Early bailout on structural errors before safety envelope checks.
+        if errors:
+            raise PlanValidationError(errors)
+
+        # 4. Compute exact inner grid and validate electrical safety + compliance + trajectory.
+        inner_grid = inner.grid()
+        role_voltages_bounds: dict[str, tuple[float, float]] = {}
+
+        # Inner role peak voltage includes 0 V initial/shutdown state for transition checks.
+        inner_min = min(inner_grid)
+        inner_max = max(inner_grid)
+        role_voltages_bounds[inner.role] = (min(0.0, inner_min), max(0.0, inner_max))
+
+        for role, vals, _, _ in outer_grids:
+            role_voltages_bounds[role] = (min(0.0, min(vals)), max(0.0, max(vals)))
+        for role, (v, _, _) in const_map.items():
+            role_voltages_bounds[role] = (min(0.0, v), max(0.0, v))
+
+        pol = plan.protection
+        if not isinstance(pol.allow_high_voltage_above_42v, bool):
+            safety_errors.append(
+                "protection.allow_high_voltage_above_42v must be a bool, "
+                f"got {pol.allow_high_voltage_above_42v!r}"
+            )
+        allow_hv_confirmed = pol.allow_high_voltage_above_42v is True
+
+        if not isinstance(pol.require_explicit_compliance, bool):
+            safety_errors.append(
+                "protection.require_explicit_compliance must be a bool, "
+                f"got {pol.require_explicit_compliance!r}"
+            )
+        require_explicit_confirmed = pol.require_explicit_compliance is not False
+
+        valid_max_v: dict[str, float] = {}
+        valid_max_i: dict[str, float] = {}
+        valid_max_diff: dict[str, float] = {}
+
+        def _check_policy_limit(value: Any, *, field_label: str, allow_zero: bool) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                safety_errors.append(f"{field_label} must be a finite number, got {value!r}")
+                return None
+            fval = float(value)
+            if not math.isfinite(fval):
+                safety_errors.append(f"{field_label} must be finite, got {value!r}")
+                return None
+            if (fval < 0.0) if allow_zero else (fval <= 0.0):
+                op_label = ">= 0" if allow_zero else "> 0"
+                safety_errors.append(f"{field_label} must be {op_label}, got {fval}")
+                return None
+            return fval
+
+        for v_role, v_limit in pol.max_abs_voltage_by_role.items():
+            checked_v = _check_policy_limit(
+                v_limit,
+                field_label=f"protection.max_abs_voltage_by_role[{v_role!r}]",
+                allow_zero=True,
+            )
+            if checked_v is not None:
+                valid_max_v[v_role] = checked_v
+
+        for i_role, i_limit in pol.max_abs_current_by_role.items():
+            checked_i = _check_policy_limit(
+                i_limit,
+                field_label=f"protection.max_abs_current_by_role[{i_role!r}]",
+                allow_zero=False,
+            )
+            if checked_i is not None:
+                valid_max_i[i_role] = checked_i
+
+        for pair_key, d_limit in pol.max_differential_voltage.items():
+            checked_d = _check_policy_limit(
+                d_limit,
+                field_label=f"protection.max_differential_voltage[{pair_key!r}]",
+                allow_zero=False,
+            )
+            if checked_d is not None:
+                valid_max_diff[pair_key] = checked_d
+
+        # Per-terminal voltage, compliance, power, and interlock validation.
+        role_specs: list[tuple[str, float | None, float | None, float, int]] = []
+        role_specs.append(
+            (
+                inner.role,
+                inner.current_compliance_a,
+                inner.power_compliance_w,
+                max(abs(inner.start_v), abs(inner.stop_v)),
+                inner.source_range_code,
+            )
+        )
+        for role, vals, src_rng, icomp in outer_grids:
+            cap = slot_caps[role_to_slot[role]]
+            if src_rng not in cap.valid_v_source_ranges:
+                errors.append(
+                    f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
+                    f"source_range_code {src_rng}"
+                )
+            role_specs.append((role, icomp, None, max(abs(v) for v in vals), src_rng))
+        for role, (v, src_rng, icomp) in const_map.items():
+            cap = slot_caps[role_to_slot[role]]
+            if src_rng not in cap.valid_v_source_ranges:
+                errors.append(
+                    f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
+                    f"source_range_code {src_rng}"
+                )
+            role_specs.append((role, icomp, None, abs(v), src_rng))
+
+        effective_icomp_by_role: dict[str, float] = {}
+        for role, raw_icomp, pcomp, peak_v, src_rng in role_specs:
+            cap = slot_caps[role_to_slot[role]]
+            if peak_v > cap.max_voltage_v:
+                safety_errors.append(
+                    f"{role}: peak voltage {peak_v} V exceeds {cap.module_type.value} hardware "
+                    f"limit {cap.max_voltage_v} V"
+                )
+            if peak_v > 42.0 and not allow_hv_confirmed:
+                safety_errors.append(
+                    f"{role}: peak voltage {peak_v} V exceeds 42 V interlock threshold "
+                    "(set allow_high_voltage_above_42v=true after verifying interlock)"
+                )
+            if role not in pol.max_abs_voltage_by_role:
+                safety_errors.append(
+                    f"Protection policy missing max_abs_voltage_by_role for {role!r}"
+                )
+            elif role in valid_max_v and peak_v > valid_max_v[role]:
+                safety_errors.append(
+                    f"{role}: peak voltage {peak_v} V exceeds protection limit "
+                    f"{valid_max_v[role]} V"
+                )
+
+            pcomp_valid = False
+            if pcomp is not None:
+                if raw_icomp is None:
+                    safety_errors.append(
+                        f"{role}: power_compliance_w requires current_compliance_a"
+                    )
+                elif (
+                    isinstance(pcomp, bool)
+                    or not isinstance(pcomp, (int, float))
+                    or not math.isfinite(float(pcomp))
+                    or float(pcomp) < 0.001
+                    or float(pcomp) > cap.max_power_w
+                ):
+                    safety_errors.append(
+                        f"{role}: power_compliance_w {pcomp} W outside 0.001..{cap.max_power_w} W"
+                    )
+                else:
+                    pcomp_valid = True
+
+            if require_explicit_confirmed and raw_icomp is None:
+                safety_errors.append(
+                    f"{role}: explicit current_compliance_a is required by ProtectionPolicy"
+                )
+                effective_icomp = _DEFAULT_UNSPECIFIED_ICOMP_A
+            else:
+                effective_icomp = (
+                    raw_icomp if raw_icomp is not None else _DEFAULT_UNSPECIFIED_ICOMP_A
+                )
+
+            src_note = (
+                " (resolved default when omitted)" if raw_icomp is None else ""
+            )
+
+            if raw_icomp is not None or not require_explicit_confirmed:
+                if (
+                    isinstance(effective_icomp, bool)
+                    or not isinstance(effective_icomp, (int, float))
+                    or not math.isfinite(float(effective_icomp))
+                    or float(effective_icomp) <= 0.0
+                ):
+                    safety_errors.append(
+                        f"{role}: current_compliance_a must be > 0, got {effective_icomp}"
+                    )
+                else:
+                    effective_icomp = float(effective_icomp)
+                    effective_icomp_by_role[role] = effective_icomp
+                    if role not in pol.max_abs_current_by_role:
+                        safety_errors.append(
+                            f"Protection policy missing max_abs_current_by_role for {role!r}"
+                        )
+                    elif role in valid_max_i and effective_icomp > valid_max_i[role]:
+                        safety_errors.append(
+                            f"{role}: compliance {effective_icomp} A{src_note} exceeds protection "
+                            f"limit {valid_max_i[role]} A"
+                        )
+                    try:
+                        if pcomp_valid:
+                            # E5260-90010 p. 4-148: setting Pcomp allows module max Icomp
+                            # regardless of output range setting (instrument switches dynamically).
+                            hw_max_i = cap.max_icomp_for_voltage(0.0)
+                            limit_desc = f"with Pcomp={float(pcomp):g} W"
+                        else:
+                            range_floor_v = (
+                                VOLTAGE_RANGE_FULLSCALE_V.get(src_rng)
+                                if src_rng > 0
+                                else None
+                            )
+                            hw_max_i = cap.max_icomp_for_voltage(
+                                peak_v, output_range_v=range_floor_v
+                            )
+                            is_hpsmu = cap.module_type in (
+                                SMUModuleType.E5280B,
+                                SMUModuleType.B1510A,
+                            )
+                            limit_desc = (
+                                f"at limited-auto range floor {range_floor_v} V (peak {peak_v} V)"
+                                if (
+                                    is_hpsmu
+                                    and range_floor_v is not None
+                                    and range_floor_v > peak_v
+                                )
+                                else f"at {peak_v} V"
+                            )
+                        if effective_icomp > hw_max_i:
+                            safety_errors.append(
+                                f"{role}: compliance {effective_icomp} A{src_note} exceeds "
+                                f"{cap.module_type.value} max {hw_max_i} A {limit_desc}"
+                            )
+                    except ValueError as exc:
+                        safety_errors.append(str(exc))
+            if role not in effective_icomp_by_role:
+                effective_icomp_by_role[role] = _DEFAULT_UNSPECIFIED_ICOMP_A
+
+        # 5. Cross-terminal differential stress check across full trajectory + transitions from 0 V.
+        # Enumerate inner endpoints + 0V transition state, outer grid values, and constants.
+        inner_check_states = tuple(
+            dict.fromkeys([0.0, float(inner.start_v), float(inner.stop_v)] + list(inner_grid))
+        )
+
+        for pair_key in pol.max_differential_voltage:
+            max_diff = valid_max_diff.get(pair_key)
+            if max_diff is None:
+                continue
+            try:
+                role_a, role_b = _parse_differential_key(pair_key)
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            if role_a not in role_to_term or role_b not in role_to_term:
+                errors.append(
+                    f"Differential limit {pair_key!r} references undeclared terminal role"
+                )
+                continue
+
+            # Evaluate worst-case difference across all active + 0V transition combinations.
+            def _candidates(r: str) -> tuple[float, ...]:
+                if r == inner.role:
+                    return inner_check_states
+                for ax_role, vals, _, _ in outer_grids:
+                    if ax_role == r:
+                        return tuple(dict.fromkeys([0.0] + list(vals)))
+                cb_v = const_map[r][0]
+                return (0.0, cb_v)
+
+            worst_diff = 0.0
+            worst_pair = (0.0, 0.0)
+            for va in _candidates(role_a):
+                for vb in _candidates(role_b):
+                    diff = abs(va - vb)
+                    if diff > worst_diff:
+                        worst_diff = diff
+                        worst_pair = (va, vb)
+            if worst_diff > max_diff + 1e-12:
+                safety_errors.append(
+                    f"Differential stress |V({role_a}) - V({role_b})| reaches {worst_diff:.4g} V "
+                    f"(at {worst_pair[0]:.4g} V vs {worst_pair[1]:.4g} V), exceeding limit "
+                    f"{max_diff:.4g} V"
+                )
+
+        if errors:
+            raise PlanValidationError(errors + safety_errors)
+        if safety_errors:
+            raise SafetyViolationError(safety_errors)
+
+        # 6. Check output buffer size & simultaneous measurement eligibility.
+        mm_channels = tuple(t.slot for t in measured_terms)
+        measured_types: dict[int, Literal["I", "V"]] = {
+            t.slot: ("V" if t.measure_voltage else "I") for t in measured_terms
+        }
+
+        tokens_per_pt = len(mm_channels) * (2 if acq.timestamps_enabled else 1) + 1
+        total_buf_items = inner.steps * inner.mode.branch_multiplier * tokens_per_pt
+        if total_buf_items > _MAX_BUFFER_ITEMS_E5270B:
+            raise PlanValidationError(
+                [
+                    f"Single sweep emits {total_buf_items} output items, exceeding hardware buffer "
+                    f"limit {_MAX_BUFFER_ITEMS_E5270B} (E5260-90010 Error 260)"
+                ]
+            )
+
+        sim_reasons: list[str] = []
+        if any(t.adc_type != ADCType.HSADC for t in measured_terms):
+            sim_reasons.append(
+                "Simultaneous measurement requires HSADC (AAD ch,0) on all measured slots"
+            )
+        for t in measured_terms:
+            rng = t.voltage_range_code if t.measure_voltage else t.current_range_code
+            if rng >= 0:
+                sim_reasons.append(
+                    f"Slot {t.slot} ({t.role}) uses range {rng}; "
+                    "fixed negative RI/RV required for simultaneous measurement"
+                )
+        simultaneous_ok = len(sim_reasons) == 0
+
+        # 7. Build SweepExecutionConfig and Cartesian outer curves.
+        channel_setups = tuple(
+            ChannelSetupSpec(
+                slot=t.slot,
+                adc_type=t.adc_type,
+                cmm_mode=(2 if t.measure_voltage else 1),
+                current_range_code=t.current_range_code,
+                voltage_range_code=t.voltage_range_code,
+                filter_enabled=t.filter_enabled,
+            )
+            for t in plan.terminals
+        )
+
+        # Resolve HSADC vs HRADC AIT parameters only for ADCs used by measured terminals.
+        used_adcs = {t.adc_type for t in measured_terms}
+        hsadc_mode, hsadc_n = (acq.adc_mode, acq.adc_n) if ADCType.HSADC in used_adcs else (0, 1)
+        hradc_mode, hradc_n = (acq.adc_mode, acq.adc_n) if ADCType.HRADC in used_adcs else (0, 6)
+
+        # Validate AIT parameters via command builder upfront.
+        try:
+            _ = fc.cmd_adc_integration(ADCType.HSADC, hsadc_mode, hsadc_n)
+            _ = fc.cmd_adc_integration(ADCType.HRADC, hradc_mode, hradc_n)
+        except (ValueError, TypeError) as exc:
+            raise PlanValidationError([f"Invalid ADC integration configuration: {exc}"]) from exc
+
+        inner_slot = role_to_slot[inner.role]
+        inner_cap = slot_caps[inner_slot]
+        inner_icomp = effective_icomp_by_role[inner.role]
+
+        unres_grid = check_source_grid_distinguishable(
+            inner_grid,
+            source_range_code=inner.source_range_code,
+            fmt=fmt,
+            sweep_mode=inner.mode,
+            steps=inner.steps,
+            source_module_type=inner_cap.module_type,
+        )
+        if unres_grid:
+            warnings.extend(unres_grid[:3])
+            if len(unres_grid) > 3:
+                warnings.append(
+                    f"... ({len(unres_grid)} total unresolvable source grid steps)"
+                )
+
+        schema = ExpectedSweepSchema(
+            fmt=fmt,
+            fmt_mode=1,
+            measured_channels=mm_channels,
+            measured_types=measured_types,
+            source_channel=inner_slot,
+            source_type="V",
+            sweep_mode=inner.mode,
+            steps=inner.steps,
+            timestamps_enabled=acq.timestamps_enabled,
+            expected_source_values=inner_grid,
+            source_value_tolerance=None,
+            source_range_code=inner.source_range_code,
+            source_module_type=inner_cap.module_type,
+        )
+
+        exec_cfg = SweepExecutionConfig(
+            fmt=fmt,
+            fmt_mode=1,
+            channel_setups=channel_setups,
+            mm_mode=16,
+            mm_channels=mm_channels,
+            hsadc_mode=hsadc_mode,
+            hsadc_n=hsadc_n,
+            hradc_mode=hradc_mode,
+            hradc_n=hradc_n,
+            auto_zero=acq.auto_zero,
+            wait_source_coeff=acq.wait_source_coeff,
+            wait_source_offset_s=acq.wait_source_offset_s,
+            wait_meas_coeff=acq.wait_meas_coeff,
+            wait_meas_offset_s=acq.wait_meas_offset_s,
+            hold_s=acq.hold_s,
+            delay_s=acq.delay_s,
+            step_delay_s=acq.step_delay_s,
+            auto_abort=2 if acq.auto_abort_on_compliance else 1,
+            post_sweep_state=acq.post_sweep_state,
+            timestamps_enabled=acq.timestamps_enabled,
+            inner_slot=inner_slot,
+            inner_mode=inner.mode,
+            inner_v_range=inner.source_range_code,
+            inner_start_v=inner.start_v,
+            inner_stop_v=inner.stop_v,
+            inner_steps=inner.steps,
+            inner_icomp_a=inner_icomp,
+            inner_pcomp_w=inner.power_compliance_w,
+            expected_schema=schema,
+            family=inventory.family,
+        )
+
+        curves: list[CurvePointSet] = []
+        if outer_grids:
+            outer_roles = [og[0] for og in outer_grids]
+            outer_value_lists = [og[1] for og in outer_grids]
+            outer_ranges = {og[0]: og[2] for og in outer_grids}
+            for c_idx, combo in enumerate(itertools.product(*outer_value_lists)):
+                o_coords = dict(zip(outer_roles, combo))
+                bias_cmds: list[BiasCommandSpec] = []
+                for role in outer_roles:
+                    ic = effective_icomp_by_role[role]
+                    bias_cmds.append(
+                        BiasCommandSpec(
+                            slot=role_to_slot[role],
+                            voltage_v=o_coords[role],
+                            source_range_code=outer_ranges[role],
+                            current_compliance_a=ic,
+                        )
+                    )
+                for c_role, (c_v, c_rng, _c_ic) in const_map.items():
+                    bias_cmds.append(
+                        BiasCommandSpec(
+                            slot=role_to_slot[c_role],
+                            voltage_v=c_v,
+                            source_range_code=c_rng,
+                            current_compliance_a=effective_icomp_by_role[c_role],
+                        )
+                    )
+                curves.append(
+                    CurvePointSet(
+                        curve_index=c_idx,
+                        outer_coords=o_coords,
+                        constant_biases={r: v for r, (v, _, _) in const_map.items()},
+                        bias_commands=tuple(bias_cmds),
+                    )
+                )
+        else:
+            bias_cmds = [
+                BiasCommandSpec(
+                    slot=role_to_slot[c_role],
+                    voltage_v=c_v,
+                    source_range_code=c_rng,
+                    current_compliance_a=effective_icomp_by_role[c_role],
+                )
+                for c_role, (c_v, c_rng, _c_ic) in const_map.items()
+            ]
+            curves.append(
+                CurvePointSet(
+                    curve_index=0,
+                    outer_coords={},
+                    constant_biases={r: v for r, (v, _, _) in const_map.items()},
+                    bias_commands=tuple(bias_cmds),
+                )
+            )
+
+        # Build exact preview command trace.
+        preview = _build_preview_commands(exec_cfg, curves[0].bias_commands if curves else ())
+
+        return CompiledExperimentPlan(
+            plan=plan,
+            inventory=inventory,
+            role_to_slot=role_to_slot,
+            slot_to_role=slot_to_role,
+            execution_config=exec_cfg,
+            curves=tuple(curves),
+            inner_grid_v=inner_grid,
+            simultaneous_measurement_eligible=simultaneous_ok,
+            simultaneous_measurement_reasons=tuple(sim_reasons),
+            preview_commands=preview,
+            warnings=tuple(warnings),
+        )
+
+
+def _build_preview_commands(
+    setup: SweepExecutionConfig,
+    first_biases: tuple[BiasCommandSpec, ...],
+) -> tuple[str, ...]:
+    cmds = [
+        fc.cmd_reset(),
+        fc.cmd_clear_buffer(),
+        fc.cmd_auto_calibration(False),
+        fc.cmd_output_format(setup.fmt, setup.fmt_mode),
+    ]
+    for spec in setup.channel_setups:
+        cmds.append(fc.cmd_adc_type(spec.slot, spec.adc_type))
+    cmds.append(fc.cmd_adc_integration(ADCType.HSADC, setup.hsadc_mode, setup.hsadc_n))
+    cmds.append(fc.cmd_adc_integration(ADCType.HRADC, setup.hradc_mode, setup.hradc_n))
+    cmds.append(fc.cmd_auto_zero(setup.auto_zero))
+    cmds.append(
+        fc.cmd_wait_time(
+            1, setup.wait_source_coeff, setup.wait_source_offset_s, family=setup.family
+        )
+    )
+    cmds.append(
+        fc.cmd_wait_time(2, setup.wait_meas_coeff, setup.wait_meas_offset_s, family=setup.family)
+    )
+    filter_on = [s.slot for s in setup.channel_setups if s.filter_enabled]
+    filter_off = [s.slot for s in setup.channel_setups if not s.filter_enabled]
+    if filter_on:
+        cmds.append(fc.cmd_filter(True, filter_on))
+    if filter_off:
+        cmds.append(fc.cmd_filter(False, filter_off))
+    cmds.append(fc.cmd_timestamp_enable(setup.timestamps_enabled))
+    cmds.append(fc.cmd_measurement_mode(setup.mm_mode, setup.mm_channels))
+    for spec in setup.channel_setups:
+        cmds.append(fc.cmd_smu_meas_mode(spec.slot, spec.cmm_mode))
+        if spec.slot in setup.mm_channels:
+            if spec.cmm_mode in (0, 1):
+                cmds.append(fc.cmd_current_meas_range(spec.slot, spec.current_range_code))
+            else:
+                cmds.append(fc.cmd_voltage_meas_range(spec.slot, spec.voltage_range_code))
+    cmds.append(fc.cmd_sweep_timing(setup.hold_s, setup.delay_s, setup.step_delay_s))
+    cmds.append(fc.cmd_auto_abort(setup.auto_abort, setup.post_sweep_state))
+    cmds.append(fc.cmd_enable_channels(setup.enabled_slots))
+    cmds.append(
+        fc.cmd_voltage_sweep(
+            channel=setup.inner_slot,
+            mode=setup.inner_mode,
+            v_range=setup.inner_v_range,
+            start=setup.inner_start_v,
+            stop=setup.inner_stop_v,
+            step=setup.inner_steps,
+            icomp=setup.inner_icomp_a,
+            pcomp=setup.inner_pcomp_w,
+            family=setup.family,
+        )
+    )
+    for b in first_biases:
+        cmds.append(
+            fc.cmd_force_voltage(
+                channel=b.slot,
+                v_range=b.source_range_code,
+                voltage=b.voltage_v,
+                icomp=b.current_compliance_a,
+                comp_polarity=b.comp_polarity,
+                i_range=b.i_comp_range,
+            )
+        )
+    cmds.append(fc.cmd_execute())
+    return tuple(cmds)

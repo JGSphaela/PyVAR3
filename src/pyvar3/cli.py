@@ -1,0 +1,317 @@
+"""Qt-free command line interface for PyVAR3 v2."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError, PyVARError
+from pyvar3.experiment.compiler import PlanCompiler
+from pyvar3.experiment.plan import ExperimentPlan
+from pyvar3.hil.bringup import (
+    run_capture_golden,
+    run_read_only_probe,
+    run_resistor_hil,
+    run_verified_safe_shutdown,
+)
+from pyvar3.instruments.b1500 import B1500Backend
+from pyvar3.instruments.capabilities import (
+    InstrumentFamily,
+    MainframeInventory,
+    default_b1500_inventory,
+    default_lab_e5270b_inventory,
+)
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.resource_id import resolve_visa_identity
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    SafetyLatch,
+    SafetyState,
+    SigintCancellationBridge,
+)
+from pyvar3.instruments.session import exclusive_resource_guard
+from pyvar3.storage.exporters import export_derivative_csv
+from pyvar3.storage.run_store import RunStore
+
+
+def _load_plan(path: str) -> ExperimentPlan:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return ExperimentPlan.from_dict(raw)
+
+
+def _load_inventory(path: str | None, backend_key: str) -> MainframeInventory:
+    if path:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        # Accept either direct inventory.json or probe output containing "inventory".
+        if "inventory" in raw and isinstance(raw["inventory"], dict):
+            raw = raw["inventory"]
+        return MainframeInventory.from_dict(raw)
+    if backend_key in ("sim-b1500", "b1500"):
+        return default_b1500_inventory(verified_via_discovery=False)
+    return default_lab_e5270b_inventory(verified_via_discovery=False)
+
+
+def _family_from_plan_or_resource(plan: ExperimentPlan, resource: str) -> InstrumentFamily:
+    if resource.lower().startswith("sim://b1500"):
+        return InstrumentFamily.B1500
+    if resource.lower().startswith("sim://e5270b"):
+        return InstrumentFamily.E5270B
+    return plan.instrument_family
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    plan = _load_plan(args.plan)
+    inv = _load_inventory(args.inventory, args.backend)
+    compiled = PlanCompiler.compile(plan, inv)
+    if args.json:
+        print(json.dumps(compiled.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"Plan OK: {plan.name} ({compiled.inventory.family.value})")
+        print(f"  Curves: {compiled.total_curves}, Total points: {compiled.total_points}")
+        print(
+            f"  Simultaneous meas eligible: {compiled.simultaneous_measurement_eligible}"
+        )
+        for reason in compiled.simultaneous_measurement_reasons:
+            print(f"    note: {reason}")
+        print(f"  Command sequence ({len(compiled.preview_commands)} cmds):")
+        for c in compiled.preview_commands:
+            print(f"    {c}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    plan = _load_plan(args.plan)
+    inv = _load_inventory(args.inventory, "e5270b") if args.inventory else None
+    family = _family_from_plan_or_resource(plan, args.resource)
+
+    backend = (
+        E5270BBackend(args.resource)
+        if family == InstrumentFamily.E5270B
+        else B1500Backend(args.resource)
+    )
+    engine = SweepEngine(backend)
+    token = CancellationToken()
+
+    # 1st SIGINT -> graceful stop after current curve; 2nd SIGINT -> immediate active abort.
+    with SigintCancellationBridge(token, stream=sys.stderr):
+        asu = frozenset(int(x) for x in args.asu_slot)
+        try:
+            result = engine.run(
+                plan,
+                args.out_dir,
+                inventory=inv,
+                cancel_token=token,
+                asu_slots=asu,
+                on_progress=lambda cur, tot, elapsed: print(
+                    f"[{cur}/{tot}] elapsed={elapsed:.2f}s"
+                ),
+            )
+            print(f"Run {result.final_state}: {result.run_dir}")
+            if args.export_csv:
+                dest = export_derivative_csv(result.run_dir, args.export_csv)
+                print(f"Exported CSV: {dest}")
+            return 0
+        except MeasurementAbortedError as exc:
+            print(f"Run aborted: {exc}", file=sys.stderr)
+            if args.export_csv and exc.run_dir:
+                export_derivative_csv(exc.run_dir, args.export_csv)
+            return 130
+
+
+def _cmd_probe(args: argparse.Namespace) -> int:
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    asu = frozenset(int(x) for x in args.asu_slot)
+    report = run_read_only_probe(
+        args.resource,
+        family=family,
+        asu_slots=asu,
+        out_path=args.out,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_hil_resistor(args: argparse.Namespace) -> int:
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    report = run_resistor_hil(
+        args.resource,
+        family=family,
+        force_slot=args.force_slot,
+        sense_slot=args.sense_slot,
+        expected_ohms=args.expected_ohms,
+        max_v=args.max_v,
+        icomp_a=args.icomp,
+        confirm_sacrificial_load=args.confirm_sacrificial_load,
+        out_dir=args.out_dir,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0 if report["overall_pass"] else 1
+
+
+def _cmd_capture_golden(args: argparse.Namespace) -> int:
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    dest = run_capture_golden(
+        args.resource,
+        family=family,
+        force_slot=args.force_slot,
+        sense_slot=args.sense_slot,
+        out_dir=args.out_dir,
+        expected_ohms=args.expected_ohms,
+        max_v=args.max_v,
+        icomp_a=args.icomp,
+        confirm_sacrificial_load=args.confirm_sacrificial_load,
+    )
+    print(f"Captured golden fixtures to {dest}")
+    return 0
+
+
+def _cmd_recover(args: argparse.Namespace) -> int:
+    rec = RunStore.recover(args.run_dir)
+    summary = {
+        "run_dir": str(rec.run_dir),
+        "state": rec.status.get("state") if rec.status_valid else "UNVERIFIED",
+        "status_verified": rec.status_valid,
+        "shutdown_verified": rec.shutdown_verified,
+        "unverified_status_state": None if rec.status_valid else rec.status.get("state"),
+        "manifest_verified": rec.manifest_valid,
+        "committed_chunks": len(rec.committed_chunks),
+        "rows": len(rec.dataframe),
+        "is_clean": rec.is_clean,
+        "integrity_errors": list(rec.integrity_errors),
+    }
+    if args.export_csv:
+        dest = export_derivative_csv(rec.run_dir, args.export_csv)
+        summary["exported_csv"] = str(dest)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0 if (rec.status_valid and rec.manifest_valid) else 2
+
+
+def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
+    if args.acknowledge_offline_note:
+        with exclusive_resource_guard(args.resource, allow_open_rm=True):
+            resolved_canon, aliases = resolve_visa_identity(args.resource, allow_open_rm=True)
+            latch = SafetyLatch(args.resource)
+            latch.bind_canonical_resource(resolved_canon, aliases=aliases)
+            latch.acknowledge_recovery(args.acknowledge_offline_note)
+            summary = {
+                "resource": args.resource,
+                "canonical_resource": resolved_canon,
+                "recovered_offline": True,
+                "note": args.acknowledge_offline_note,
+                "latch_state": latch.state.value,
+            }
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
+
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    report = run_verified_safe_shutdown(args.resource, family=family)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    ok = bool(report["confirmed_safe"] and report["latch_state"] == SafetyState.SAFE.value)
+    return 0 if ok else 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pyvar3", description="PyVAR3 v2 headless CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="Compile and safety-check an ExperimentPlan")
+    p_val.add_argument("plan", help="Path to v2 ExperimentPlan JSON")
+    p_val.add_argument(
+        "--backend",
+        choices=["sim-e5270b", "sim-b1500", "e5270b", "b1500"],
+        default="sim-e5270b",
+    )
+    p_val.add_argument("--inventory", default=None, help="Optional hardware_inventory.json path")
+    p_val.add_argument("--json", action="store_true", help="Output compiled summary as JSON")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_run = sub.add_parser("run", help="Execute a validated ExperimentPlan")
+    p_run.add_argument("plan", help="Path to v2 ExperimentPlan JSON")
+    p_run.add_argument("--resource", required=True, help="VISA resource or sim://e5270b")
+    p_run.add_argument("--out-dir", default="runs", help="Root directory for RunStore folders")
+    p_run.add_argument("--inventory", default=None, help="Optional inventory override JSON")
+    p_run.add_argument("--export-csv", default=None, help="Optional derivative CSV path")
+    p_run.add_argument("--asu-slot", action="append", default=[], help="Confirmed E5288A ASU slot")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_probe = sub.add_parser("probe", help="Read-only *IDN?, UNT?, LOP?, WZ? discovery probe")
+    p_probe.add_argument("--resource", required=True, help="VISA resource or sim://e5270b")
+    p_probe.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_probe.add_argument(
+        "--out", default=None, help="Optional path to save hardware_inventory.json"
+    )
+    p_probe.add_argument(
+        "--asu-slot", action="append", default=[], help="Confirmed E5288A ASU slot"
+    )
+    p_probe.set_defaults(func=_cmd_probe)
+
+    p_hil = sub.add_parser(
+        "hil-resistor",
+        help="Validate formatting, compliance, and abort safety on a sacrificial resistor",
+    )
+    p_hil.add_argument("--resource", required=True)
+    p_hil.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_hil.add_argument("--force-slot", type=int, required=True)
+    p_hil.add_argument("--sense-slot", type=int, required=True)
+    p_hil.add_argument("--expected-ohms", type=float, required=True)
+    p_hil.add_argument("--max-v", type=float, default=0.5)
+    p_hil.add_argument("--icomp", type=float, default=0.01)
+    p_hil.add_argument("--out-dir", default="hil_runs")
+    p_hil.add_argument("--confirm-sacrificial-load", action="store_true")
+    p_hil.set_defaults(func=_cmd_hil_resistor)
+
+    p_gold = sub.add_parser(
+        "capture-golden",
+        help="Capture real raw ASCII responses across modes into golden fixture files",
+    )
+    p_gold.add_argument("--resource", required=True)
+    p_gold.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_gold.add_argument("--force-slot", type=int, required=True)
+    p_gold.add_argument("--sense-slot", type=int, required=True)
+    p_gold.add_argument("--out-dir", required=True)
+    p_gold.add_argument("--expected-ohms", type=float, default=1000.0)
+    p_gold.add_argument("--max-v", type=float, default=0.5)
+    p_gold.add_argument("--icomp", type=float, default=0.01)
+    p_gold.add_argument("--confirm-sacrificial-load", action="store_true")
+    p_gold.set_defaults(func=_cmd_capture_golden)
+
+    p_rec = sub.add_parser("recover", help="Inspect/recover an existing RunStore directory")
+    p_rec.add_argument("run_dir", help="Path to RunStore folder")
+    p_rec.add_argument("--export-csv", default=None, help="Optional recovered CSV export path")
+    p_rec.set_defaults(func=_cmd_recover)
+
+    p_sd = sub.add_parser(
+        "safe-shutdown",
+        help="Force IN + CL, verify LOP?/WZ?/ERR?, and clear persisted latch if safe",
+    )
+    p_sd.add_argument("--resource", required=True, help="VISA resource or sim://e5270b")
+    p_sd.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_sd.add_argument(
+        "--acknowledge-offline-note",
+        default=None,
+        help="Clear fault latch offline after physical inspection (use only if powered OFF)",
+    )
+    p_sd.set_defaults(func=_cmd_safe_shutdown)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        return int(args.func(args))
+    except PyVARError as exc:
+        print(f"PyVAR3 error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Unexpected error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

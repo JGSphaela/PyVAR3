@@ -368,6 +368,7 @@ class SweepCallbackQueue:
             self._active_run = True
 
         native_start_sigint: _SigintDeferState | None = None
+        start_sigint_ref: _SigintDeferState | None = None
         done_box: list[tuple[RunResult | None, BaseException | None] | None] = [None]
         try:
             if engine.backend.session.is_open:
@@ -440,7 +441,10 @@ class SweepCallbackQueue:
             cleanup_retry_count = 0
             abort_issued = False
             try:
-                with _defer_sigint_during_shutdown() as start_sigint:
+                with _defer_sigint_during_shutdown(
+                    keep_deferred_on_native_sigint=True
+                ) as start_sigint:
+                    start_sigint_ref = start_sigint
                     worker.start()
                     worker_started = True
                 if start_sigint.received:
@@ -679,6 +683,10 @@ class SweepCallbackQueue:
         finally:
             with self._run_lock:
                 self._active_run = False
+            if native_start_sigint is not None and native_start_sigint.handoff_active:
+                native_start_sigint.release_handoff()
+            elif start_sigint_ref is not None and start_sigint_ref.handoff_active:
+                start_sigint_ref.release_handoff()
 
         if native_start_sigint is not None:
             native_start_sigint.replay_deferred()
@@ -1431,6 +1439,7 @@ class SweepEngine:
 
             replayed_sig_done = False
             replayed_sig_exc: BaseException | None = None
+            pre_replay_finalize_failed = False
             if (
                 primary_exc is None
                 and not aborted_flag
@@ -1442,11 +1451,29 @@ class SweepEngine:
                 and not teardown_sigint_state.is_default_handler
                 and not teardown_sigint_state.is_native_default
             ):
-                replayed_sig_done = True
                 try:
-                    teardown_sigint_state.replay_deferred()
-                except BaseException as sig_exc:
-                    replayed_sig_exc = sig_exc
+                    store.finalize(
+                        "FAILED",
+                        shutdown_report=shutdown_report,
+                        error="Interrupted during safe shutdown teardown",
+                        close_errors=close_errors,
+                    )
+                except Exception as fin_exc:
+                    deferred_logs.append(
+                        (
+                            logging.ERROR,
+                            "Failed finalizing RunStore checkpoint %s: %s",
+                            (store.run_dir, fin_exc),
+                        )
+                    )
+                    primary_exc = fin_exc
+                    pre_replay_finalize_failed = True
+                if primary_exc is None:
+                    replayed_sig_done = True
+                    try:
+                        teardown_sigint_state.replay_deferred()
+                    except BaseException as sig_exc:
+                        replayed_sig_exc = sig_exc
 
             if primary_exc is not None:
                 req_state = "FAILED"
@@ -1477,34 +1504,42 @@ class SweepEngine:
                 req_state = "COMPLETED"
                 err_str = None
 
-            try:
-                final_state = store.finalize(
-                    req_state,
-                    shutdown_report=shutdown_report,
-                    error=err_str,
-                    close_errors=close_errors,
-                )
-            except Exception as fin_exc:
-                deferred_logs.append(
-                    (
-                        logging.ERROR,
-                        "Failed finalizing RunStore checkpoint %s: %s",
-                        (store.run_dir, fin_exc),
-                    )
-                )
+            if pre_replay_finalize_failed:
                 final_state = "FAILED"
-                if primary_exc is None:
-                    primary_exc = fin_exc
+            else:
+                try:
+                    final_state = store.finalize(
+                        req_state,
+                        shutdown_report=shutdown_report,
+                        error=err_str,
+                        close_errors=close_errors,
+                    )
+                except Exception as fin_exc:
+                    deferred_logs.append(
+                        (
+                            logging.ERROR,
+                            "Failed finalizing RunStore checkpoint %s: %s",
+                            (store.run_dir, fin_exc),
+                        )
+                    )
+                    final_state = "FAILED"
+                    if primary_exc is None:
+                        primary_exc = fin_exc
 
             # Outputs are safe, VISA closed, and checkpoint finalized: now flush deferred logs.
             _flush_all_logs()
 
+            disconnect_status_phrase = (
+                "electrical disconnect completed"
+                if shutdown_report.confirmed_safe
+                else "electrical disconnect was NOT verified"
+            )
             if primary_exc is not None:
                 if teardown_interrupted:
                     attach_exception_note(
                         primary_exc,
                         "KeyboardInterrupt/SIGINT received during safe shutdown teardown; "
-                        "electrical disconnect completed "
+                        f"{disconnect_status_phrase} "
                         f"(confirmed_safe={shutdown_report.confirmed_safe})",
                     )
                     try:
@@ -1546,7 +1581,7 @@ class SweepEngine:
                     attach_exception_note(
                         abort_exc,
                         "KeyboardInterrupt/SIGINT received during safe shutdown teardown; "
-                        "electrical disconnect completed",
+                        f"{disconnect_status_phrase}",
                     )
                 raise abort_exc
 
@@ -1769,12 +1804,19 @@ class SweepEngine:
                         )
                         raise
                 else:
+                    final_disconnect_phrase = (
+                        "electrical disconnect completed"
+                        if (
+                            completed_shutdown_report is not None
+                            and completed_shutdown_report.confirmed_safe
+                        )
+                        else "electrical disconnect was NOT verified"
+                    )
                     inter_exc = (
                         emergency_sd_interrupted
                         if isinstance(emergency_sd_interrupted, KeyboardInterrupt)
                         else KeyboardInterrupt(
-                            "SIGINT received during final teardown; "
-                            "electrical disconnect completed"
+                            f"SIGINT received during final teardown; {final_disconnect_phrase}"
                         )
                     )
                     if completed_run_dir is not None:

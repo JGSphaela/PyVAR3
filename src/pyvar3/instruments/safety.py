@@ -186,6 +186,7 @@ class _SigintDeferState:
     nested: bool = False
     received: bool = False
     prev_handler: Any = None
+    handoff_active: bool = False
 
     @property
     def is_default_handler(self) -> bool:
@@ -196,6 +197,23 @@ class _SigintDeferState:
     def is_native_default(self) -> bool:
         """Return True if the deferred handler is the OS native SIG_DFL action."""
         return self.prev_handler == signal.SIG_DFL
+
+    def release_handoff(self) -> None:
+        """Restore prev_handler for a scope that kept SIGINT deferred across handoff."""
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
+        if not self.handoff_active:
+            return
+        self.handoff_active = False
+        try:
+            try:
+                signal.signal(signal.SIGINT, self.prev_handler)
+            except Exception:
+                pass
+            if _SIGINT_DEFER_RECEIVED:
+                self.received = True
+        finally:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
 
     def replay_deferred(self) -> None:
         """Replay a captured SIGINT after the deferred boundary restores prev_handler."""
@@ -214,7 +232,9 @@ _SIGINT_DEFER_RECEIVED = False
 
 
 @contextmanager
-def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
+def _defer_sigint_during_shutdown(
+    *, keep_deferred_on_native_sigint: bool = False
+) -> Iterator[_SigintDeferState]:
     """Defer SIGINT delivery on the main thread during bounded safe shutdown."""
     global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED
 
@@ -271,15 +291,23 @@ def _defer_sigint_during_shutdown() -> Iterator[_SigintDeferState]:
     try:
         yield state
     finally:
-        try:
+        if (
+            keep_deferred_on_native_sigint
+            and _SIGINT_DEFER_RECEIVED
+            and prev_handler == signal.SIG_DFL
+        ):
+            state.received = True
+            state.handoff_active = True
+        else:
             try:
-                signal.signal(signal.SIGINT, prev_handler)
-            except Exception:
-                pass
-            state.received = _SIGINT_DEFER_RECEIVED
-        finally:
-            _SIGINT_DEFER_RECEIVED = False
-            _SIGINT_DEFER_DEPTH = 0
+                try:
+                    signal.signal(signal.SIGINT, prev_handler)
+                except Exception:
+                    pass
+                state.received = _SIGINT_DEFER_RECEIVED
+            finally:
+                _SIGINT_DEFER_RECEIVED = False
+                _SIGINT_DEFER_DEPTH = 0
 
 
 class SigintCancellationBridge:

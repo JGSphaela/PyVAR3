@@ -6640,3 +6640,451 @@ for mode, handler_fn, expected_cls in (
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+
+def test_native_sig_dfl_double_sigint_across_startup_handoff_still_aborts_and_joins(tmp_path):
+    """A second native SIG_DFL SIGINT across startup->cleanup handoff must stay deferred."""
+    out_root = tmp_path / "sig_dfl_handoff"
+    run_root = out_root / "runs"
+    latch_dir = out_root / "latch"
+    trace_path = out_root / "trace.log"
+
+    child_code = """
+import contextlib
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import pyvar3.engine.sweep_engine as se_mod
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+run_root = Path(sys.argv[1])
+latch_dir = Path(sys.argv[2])
+trace_path = Path(sys.argv[3])
+trace_path.parent.mkdir(parents=True, exist_ok=True)
+trace_lock = threading.Lock()
+
+def _log(msg):
+    with trace_lock:
+        with trace_path.open("a", encoding="utf-8") as fh:
+            fh.write(msg + "\\n")
+            fh.flush()
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+orig_sig = signal.signal
+
+def _watch_signal(sig_num, handler):
+    res = orig_sig(sig_num, handler)
+    if sig_num == signal.SIGINT and handler == signal.SIG_DFL:
+        _log("SIG_DFL_RESTORED")
+    return res
+
+signal.signal = _watch_signal  # type: ignore[assignment]
+
+orig_defer = se_mod._defer_sigint_during_shutdown
+
+@contextlib.contextmanager
+def _defer_with_handoff_sigint(**kwargs):
+    if kwargs.get("keep_deferred_on_native_sigint"):
+        with orig_defer(**kwargs) as st:
+            yield st
+        # Immediately fire SIGINT #2 right at the startup-to-cleanup handoff boundary.
+        _log("FIRING_SECOND_SIGINT")
+        signal.raise_signal(signal.SIGINT)
+    else:
+        with orig_defer(**kwargs) as st:
+            yield st
+
+se_mod._defer_sigint_during_shutdown = _defer_with_handoff_sigint  # type: ignore[assignment]
+
+plan = ExperimentPlan(
+    name="sig_dfl_double_handoff",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=11, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.04,
+)
+tr = MockVisaTransport(emu)
+orig_write = tr.write
+orig_close = tr.close
+xe_sent = threading.Event()
+
+def _watch_write(cmd):
+    orig_write(cmd)
+    stripped = cmd.strip().upper()
+    _log(f"WRITE:{stripped}")
+    if stripped == "XE":
+        xe_sent.set()
+
+def _watch_close():
+    _log(f"CLOSE_STATE:{len(emu.enabled_channels)}:{len(emu.forced_voltages)}")
+    orig_close()
+    _log("CLOSE_DONE")
+
+tr.write = _watch_write  # type: ignore[method-assign]
+tr.close = _watch_close  # type: ignore[method-assign]
+
+backend = E5270BBackend(
+    "MOCK::SIG_DFL_DOUBLE",
+    safety_latch=SafetyLatch("MOCK::SIG_DFL_DOUBLE", state_dir=latch_dir),
+    transport_factory=lambda _r, _t: tr,
+)
+
+orig_start = threading.Thread.start
+
+def _delayed_start_sigint(self):
+    orig_start(self)
+    if self.name == "pyvar3-visa-worker":
+        assert xe_sent.wait(timeout=5.0)
+        signal.raise_signal(signal.SIGINT)
+
+threading.Thread.start = _delayed_start_sigint  # type: ignore[method-assign]
+try:
+    SweepCallbackQueue().run_on_worker(
+        SweepEngine(backend),
+        plan,
+        run_root,
+        cancel_token=CancellationToken(),
+    )
+finally:
+    threading.Thread.start = orig_start  # type: ignore[method-assign]
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(run_root), str(latch_dir), str(trace_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    if os.name != "nt":
+        import signal
+
+        assert proc.returncode == -signal.SIGINT, (
+            f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        )
+    else:
+        assert proc.returncode != 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+    trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
+    assert "WRITE:XE" in trace_lines
+    assert "FIRING_SECOND_SIGINT" in trace_lines
+    assert "WRITE:AB" in trace_lines
+    assert "WRITE:IN" in trace_lines
+    assert "WRITE:CL" in trace_lines
+    assert "WRITE:CM 0" in trace_lines
+    assert "CLOSE_STATE:0:0" in trace_lines
+    assert "CLOSE_DONE" in trace_lines
+    assert "SIG_DFL_RESTORED" in trace_lines
+    assert trace_lines.index("SIG_DFL_RESTORED") > trace_lines.index("CLOSE_DONE")
+
+    snap = SafetyLatch("MOCK::SIG_DFL_DOUBLE", state_dir=latch_dir).snapshot()
+    assert snap.state == SafetyState.SAFE
+
+    run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+    assert len(run_dirs) == 1
+    rec = RunStore.recover(run_dirs[0])
+    assert rec.status_valid is True
+    assert rec.status["state"] == "ABORTED"
+    assert rec.status["shutdown_report"]["confirmed_safe"] is True
+
+
+def test_unverified_shutdown_sigint_notes_never_claim_electrical_disconnect_completed(tmp_path):
+    """SIGINT during failing CL must not emit 'electrical disconnect completed' notes."""
+    child_code = """
+import signal
+import sys
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import ShutdownError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyLatch, SafetyState
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
+
+out_root = Path(sys.argv[1])
+out_root.mkdir(parents=True, exist_ok=True)
+assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+def _make_failing_cl_backend(tag, delay_s=0.0):
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=delay_s,
+    )
+    tr = MockVisaTransport(emu, faults=FaultInjectionConfig(fail_shutdown_cmd_prefix="CL"))
+    orig_write = tr.write
+    fired = {"done": False}
+
+    def _w(cmd, _orig=orig_write, _f=fired):
+        if cmd.strip().upper() == "CL" and not _f["done"]:
+            _f["done"] = True
+            signal.raise_signal(signal.SIGINT)
+        _orig(cmd)
+
+    tr.write = _w  # type: ignore[method-assign]
+    backend = E5270BBackend(
+        f"MOCK::UNVER_{tag.upper()}",
+        safety_latch=SafetyLatch(f"MOCK::UNVER_{tag.upper()}", state_dir=out_root / f"l_{tag}"),
+        transport_factory=lambda _r, _t, _tr=tr: _tr,
+    )
+    return emu, tr, backend
+
+# (a) __exit__ with clean body and failing CL + SIGINT -> ShutdownError without false note.
+emu_a, tr_a, backend_a = _make_failing_cl_backend("a")
+caught_a = None
+try:
+    with backend_a:
+        tr_a.write("CN 4,5")
+        tr_a.write("DV 4,0,0.5,0.01")
+        backend_a.safety_latch.mark_energized()
+        backend_a._outputs_may_be_energized = True
+    raise AssertionError("Expected ShutdownError")
+except ShutdownError as exc:
+    caught_a = exc
+
+assert caught_a.shutdown_report.confirmed_safe is False
+assert emu_a.enabled_channels == {4, 5}
+assert backend_a.safety_latch.snapshot().state == SafetyState.UNKNOWN_OUTPUT_STATE
+notes_a = [str(n) for n in (getattr(caught_a, "__notes__", ()) or ())]
+assert not any("electrical disconnect completed" in n for n in notes_a)
+assert any("electrical disconnect was NOT verified" in n for n in notes_a)
+
+# (b) __exit__ with body RuntimeError and failing CL + SIGINT -> RuntimeError without false note.
+emu_b, tr_b, backend_b = _make_failing_cl_backend("b")
+caught_b = None
+try:
+    with backend_b:
+        tr_b.write("CN 4,5")
+        tr_b.write("DV 4,0,0.5,0.01")
+        backend_b.safety_latch.mark_energized()
+        backend_b._outputs_may_be_energized = True
+        raise RuntimeError("body boom")
+except RuntimeError as exc:
+    caught_b = exc
+
+assert caught_b.shutdown_report.confirmed_safe is False
+notes_b = [str(n) for n in (getattr(caught_b, "__notes__", ()) or ())]
+assert not any("electrical disconnect completed" in n for n in notes_b)
+assert any("electrical disconnect was NOT verified" in n for n in notes_b)
+
+# (c) Standalone verified_safe_shutdown() with failing CL + SIGINT -> truthful KeyboardInterrupt.
+_emu_c, tr_c, backend_c = _make_failing_cl_backend("c")
+backend_c.connect()
+tr_c.write("CN 4,5")
+tr_c.write("DV 4,0,0.5,0.01")
+backend_c.safety_latch.mark_energized()
+backend_c._outputs_may_be_energized = True
+caught_c = None
+try:
+    backend_c.verified_safe_shutdown("standalone_fail")
+    raise AssertionError("Expected KeyboardInterrupt")
+except KeyboardInterrupt as exc:
+    caught_c = exc
+finally:
+    backend_c.close()
+
+assert caught_c.shutdown_report.confirmed_safe is False
+assert "electrical disconnect completed" not in str(caught_c)
+assert "electrical disconnect was NOT verified" in str(caught_c)
+
+# (d) Direct SweepEngine.run() with on_xe_in_flight error + failing CL + SIGINT during teardown.
+plan = ExperimentPlan(
+    name="unverified_engine_note",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+_emu_d, _tr_d, backend_d = _make_failing_cl_backend("d", delay_s=0.04)
+caught_d = None
+try:
+    SweepEngine(backend_d).run(
+        plan,
+        out_root / "runs_d",
+        on_xe_in_flight=lambda: (_ for _ in ()).throw(SystemExit(9)),
+    )
+    raise AssertionError("Expected SystemExit(9)")
+except SystemExit as exc:
+    caught_d = exc
+
+assert caught_d.code == 9
+assert caught_d.shutdown_report.confirmed_safe is False
+notes_d = [str(n) for n in (getattr(caught_d, "__notes__", ()) or ())]
+assert not any("electrical disconnect completed" in n for n in notes_d)
+assert any("electrical disconnect was NOT verified" in n for n in notes_d)
+
+# (e) Clean body SweepEngine.run() with failing CL + SIGINT -> ShutdownError without false note.
+_emu_e, _tr_e, backend_e = _make_failing_cl_backend("e")
+caught_e = None
+try:
+    SweepEngine(backend_e).run(plan, out_root / "runs_e")
+    raise AssertionError("Expected ShutdownError")
+except ShutdownError as exc:
+    caught_e = exc
+
+assert caught_e.shutdown_report.confirmed_safe is False
+notes_e = [str(n) for n in (getattr(caught_e, "__notes__", ()) or ())]
+assert not any("electrical disconnect completed" in n for n in notes_e)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(tmp_path / "unver_notes")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+
+def test_custom_sigint_handler_hard_exit_persists_confirmed_shutdown_checkpoint(tmp_path):
+    """Hard-exiting custom SIGINT handler must leave status.json finalized, never RUNNING."""
+    out_root = tmp_path / "hard_exit_checkpoint"
+    run_root = out_root / "runs"
+    latch_dir = out_root / "latch"
+
+    child_code = """
+import os
+import signal
+import sys
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+run_root = Path(sys.argv[1])
+latch_dir = Path(sys.argv[2])
+
+def hard_exit_handler(signum, _frame):
+    del signum
+    os._exit(130)
+
+signal.signal(signal.SIGINT, hard_exit_handler)
+
+plan = ExperimentPlan(
+    name="hard_exit_sigint",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+        max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+tr = MockVisaTransport(emu)
+orig_write = tr.write
+fired = {"done": False}
+
+def _trig_on_in(cmd):
+    if cmd.strip().upper().startswith("IN") and not fired["done"]:
+        fired["done"] = True
+        signal.raise_signal(signal.SIGINT)
+    orig_write(cmd)
+
+tr.write = _trig_on_in  # type: ignore[method-assign]
+backend = E5270BBackend(
+    "MOCK::HARD_EXIT_CKPT",
+    safety_latch=SafetyLatch("MOCK::HARD_EXIT_CKPT", state_dir=latch_dir),
+    transport_factory=lambda _r, _t: tr,
+)
+SweepEngine(backend).run(plan, run_root)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(run_root), str(latch_dir)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 130, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+    snap = SafetyLatch("MOCK::HARD_EXIT_CKPT", state_dir=latch_dir).snapshot()
+    assert snap.state == SafetyState.SAFE
+
+    run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+    assert len(run_dirs) == 1
+    rec = RunStore.recover(run_dirs[0])
+    assert rec.status_valid is True
+    assert rec.status["state"] == "FAILED"
+    assert rec.status["shutdown_report"]["confirmed_safe"] is True
+    assert len(rec.dataframe) == 5

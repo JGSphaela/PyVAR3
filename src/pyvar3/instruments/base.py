@@ -1517,8 +1517,13 @@ class SMUInstrumentBackend(ABC):
             if synthetic_ki is not None:
                 self._last_shutdown_interrupted = synthetic_ki
             elif sigint_state.received and sigint_state.is_default_handler:
+                disconnect_note = (
+                    "electrical disconnect completed"
+                    if (report is not None and report.confirmed_safe)
+                    else "electrical disconnect was NOT verified"
+                )
                 self._last_shutdown_interrupted = KeyboardInterrupt(
-                    "SIGINT received during verified_safe_shutdown; electrical disconnect completed"
+                    f"SIGINT received during verified_safe_shutdown; {disconnect_note}"
                 )
         finally:
             if flush_logs:
@@ -1570,6 +1575,9 @@ class SMUInstrumentBackend(ABC):
         exit_sigint_received = False
         exit_synthetic_ki: KeyboardInterrupt | None = None
         exit_shutdown_interrupted: BaseException | None = None
+        exit_need_shutdown = False
+        exit_latch_read_exc: Exception | None = None
+        exit_shutdown_report: ShutdownReport | None = None
         close_errors: tuple[str, ...] = ()
 
         try:
@@ -1591,6 +1599,8 @@ class SMUInstrumentBackend(ABC):
                         except Exception as exc:
                             latch_read_exc = exc
                             need_shutdown = self.session.is_open
+                    exit_need_shutdown = need_shutdown
+                    exit_latch_read_exc = latch_read_exc
                     if need_shutdown:
                         sd_reason = (
                             "context manager exit"
@@ -1602,6 +1612,7 @@ class SMUInstrumentBackend(ABC):
                         try:
                             with self._deferred_shutdown_scope():
                                 report = self.verified_safe_shutdown(sd_reason)
+                            exit_shutdown_report = report
                         except Exception as sd_exc:
                             sd_failed = True
                             if exc_type is None:
@@ -1716,6 +1727,19 @@ class SMUInstrumentBackend(ABC):
             or exit_synthetic_ki is not None
             or exit_shutdown_interrupted is not None
         )
+        disconnect_confirmed = (
+            (exit_shutdown_report is not None and exit_shutdown_report.confirmed_safe)
+            if exit_need_shutdown
+            else (
+                exit_latch_read_exc is None
+                and self._session_unconfirmed_shutdown is None
+            )
+        )
+        disconnect_suffix = (
+            "electrical disconnect completed"
+            if disconnect_confirmed
+            else "electrical disconnect was NOT verified"
+        )
         if close_errors:
             if active_exc is not None:
                 attach_exception_note(
@@ -1730,7 +1754,8 @@ class SMUInstrumentBackend(ABC):
                 if interrupted:
                     attach_exception_note(
                         active_exc,
-                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown",
+                        "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
+                        f"{disconnect_suffix}",
                     )
             elif interrupted:
                 if (
@@ -1762,8 +1787,7 @@ class SMUInstrumentBackend(ABC):
                         pass
                     raise err
                 inter_exc: BaseException = exit_synthetic_ki or KeyboardInterrupt(
-                    "SIGINT received during context exit safe shutdown; "
-                    "electrical disconnect completed"
+                    f"SIGINT received during context exit safe shutdown; {disconnect_suffix}"
                 )
                 attach_exception_note(
                     inter_exc,
@@ -1790,7 +1814,7 @@ class SMUInstrumentBackend(ABC):
                 attach_exception_note(
                     active_exc,
                     "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
-                    "electrical disconnect completed",
+                    f"{disconnect_suffix}",
                 )
             elif (
                 exit_sigint_received
@@ -1804,7 +1828,7 @@ class SMUInstrumentBackend(ABC):
                     attach_exception_note(
                         sig_exc,
                         "KeyboardInterrupt/SIGINT received during context exit safe shutdown; "
-                        "electrical disconnect completed",
+                        f"{disconnect_suffix}",
                     )
                     raise
             else:
@@ -1812,8 +1836,7 @@ class SMUInstrumentBackend(ABC):
                     exit_synthetic_ki
                     or exit_shutdown_interrupted
                     or KeyboardInterrupt(
-                        "SIGINT received during context exit safe shutdown; "
-                        "electrical disconnect completed"
+                        f"SIGINT received during context exit safe shutdown; {disconnect_suffix}"
                     )
                 )
 

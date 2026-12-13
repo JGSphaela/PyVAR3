@@ -2217,6 +2217,15 @@ class RunStore:
         )
         return "FINALIZING"
 
+    def is_completed_on_disk(self) -> bool:
+        """Return True iff status.json on disk already records state == 'COMPLETED'."""
+        try:
+            raw = self.status_path.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            return False
+        return isinstance(payload, dict) and payload.get("state") == "COMPLETED"
+
     def finalize(
         self,
         requested_state: str,
@@ -2243,12 +2252,17 @@ class RunStore:
         else:
             final_state = requested_state
 
-        self._write_status(
-            state=final_state,
-            shutdown_report=shutdown_report,
-            error=error,
-            close_errors=close_errors,
-        )
+        try:
+            self._write_status(
+                state=final_state,
+                shutdown_report=shutdown_report,
+                error=error,
+                close_errors=close_errors,
+            )
+        except BaseException:
+            if final_state == "COMPLETED" and self.is_completed_on_disk():
+                self._finalized = True
+            raise
         self._finalized = True
         return final_state
 

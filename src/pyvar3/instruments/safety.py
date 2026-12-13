@@ -447,104 +447,141 @@ class _SigintWakeupHub:
         r_sock: socket.socket | None = None
         w_sock: socket.socket | None = None
         thread: threading.Thread | None = None
-        try:
-            if os.name == "nt":
-                r_sock, w_sock = socket.socketpair()
-                self._r_sock = r_sock
-                self._w_sock = w_sock
-                try:
-                    w_sock.setblocking(False)
-                except OSError:
-                    pass
-                wakeup_fd = w_sock.fileno()
-
-                def _fallback_sock_write() -> None:
-                    try:
-                        w_sock.send(sig_byte)
-                    except OSError:
-                        pass
-
-                fallback_writer = _fallback_sock_write
-            else:
-                r_fd, w_fd = os.pipe()
-                self._r_fd = r_fd
-                self._w_fd = w_fd
-                try:
-                    os.set_blocking(w_fd, False)
-                except OSError:
-                    pass
-                wakeup_fd = w_fd
-
-                def _fallback_pipe_write() -> None:
-                    try:
-                        os.write(w_fd, sig_byte)
-                    except OSError:
-                        pass
-
-                fallback_writer = _fallback_pipe_write
-
-            self._fallback_writer = fallback_writer
-
-            prev_fd = -1
-            c_live = False
+        with _defer_sigint_during_shutdown() as start_sigint:
             try:
-                prev_fd = signal.set_wakeup_fd(wakeup_fd, warn_on_full_buffer=False)
-                c_live = True
-            except (ValueError, OSError):
+                if os.name == "nt":
+                    r_sock, w_sock = socket.socketpair()
+                    self._r_sock = r_sock
+                    self._w_sock = w_sock
+                    try:
+                        w_sock.setblocking(False)
+                    except OSError:
+                        pass
+                    wakeup_fd = w_sock.fileno()
+
+                    def _fallback_sock_write() -> None:
+                        try:
+                            w_sock.send(sig_byte)
+                        except OSError:
+                            pass
+
+                    fallback_writer = _fallback_sock_write
+                else:
+                    r_fd, w_fd = os.pipe()
+                    self._r_fd = r_fd
+                    self._w_fd = w_fd
+                    try:
+                        os.set_blocking(w_fd, False)
+                    except OSError:
+                        pass
+                    wakeup_fd = w_fd
+
+                    def _fallback_pipe_write() -> None:
+                        try:
+                            os.write(w_fd, sig_byte)
+                        except OSError:
+                            pass
+
+                    fallback_writer = _fallback_pipe_write
+
+                self._fallback_writer = fallback_writer
+
                 prev_fd = -1
                 c_live = False
-            finally:
-                self._prev_wakeup_fd = prev_fd
-                self._c_wakeup_live = c_live
+                try:
+                    prev_fd = signal.set_wakeup_fd(wakeup_fd, warn_on_full_buffer=False)
+                    c_live = True
+                except (ValueError, OSError):
+                    prev_fd = -1
+                    c_live = False
+                finally:
+                    self._prev_wakeup_fd = prev_fd
+                    self._c_wakeup_live = c_live
 
-            thread = threading.Thread(
-                target=self._watcher_loop,
-                kwargs={"r_fd": r_fd, "r_sock": r_sock, "prev_fd": prev_fd},
-                name="pyvar3-sigint-wakeup-hub",
-                daemon=True,
-            )
-            thread.start()
-            self._thread = thread
-        except BaseException:
+                thread = threading.Thread(
+                    target=self._watcher_loop,
+                    kwargs={"r_fd": r_fd, "r_sock": r_sock, "prev_fd": prev_fd},
+                    name="pyvar3-sigint-wakeup-hub",
+                    daemon=True,
+                )
+                thread.start()
+                self._thread = thread
+            except BaseException:
+                with _defer_sigint_during_shutdown():
+                    self._teardown_hub_locked(thread=thread)
+                raise
+        if not start_sigint.nested and start_sigint.received:
             with _defer_sigint_during_shutdown():
                 self._teardown_hub_locked(thread=thread)
-            raise
+            start_sigint.replay_deferred()
 
     def subscribe(
         self,
         callback: Callable[[], None],
         *,
-        on_subscribed: Callable[[int], None] | None = None,
+        on_subscribed: Callable[[int | None], None] | None = None,
     ) -> tuple[int, Callable[[], None]]:
-        with self._lifecycle_lock:
-            started_here = self._refcount == 0
-            sub_id: int | None = None
-            ref_incremented = False
-            try:
-                if started_here:
-                    self._start_locked()
-                sub_id = self._next_sub_id
-                self._next_sub_id += 1
-                with self._sub_lock:
-                    self._subscribers.append((sub_id, callback))
-                self._refcount += 1
-                ref_incremented = True
-                if on_subscribed is not None:
-                    on_subscribed(sub_id)
-                return sub_id, self._fallback_writer
-            except BaseException:
-                with _defer_sigint_during_shutdown():
-                    if sub_id is not None:
-                        with self._sub_lock:
-                            self._subscribers = [
-                                (sid, cb) for sid, cb in self._subscribers if sid != sub_id
-                            ]
-                    if ref_incremented:
-                        self._refcount = max(0, self._refcount - 1)
-                    if started_here:
-                        self._teardown_hub_locked()
-                        self._refcount = 0
-                raise
+        while True:
+            deferred_sigint: _SigintDeferState | None = None
+            with self._lifecycle_lock:
+                started_here = self._refcount == 0
+                sub_id: int | None = None
+                ref_incremented = False
+                published = False
+                with _defer_sigint_during_shutdown() as tx_sigint:
+                    try:
+                        if started_here:
+                            self._start_locked()
+                        if tx_sigint.nested or not tx_sigint.poll_received():
+                            sub_id = self._next_sub_id
+                            self._next_sub_id += 1
+                            with self._sub_lock:
+                                self._subscribers.append((sub_id, callback))
+                            self._refcount += 1
+                            ref_incremented = True
+                            if on_subscribed is not None:
+                                on_subscribed(sub_id)
+                                published = True
+                    except BaseException:
+                        if sub_id is not None:
+                            with self._sub_lock:
+                                self._subscribers = [
+                                    (sid, cb) for sid, cb in self._subscribers if sid != sub_id
+                                ]
+                        if ref_incremented:
+                            self._refcount = max(0, self._refcount - 1)
+                        if published and on_subscribed is not None:
+                            try:
+                                on_subscribed(None)
+                            except Exception:
+                                pass
+                        if started_here:
+                            self._teardown_hub_locked()
+                            self._refcount = 0
+                        raise
+                if not tx_sigint.nested and tx_sigint.received:
+                    with _defer_sigint_during_shutdown():
+                        if sub_id is not None:
+                            with self._sub_lock:
+                                self._subscribers = [
+                                    (sid, cb) for sid, cb in self._subscribers if sid != sub_id
+                                ]
+                        if ref_incremented:
+                            self._refcount = max(0, self._refcount - 1)
+                        if published and on_subscribed is not None:
+                            try:
+                                on_subscribed(None)
+                            except Exception:
+                                pass
+                        if started_here:
+                            self._teardown_hub_locked()
+                            self._refcount = 0
+                    deferred_sigint = tx_sigint
+                else:
+                    assert sub_id is not None
+                    return sub_id, self._fallback_writer
+            assert deferred_sigint is not None
+            deferred_sigint.replay_deferred()
 
     def unsubscribe(
         self,
@@ -584,14 +621,14 @@ class _SigintWakeupHub:
 
 _SIGINT_WAKEUP_HUB = _SigintWakeupHub()
 _ACTIVE_BRIDGE_TOKENS_LOCK = threading.Lock()
-_ACTIVE_BRIDGE_TOKENS: list[CancellationToken] = []
+_ACTIVE_BRIDGE_TOKENS: list[tuple[Any, CancellationToken]] = []
 
 
 def _is_token_covered_by_bridge(token: CancellationToken | None) -> bool:
     if token is None:
         return False
     with _ACTIVE_BRIDGE_TOKENS_LOCK:
-        return any(t is token for t in _ACTIVE_BRIDGE_TOKENS)
+        return any(t is token for _bridge, t in _ACTIVE_BRIDGE_TOKENS)
 
 
 class _WorkerSigintGuard:
@@ -631,6 +668,8 @@ class _WorkerSigintGuard:
 
     def _on_wakeup_sigint(self) -> None:
         global _SIGINT_DEFER_RECEIVED
+        if not self.active:
+            return
         if not self.wakeup_only:
             _SIGINT_DEFER_RECEIVED = True
             self.received = True
@@ -653,7 +692,7 @@ class _WorkerSigintGuard:
             signal.raise_signal(signal.SIGINT)
 
     def _subscribe_wakeup_hub(self) -> Callable[[], None] | None:
-        def _publish_sub_id(sid: int) -> None:
+        def _publish_sub_id(sid: int | None) -> None:
             self._sub_id = sid
 
         try:
@@ -676,6 +715,40 @@ class _WorkerSigintGuard:
                     _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
             raise
 
+    def _rollback_entry(
+        self,
+        *,
+        dec_defer_depth: bool = False,
+        reset_defer_globals: bool = False,
+        restore_handler: Any = None,
+    ) -> None:
+        global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED, _SIGINT_DEFER_PREV_HANDLER
+        sub_to_drop = self._sub_id
+        self._sub_id = None
+
+        def _restore_sigint() -> None:
+            if restore_handler is not None:
+                try:
+                    signal.signal(signal.SIGINT, restore_handler)
+                except Exception:
+                    pass
+
+        with _defer_sigint_during_shutdown():
+            if sub_to_drop is not None:
+                _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, before_stop=_restore_sigint)
+            elif restore_handler is not None:
+                _restore_sigint()
+            if reset_defer_globals:
+                _SIGINT_DEFER_RECEIVED = False
+                _SIGINT_DEFER_DEPTH = 0
+                _SIGINT_DEFER_PREV_HANDLER = None
+            elif dec_defer_depth:
+                _SIGINT_DEFER_DEPTH = max(0, _SIGINT_DEFER_DEPTH - 1)
+            self.active = False
+            self.nested = False
+            self.wakeup_only = False
+            self.prev_handler = None
+
     def __enter__(self) -> _WorkerSigintGuard:
         global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED, _SIGINT_DEFER_PREV_HANDLER
         if threading.current_thread() is not threading.main_thread():
@@ -686,86 +759,95 @@ class _WorkerSigintGuard:
         except Exception:
             return self
 
-        if getattr(prev_handler, "_pyvar3_sigint_bridge", False):
-            if _is_token_covered_by_bridge(self._token):
-                return self
-            if self._subscribe_wakeup_hub() is None:
-                return self
-            self.active = True
-            self.wakeup_only = True
-            self.prev_handler = prev_handler
-            return self
-
-        if _SIGINT_DEFER_DEPTH > 0:
-            if self._subscribe_wakeup_hub() is None:
-                return self
-            _SIGINT_DEFER_DEPTH += 1
-            self.active = True
-            self.nested = True
-            self.prev_handler = _SIGINT_DEFER_PREV_HANDLER
-            if _SIGINT_DEFER_RECEIVED:
-                self.received = True
-            return self
-
-        if prev_handler is None or prev_handler == signal.SIG_IGN:
-            return self
-
-        if prev_handler is signal.default_int_handler:
-            if self._subscribe_wakeup_hub() is None:
-                return self
-            self.active = True
-            self.wakeup_only = True
-            self.prev_handler = prev_handler
-            return self
-
-        if prev_handler != signal.SIG_DFL and not callable(prev_handler):
-            return self
-
-        fallback_writer = self._subscribe_wakeup_hub()
-        if fallback_writer is None:
-            return self
-
-        def _on_sigint(_signum: int, _frame: Any) -> None:
-            global _SIGINT_DEFER_RECEIVED
-            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stdio writes.
-            _SIGINT_DEFER_RECEIVED = True
-            self.received = True
-            if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
-                fallback_writer()
-
+        dec_defer_depth = False
+        reset_defer_globals = False
+        signal_installed = False
         try:
-            _SIGINT_DEFER_RECEIVED = False
-            _SIGINT_DEFER_DEPTH = 1
-            _SIGINT_DEFER_PREV_HANDLER = prev_handler
+            if getattr(prev_handler, "_pyvar3_sigint_bridge", False):
+                if _is_token_covered_by_bridge(self._token):
+                    return self
+                if self._subscribe_wakeup_hub() is None:
+                    return self
+                self.active = True
+                self.wakeup_only = True
+                self.prev_handler = prev_handler
+                return self
+
+            if _SIGINT_DEFER_DEPTH > 0:
+                if self._subscribe_wakeup_hub() is None:
+                    return self
+                dec_defer_depth = True
+                _SIGINT_DEFER_DEPTH += 1
+                self.active = True
+                self.nested = True
+                self.prev_handler = _SIGINT_DEFER_PREV_HANDLER
+                if _SIGINT_DEFER_RECEIVED:
+                    self.received = True
+                return self
+
+            if prev_handler is None or prev_handler == signal.SIG_IGN:
+                return self
+
+            if prev_handler is signal.default_int_handler:
+                if self._subscribe_wakeup_hub() is None:
+                    return self
+                self.active = True
+                self.wakeup_only = True
+                self.prev_handler = prev_handler
+                return self
+
+            if prev_handler != signal.SIG_DFL and not callable(prev_handler):
+                return self
+
+            def _on_sigint(_signum: int, _frame: Any) -> None:
+                global _SIGINT_DEFER_RECEIVED
+                # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stdio writes.
+                _SIGINT_DEFER_RECEIVED = True
+                self.received = True
+                if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
+                    _SIGINT_WAKEUP_HUB._fallback_writer()
+
+            try:
+                reset_defer_globals = True
+                _SIGINT_DEFER_RECEIVED = False
+                _SIGINT_DEFER_DEPTH = 1
+                _SIGINT_DEFER_PREV_HANDLER = prev_handler
+                self.prev_handler = prev_handler
+                signal.signal(signal.SIGINT, _on_sigint)
+                signal_installed = True
+            except Exception:
+                self._rollback_entry(
+                    reset_defer_globals=True,
+                    restore_handler=prev_handler if signal_installed else None,
+                )
+                return self
+
+            if self._subscribe_wakeup_hub() is None:
+                self._rollback_entry(
+                    reset_defer_globals=True,
+                    restore_handler=prev_handler,
+                )
+                return self
             self.active = True
-            self.prev_handler = prev_handler
-            signal.signal(signal.SIGINT, _on_sigint)
-        except Exception:
-            _SIGINT_DEFER_RECEIVED = False
-            _SIGINT_DEFER_DEPTH = 0
-            _SIGINT_DEFER_PREV_HANDLER = None
-            self.active = False
-            self.prev_handler = None
-            sub_to_drop = self._sub_id
-            self._sub_id = None
-            _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+            if self.received:
+                self._on_wakeup_sigint()
+            return self
         except BaseException:
-            _SIGINT_DEFER_RECEIVED = False
-            _SIGINT_DEFER_DEPTH = 0
-            _SIGINT_DEFER_PREV_HANDLER = None
-            self.active = False
-            self.prev_handler = None
-            sub_to_drop = self._sub_id
-            self._sub_id = None
-            with _defer_sigint_during_shutdown():
-                _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+            self._rollback_entry(
+                dec_defer_depth=dec_defer_depth,
+                reset_defer_globals=reset_defer_globals,
+                restore_handler=prev_handler if signal_installed else None,
+            )
             raise
-        return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         del exc_type, exc_val, exc_tb
         global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED, _SIGINT_DEFER_PREV_HANDLER
         if not self.active:
+            if self._sub_id is not None:
+                sub_to_drop = self._sub_id
+                self._sub_id = None
+                _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
             return
         self.disarm_abort()
 
@@ -826,11 +908,16 @@ class SigintCancellationBridge:
         self._sub_id: int | None = None
         self._prev_handler: Any = None
         self._delegated_to_outer = False
-        self._token_registered = False
+        self._armed = False
         self._diag_queue: queue.Queue[str | None] | None = None
         self._diag_thread: threading.Thread | None = None
         self._listener_queue: queue.Queue[tuple[Callable[[], None], ...] | None] | None = None
         self._listener_thread: threading.Thread | None = None
+
+    @property
+    def _token_registered(self) -> bool:
+        with _ACTIVE_BRIDGE_TOKENS_LOCK:
+            return any(bridge is self for bridge, _tok in _ACTIVE_BRIDGE_TOKENS)
 
     def _emit_line(self, message: str) -> None:
         if self._stream is None:
@@ -860,6 +947,8 @@ class SigintCancellationBridge:
             CancellationToken._invoke_listeners(listeners)
 
     def _handle_sigint_wakeup(self) -> None:
+        if not self._armed:
+            return
         if not self._token.is_cancelled:
             changed, listeners = self._token._transition_stop_after_curve("SIGINT")
             if changed:
@@ -883,6 +972,7 @@ class SigintCancellationBridge:
             self._token._transition_active_abort("Second SIGINT")
 
     def _cleanup_resources(self) -> None:
+        self._armed = False
         prev_handler = self._prev_handler
         self._prev_handler = None
         sub_to_drop = self._sub_id
@@ -906,13 +996,10 @@ class SigintCancellationBridge:
         try:
             _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, before_stop=_restore_handler)
         finally:
-            if self._token_registered:
-                self._token_registered = False
-                with _ACTIVE_BRIDGE_TOKENS_LOCK:
-                    for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
-                        if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
-                            del _ACTIVE_BRIDGE_TOKENS[idx]
-                            break
+            with _ACTIVE_BRIDGE_TOKENS_LOCK:
+                _ACTIVE_BRIDGE_TOKENS[:] = [
+                    (bridge, tok) for bridge, tok in _ACTIVE_BRIDGE_TOKENS if bridge is not self
+                ]
             if diag_queue is not None:
                 diag_queue.put_nowait(None)
             if listener_queue is not None:
@@ -953,7 +1040,7 @@ class SigintCancellationBridge:
             )
             self._listener_thread.start()
 
-            def _publish_bridge_sub_id(sid: int) -> None:
+            def _publish_bridge_sub_id(sid: int | None) -> None:
                 self._sub_id = sid
 
             _sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(
@@ -965,18 +1052,20 @@ class SigintCancellationBridge:
                 del signum, frame
                 # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stderr writes.
                 # When C-level set_wakeup_fd is active, it already wrote the wakeup byte directly.
+                self._armed = True
                 if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
                     fallback_writer()
 
             _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
             self._prev_handler = signal.getsignal(signal.SIGINT)
             with _ACTIVE_BRIDGE_TOKENS_LOCK:
-                _ACTIVE_BRIDGE_TOKENS.append(self._token)
-                self._token_registered = True
+                _ACTIVE_BRIDGE_TOKENS.append((self, self._token))
             signal.signal(signal.SIGINT, _on_sigint)
+            self._armed = True
             return self
         except BaseException:
-            self._cleanup_resources()
+            with _defer_sigint_during_shutdown():
+                self._cleanup_resources()
             raise
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

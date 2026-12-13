@@ -1895,13 +1895,15 @@ class SweepEngine:
                                 )
                 return fin_sigint
 
+            post_finalize_sigint_state: _SigintDeferState | None = None
             if terminal_finalize_failed:
                 final_state = "FAILED"
             elif provisional_checkpoint == (req_state, err_str, close_errors):
                 final_state = provisional_final_state
             elif req_state == "COMPLETED":
-                # Commit COMPLETED undeferred with durable FINALIZING already on disk so any SIGINT
-                # (1st or 2nd) runs/raises before COMPLETED is published and cannot be swallowed.
+                # Commit COMPLETED undeferred with durable FINALIZING already on disk so pre-rename
+                # SIGINTs run before COMPLETED is published; once os.replace commits COMPLETED on
+                # disk, late interrupts or dir-fsync errors preserve COMPLETED consistently.
                 try:
                     final_state = store.finalize(
                         "COMPLETED",
@@ -1917,8 +1919,23 @@ class SweepEngine:
                             (store.run_dir, fin_exc),
                         )
                     )
-                    final_state = "FAILED"
-                    terminal_finalize_failed = True
+                    if store.is_completed_on_disk():
+                        final_state = "COMPLETED"
+                        terminal_finalize_failed = True
+                        attach_exception_note(
+                            fin_exc,
+                            "Run status COMPLETED was atomically renamed on disk, but "
+                            f"post-rename durability sync failed (power-loss durability "
+                            f"unconfirmed): {fin_exc}",
+                        )
+                        try:
+                            setattr(fin_exc, "post_commit_durability_error", True)
+                            setattr(fin_exc, "final_state", "COMPLETED")
+                        except Exception:
+                            pass
+                    else:
+                        final_state = "FAILED"
+                        terminal_finalize_failed = True
                     if primary_exc is None:
                         primary_exc = fin_exc
                     elif fin_exc is not primary_exc:
@@ -1927,27 +1944,74 @@ class SweepEngine:
                             f"RunStore finalization also failed: {fin_exc}",
                         )
                 except BaseException as sig_exc:
-                    teardown_interrupted = True
-                    replayed_sig_done = True
-                    replayed_sig_exc = sig_exc
-                    _finalize_deferred_non_completed(
-                        "FAILED",
-                        (
-                            f"Interrupted during safe shutdown teardown: {sig_exc}"
-                            if str(sig_exc)
-                            else "Interrupted during safe shutdown teardown"
-                        ),
-                        note_exc=replayed_sig_exc,
-                    )
+                    if store.is_completed_on_disk():
+                        final_state = "COMPLETED"
+                        teardown_interrupted = True
+                        replayed_sig_done = True
+                        replayed_sig_exc = sig_exc
+                        attach_exception_note(
+                            replayed_sig_exc,
+                            "Run already committed as COMPLETED on disk before late "
+                            "SIGINT/interruption (directory fsync durability may be unconfirmed); "
+                            "archive preserved as COMPLETED",
+                        )
+                        try:
+                            setattr(replayed_sig_exc, "post_commit_interrupt", True)
+                            setattr(replayed_sig_exc, "final_state", "COMPLETED")
+                        except Exception:
+                            pass
+                    else:
+                        teardown_interrupted = True
+                        replayed_sig_done = True
+                        replayed_sig_exc = sig_exc
+                        fin_sigint = _finalize_deferred_non_completed(
+                            "FAILED",
+                            (
+                                f"Interrupted during safe shutdown teardown: {sig_exc}"
+                                if str(sig_exc)
+                                else "Interrupted during safe shutdown teardown"
+                            ),
+                            note_exc=replayed_sig_exc,
+                        )
+                        if fin_sigint.received:
+                            post_finalize_sigint_state = fin_sigint
             else:
                 store_finalize_sigint = _finalize_deferred_non_completed(req_state, err_str)
                 if store_finalize_sigint.received:
                     teardown_interrupted = True
                     if teardown_sigint_state is None:
                         teardown_sigint_state = store_finalize_sigint
+                    elif replayed_sig_done:
+                        post_finalize_sigint_state = store_finalize_sigint
 
             # Outputs are safe, VISA closed, and checkpoint finalized: now flush deferred logs.
             _flush_all_logs()
+
+            def _replay_post_finalize_sigint(prior_exc: BaseException | None) -> None:
+                nonlocal post_finalize_sigint_state
+                pending = post_finalize_sigint_state
+                post_finalize_sigint_state = None
+                if pending is None:
+                    return
+                try:
+                    pending.replay_deferred()
+                except BaseException as late_sig_exc:
+                    if prior_exc is not None:
+                        attach_exception_note(
+                            late_sig_exc,
+                            f"Follow-up SIGINT interrupted after prior failure: {prior_exc}",
+                        )
+                    attach_exception_note(
+                        late_sig_exc,
+                        f"Measurement data saved to {store.run_dir} with confirmed safe shutdown",
+                    )
+                    _attach_teardown_evidence(
+                        late_sig_exc,
+                        run_dir=store.run_dir,
+                        shutdown_report=shutdown_report,
+                        close_errors=close_errors,
+                    )
+                    raise
 
             disconnect_status_phrase = (
                 "electrical disconnect completed"
@@ -1955,6 +2019,7 @@ class SweepEngine:
                 else "electrical disconnect was NOT verified"
             )
             if primary_exc is not None:
+                _replay_post_finalize_sigint(primary_exc)
                 if teardown_interrupted:
                     attach_exception_note(
                         primary_exc,
@@ -2044,6 +2109,7 @@ class SweepEngine:
 
             if teardown_interrupted:
                 if replayed_sig_done:
+                    _replay_post_finalize_sigint(replayed_sig_exc)
                     if replayed_sig_exc is not None:
                         attach_exception_note(
                             replayed_sig_exc,

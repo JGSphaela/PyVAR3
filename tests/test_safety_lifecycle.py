@@ -10154,3 +10154,651 @@ _assert_hub_clean()
     assert proc.returncode == 0, (
         f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
     )
+
+
+def test_post_rename_completed_interrupt_and_dir_fsync_error_preserve_completed_consistently(
+    tmp_path, monkeypatch
+):
+    """Post-rename COMPLETED SIGINT or dir-fsync OSError preserves COMPLETED consistently."""
+    import pyvar3.storage.run_store as run_store_mod
+
+    plan = ExperimentPlan(
+        name="post_rename_commit_consistency",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    orig_replace = os.replace
+
+    for inject_follow_up in (False, True):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tag = f"MOCK::POST_RENAME_{int(inject_follow_up)}"
+        backend = E5270BBackend(
+            tag,
+            safety_latch=SafetyLatch(tag, state_dir=tmp_path / f"latch_{int(inject_follow_up)}"),
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        state = {"renamed": False, "downgrades": 0}
+
+        def _sigint_after_rename(src, dst, _s=state, _fail=inject_follow_up):
+            if Path(dst).name == "status.json":
+                try:
+                    payload = Path(src).read_text(encoding="utf-8")
+                except OSError:
+                    payload = ""
+                if _s["renamed"]:
+                    _s["downgrades"] += 1
+                    if _fail:
+                        raise OSError("transient follow-up replace failure")
+                if '"COMPLETED"' in payload and not _s["renamed"]:
+                    res = orig_replace(src, dst)
+                    _s["renamed"] = True
+                    signal.raise_signal(signal.SIGINT)
+                    return res
+            return orig_replace(src, dst)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", _sigint_after_rename)
+            prev_h = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with pytest.raises(KeyboardInterrupt) as exc_info:
+                    SweepEngine(backend).run(plan, tmp_path / f"runs_{int(inject_follow_up)}")
+            finally:
+                signal.signal(signal.SIGINT, prev_h)
+
+        assert state == {"renamed": True, "downgrades": 0}, state
+        exc = exc_info.value
+        assert getattr(exc, "post_commit_interrupt", False) is True
+        assert getattr(exc, "final_state", None) == "COMPLETED"
+        run_dir = getattr(exc, "run_dir", None)
+        assert run_dir is not None
+        sd_rep = getattr(exc, "shutdown_report", None)
+        assert sd_rep is not None and sd_rep.confirmed_safe is True
+        notes = getattr(exc, "__notes__", [])
+        assert any("already committed as COMPLETED" in n for n in notes), notes
+        rec = RunStore.recover(run_dir)
+        assert rec.status["state"] == "COMPLETED", rec.status
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert len(rec.dataframe) == 9
+        assert cli_main(["recover", str(run_dir)]) == 0
+
+    # Post-rename directory fsync OSError also preserves COMPLETED while raising StorageError.
+    emu_fs = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_fs = E5270BBackend(
+        "MOCK::POST_RENAME_FSYNC",
+        safety_latch=SafetyLatch("MOCK::POST_RENAME_FSYNC", state_dir=tmp_path / "latch_fsync"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_fs),
+    )
+    orig_fsync_dir = run_store_mod._fsync_directory
+    fsync_state = {"failed": False}
+
+    def _fail_post_completed_dir_fsync(directory):
+        status_p = Path(directory) / "status.json"
+        if not fsync_state["failed"] and status_p.is_file():
+            try:
+                if json.loads(status_p.read_text(encoding="utf-8")).get("state") == "COMPLETED":
+                    fsync_state["failed"] = True
+                    raise OSError(errno.EIO, "post-rename dir fsync failed")
+            except ValueError:
+                pass
+        return orig_fsync_dir(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(run_store_mod, "_fsync_directory", _fail_post_completed_dir_fsync)
+        with pytest.raises(StorageError, match="post-rename dir fsync failed") as exc_fs:
+            SweepEngine(backend_fs).run(plan, tmp_path / "runs_fsync")
+
+    assert fsync_state["failed"] is True
+    fs_err = exc_fs.value
+    assert getattr(fs_err, "post_commit_durability_error", False) is True
+    assert getattr(fs_err, "final_state", None) == "COMPLETED"
+    run_dir_fs = getattr(fs_err, "run_dir", None)
+    assert run_dir_fs is not None
+    sd_fs = getattr(fs_err, "shutdown_report", None)
+    assert sd_fs is not None and sd_fs.confirmed_safe is True
+    notes_fs = getattr(fs_err, "__notes__", [])
+    assert any("atomically renamed on disk" in n for n in notes_fs), notes_fs
+    rec_fs = RunStore.recover(run_dir_fs)
+    assert rec_fs.status["state"] == "COMPLETED", rec_fs.status
+    assert rec_fs.status_valid is True
+    assert rec_fs.shutdown_verified is True
+    assert len(rec_fs.dataframe) == 9
+
+
+def test_second_sigint_during_corrective_failed_write_is_replayed_after_failed_checkpoint(
+    tmp_path, monkeypatch
+):
+    """2nd SIGINT during corrective FAILED write is replayed (never dropped or overwriting #1)."""
+    plan = ExperimentPlan(
+        name="second_sigint_corrective_failed",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    orig_replace = os.replace
+
+    # (a) With & without observer: handler #1 installs handler #2 & raises KI("first");
+    # handler #2 sees 2nd SIGINT on FAILED replace & returns normally -> KI("first") preserved.
+    for with_obs in (False, True):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tag = f"MOCK::REPLAY2_{int(with_obs)}"
+        backend = E5270BBackend(
+            tag,
+            safety_latch=SafetyLatch(tag, state_dir=tmp_path / f"latch_a_{int(with_obs)}"),
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        h2_calls: list[int] = []
+        fired = {"sig1": False, "sig2": False}
+
+        def _handler_2(signum, _frame, _calls=h2_calls):
+            _calls.append(signum)
+
+        def _handler_1(signum, _frame, _h2=_handler_2):
+            del signum
+            signal.signal(signal.SIGINT, _h2)
+            raise KeyboardInterrupt("first handler interrupt")
+
+        def _replace_2sig(src, dst, _f=fired):
+            if Path(dst).name == "status.json":
+                try:
+                    payload = Path(src).read_text(encoding="utf-8")
+                except OSError:
+                    payload = ""
+                if '"COMPLETED"' in payload and not _f["sig1"]:
+                    _f["sig1"] = True
+                    signal.raise_signal(signal.SIGINT)
+                if '"FAILED"' in payload and _f["sig1"] and not _f["sig2"]:
+                    _f["sig2"] = True
+                    signal.raise_signal(signal.SIGINT)
+            return orig_replace(src, dst)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", _replace_2sig)
+            prev_h = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _handler_1)
+            try:
+                with pytest.raises(KeyboardInterrupt, match="first handler interrupt") as exc_i:
+                    if with_obs:
+                        SweepEngine(backend).run(
+                            plan,
+                            tmp_path / f"runs_a_{int(with_obs)}",
+                            on_chunk=lambda _c: None,
+                        )
+                    else:
+                        SweepEngine(backend).run(plan, tmp_path / f"runs_a_{int(with_obs)}")
+            finally:
+                signal.signal(signal.SIGINT, prev_h)
+
+        assert fired == {"sig1": True, "sig2": True}, fired
+        assert h2_calls == [signal.SIGINT], h2_calls
+        run_dir = getattr(exc_i.value, "run_dir", None)
+        assert run_dir is not None
+        rec = RunStore.recover(run_dir)
+        assert rec.status["state"] == "FAILED", rec.status
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert len(rec.dataframe) == 9
+
+    # (b) Subprocess with handler #2 calling os._exit(130) after FAILED checkpoint commits.
+    for case in ("no_obs", "on_chunk"):
+        run_root = tmp_path / f"runs_b_{case}"
+        latch_dir = tmp_path / f"latch_b_{case}"
+        trace_path = tmp_path / f"trace_b_{case}.txt"
+        child_script = f"""
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+run_root = Path({str(run_root)!r})
+latch_dir = Path({str(latch_dir)!r})
+trace_path = Path({str(trace_path)!r})
+case = {case!r}
+
+def _log(msg):
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(msg + "\\n")
+        fh.flush()
+
+def _handler_2(signum, _frame):
+    del signum
+    dirs = sorted(p for p in run_root.iterdir() if p.is_dir())
+    obs = json.loads((dirs[0] / "status.json").read_text(encoding="utf-8")).get("state", "NONE")
+    _log(f"SECOND_HANDLER_EXIT:{{obs}}")
+    os._exit(130)
+
+def _handler_1(signum, _frame):
+    del signum
+    _log("FIRST_HANDLER_RAISE")
+    signal.signal(signal.SIGINT, _handler_2)
+    raise KeyboardInterrupt("first custom raise")
+
+signal.signal(signal.SIGINT, _handler_1)
+plan = ExperimentPlan(
+    name=f"exit2_{{case}}",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+backend = E5270BBackend(
+    f"MOCK::EXIT2_{{case.upper()}}",
+    safety_latch=SafetyLatch(f"MOCK::EXIT2_{{case.upper()}}", state_dir=latch_dir),
+    transport_factory=lambda _r, _t: MockVisaTransport(emu),
+)
+orig_replace = os.replace
+fired = {{"sig1": False, "sig2": False}}
+
+def _replace(src, dst):
+    if Path(dst).name == "status.json":
+        try:
+            payload = Path(src).read_text(encoding="utf-8")
+        except OSError:
+            payload = ""
+        if '"COMPLETED"' in payload and not fired["sig1"]:
+            fired["sig1"] = True
+            signal.raise_signal(signal.SIGINT)
+        if '"FAILED"' in payload and fired["sig1"] and not fired["sig2"]:
+            fired["sig2"] = True
+            signal.raise_signal(signal.SIGINT)
+    return orig_replace(src, dst)
+
+os.replace = _replace
+if case == "on_chunk":
+    SweepEngine(backend).run(plan, run_root, on_chunk=lambda _c: None)
+else:
+    SweepEngine(backend).run(plan, run_root)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+            check=False,
+        )
+        assert proc.returncode == 130, (
+            f"case={case} rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        )
+        lines = trace_path.read_text(encoding="utf-8").splitlines()
+        assert lines == ["FIRST_HANDLER_RAISE", "SECOND_HANDLER_EXIT:FAILED"], lines
+        dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(dirs) == 1
+        rec = RunStore.recover(dirs[0])
+        assert rec.status["state"] == "FAILED", rec.status
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert len(rec.dataframe) == 9
+
+
+def test_sigint_during_hub_pipe_and_wakeup_fd_acquisition_preserves_preexisting_fd():
+    """SIGINT during pipe/socketpair or set_wakeup_fd acquisition restores prior wakeup fd."""
+    child_code = """
+import errno
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+pre_r_fd = None
+pre_w_fd = None
+pre_r_sock = None
+pre_w_sock = None
+if os.name == "nt":
+    pre_r_sock, pre_w_sock = socket.socketpair()
+    pre_w_sock.setblocking(False)
+    pre_w = pre_w_sock.fileno()
+else:
+    pre_r_fd, pre_w_fd = os.pipe()
+    os.set_blocking(pre_w_fd, False)
+    pre_w = pre_w_fd
+
+try:
+    signal.set_wakeup_fd(pre_w, warn_on_full_buffer=False)
+
+    def _assert_clean_and_preexisting():
+        cur_w = signal.set_wakeup_fd(pre_w, warn_on_full_buffer=False)
+        assert cur_w == pre_w, (cur_w, pre_w)
+        if os.name == "nt":
+            assert pre_w_sock.fileno() == pre_w
+        else:
+            assert os.fstat(pre_w) is not None
+        assert not any(
+            t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+            for t in threading.enumerate()
+        )
+        assert _SIGINT_WAKEUP_HUB._refcount == 0
+        assert _SIGINT_WAKEUP_HUB._subscribers == []
+        assert _SIGINT_WAKEUP_HUB._thread is None
+        assert _SIGINT_WAKEUP_HUB._c_wakeup_live is False
+        assert _SIGINT_WAKEUP_HUB._r_fd is None
+        assert _SIGINT_WAKEUP_HUB._w_fd is None
+        assert _SIGINT_WAKEUP_HUB._r_sock is None
+        assert _SIGINT_WAKEUP_HUB._w_sock is None
+
+    # (a) Interrupt right after os.pipe() / socket.socketpair() before hub records descriptors.
+    if os.name == "nt":
+        orig_pair = socket.socketpair
+        created_socks = []
+        fired_a = {"done": False}
+
+        def _pair_and_sigint():
+            rs, ws = orig_pair()
+            created_socks.extend((rs, ws))
+            if not fired_a["done"]:
+                fired_a["done"] = True
+                _deliver_sigint()
+            return rs, ws
+
+        socket.socketpair = _pair_and_sigint
+        try:
+            try:
+                SigintCancellationBridge(CancellationToken(), stream=sys.stderr).__enter__()
+                raise AssertionError("Expected KeyboardInterrupt after socketpair")
+            except KeyboardInterrupt:
+                pass
+        finally:
+            socket.socketpair = orig_pair
+        assert fired_a["done"] is True
+        assert all(s.fileno() == -1 for s in created_socks), created_socks
+    else:
+        orig_pipe = os.pipe
+        created_fds = []
+        fired_a = {"done": False}
+
+        def _pipe_and_sigint():
+            rf, wf = orig_pipe()
+            created_fds.extend((rf, wf))
+            if not fired_a["done"]:
+                fired_a["done"] = True
+                _deliver_sigint()
+            return rf, wf
+
+        os.pipe = _pipe_and_sigint
+        try:
+            try:
+                SigintCancellationBridge(CancellationToken(), stream=sys.stderr).__enter__()
+                raise AssertionError("Expected KeyboardInterrupt after os.pipe")
+            except KeyboardInterrupt:
+                pass
+        finally:
+            os.pipe = orig_pipe
+        assert fired_a["done"] is True
+        for fd in created_fds:
+            try:
+                os.fstat(fd)
+                raise AssertionError(f"Leaked fd {fd}")
+            except OSError as exc:
+                assert exc.errno == errno.EBADF, exc
+
+    _assert_clean_and_preexisting()
+
+    # (b) Interrupt right after signal.set_wakeup_fd() returns before _c_wakeup_live is set.
+    orig_set_wakeup = signal.set_wakeup_fd
+    fired_b = {"done": False}
+
+    def _wakeup_and_sigint(fd, *args, **kwargs):
+        prev = orig_set_wakeup(fd, *args, **kwargs)
+        if fd not in (-1, pre_w) and not fired_b["done"]:
+            fired_b["done"] = True
+            _deliver_sigint()
+        return prev
+
+    signal.set_wakeup_fd = _wakeup_and_sigint
+    try:
+        try:
+            SigintCancellationBridge(CancellationToken(), stream=sys.stderr).__enter__()
+            raise AssertionError("Expected KeyboardInterrupt after set_wakeup_fd")
+        except KeyboardInterrupt:
+            pass
+    finally:
+        signal.set_wakeup_fd = orig_set_wakeup
+
+    assert fired_b["done"] is True
+    _assert_clean_and_preexisting()
+
+    # (c) Fresh bridge uses STOP_AFTER_CURVE on 1st real SIGINT and restores pre_w on exit.
+    tok = CancellationToken()
+    with SigintCancellationBridge(tok, stream=sys.stderr):
+        _deliver_sigint()
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and tok.mode == CancelMode.NONE:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        assert tok.mode == CancelMode.STOP_AFTER_CURVE, tok.mode
+        assert tok.is_active_abort is False
+
+        _deliver_sigint()
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and not tok.is_active_abort:
+            time.sleep(0.01)
+        assert tok.mode == CancelMode.ACTIVE_ABORT, tok.mode
+
+    _assert_clean_and_preexisting()
+finally:
+    signal.set_wakeup_fd(-1)
+    for sock in (pre_r_sock, pre_w_sock):
+        if sock is not None:
+            sock.close()
+    for fd in (pre_r_fd, pre_w_fd):
+        if fd is not None:
+            os.close(fd)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+
+def test_worker_guard_and_bridge_registry_interrupt_during_entry_unwind_cleanly():
+    """SIGINT after worker subscribe or bridge token append unwinds cleanly with zero leaks."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+    _is_token_covered_by_bridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._thread is None
+
+# (a) Worker guard interrupted immediately after _subscribe_wakeup_hub() before active=True.
+guard = _WorkerSigintGuard(lambda _r: None, token=CancellationToken())
+orig_sub_hub = guard._subscribe_wakeup_hub
+fired_a = {"done": False}
+
+def _sub_then_sigint():
+    res = orig_sub_hub()
+    if not fired_a["done"]:
+        fired_a["done"] = True
+        _deliver_sigint()
+    return res
+
+guard._subscribe_wakeup_hub = _sub_then_sigint
+prev_h = signal.getsignal(signal.SIGINT)
+signal.signal(signal.SIGINT, signal.default_int_handler)
+try:
+    try:
+        guard.__enter__()
+        raise AssertionError("Expected KeyboardInterrupt after guard subscribe")
+    except KeyboardInterrupt:
+        pass
+finally:
+    guard._subscribe_wakeup_hub = orig_sub_hub
+    signal.signal(signal.SIGINT, prev_h)
+
+assert fired_a["done"] is True
+assert guard.active is False
+assert guard._sub_id is None
+_assert_clean()
+
+# (b) Bridge interrupted right after _ACTIVE_BRIDGE_TOKENS.append() before signal.signal().
+tok = CancellationToken()
+bridge = SigintCancellationBridge(tok, stream=sys.stderr)
+orig_signal = signal.signal
+fired_b = {"done": False}
+
+def _signal_with_interrupt(signum, handler):
+    if (
+        signum == signal.SIGINT
+        and getattr(handler, "_pyvar3_sigint_bridge", False)
+        and not fired_b["done"]
+    ):
+        fired_b["done"] = True
+        _deliver_sigint()
+    return orig_signal(signum, handler)
+
+signal.signal = _signal_with_interrupt
+try:
+    try:
+        bridge.__enter__()
+        raise AssertionError("Expected KeyboardInterrupt after token append")
+    except KeyboardInterrupt:
+        pass
+finally:
+    signal.signal = orig_signal
+
+assert fired_b["done"] is True
+assert tok.mode == CancelMode.NONE, tok.mode
+assert bridge._token_registered is False
+assert _is_token_covered_by_bridge(tok) is False
+assert bridge._sub_id is None
+_assert_clean()
+
+# (c) Retrying a fresh bridge with the SAME token must NOT delegate to a nonexistent bridge.
+with SigintCancellationBridge(tok, stream=sys.stderr):
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert tok.mode == CancelMode.STOP_AFTER_CURVE, tok.mode
+    assert tok.is_active_abort is False
+
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and not tok.is_active_abort:
+        time.sleep(0.01)
+    assert tok.mode == CancelMode.ACTIVE_ABORT, tok.mode
+
+_assert_clean()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )

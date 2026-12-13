@@ -8755,3 +8755,332 @@ def test_transient_pre_observer_finalizing_failure_still_writes_post_close_faile
     assert "transient status.json replace failure" in (rec.status.get("error") or "")
     assert rec.status["shutdown_report"]["confirmed_safe"] is True
     assert len(rec.dataframe) == 9
+
+
+def test_sigint_bridge_covers_own_token_two_stage_and_aborts_nested_different_token(tmp_path):
+    """Bridge retains two-stage behavior for own token while aborting uncovered nested token."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    CancelMode,
+    CancellationToken,
+    SafetyLatch,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+base_dir = Path(sys.argv[1])
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+# Part A: covered single token under SigintCancellationBridge stops after curve on 1st SIGINT.
+plan_covered = ExperimentPlan(
+    name="bridge_covered",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+    ),
+    outer_axes=(
+        OuterVoltageAxis(
+            role="Return", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+    ),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+        max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu_a = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.06,
+)
+tr_a = MockVisaTransport(emu_a)
+cmds_a = []
+orig_w_a = tr_a.write
+def _w_a(cmd):
+    cmds_a.append(cmd.strip().upper())
+    orig_w_a(cmd)
+tr_a.write = _w_a  # type: ignore[method-assign]
+backend_a = E5270BBackend(
+    "MOCK::BRIDGE_COVERED",
+    safety_latch=SafetyLatch("MOCK::BRIDGE_COVERED", state_dir=base_dir / "latch_a"),
+    transport_factory=lambda _r, _t: tr_a,
+)
+tok_a = CancellationToken()
+fired_a = {"done": False}
+def _cb_a():
+    if not fired_a["done"]:
+        fired_a["done"] = True
+        def _send():
+            time.sleep(0.05)
+            _deliver_sigint()
+        threading.Thread(target=_send, daemon=True).start()
+
+with SigintCancellationBridge(tok_a, stream=sys.stderr):
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend_a),
+            plan_covered,
+            base_dir / "runs_a",
+            cancel_token=tok_a,
+            on_xe_in_flight=_cb_a,
+        )
+        raise AssertionError("Expected MeasurementAbortedError for covered STOP_AFTER_CURVE")
+    except MeasurementAbortedError as exc_a:
+        assert exc_a.mode == CancelMode.STOP_AFTER_CURVE.value, exc_a.mode
+
+assert "AB" not in cmds_a, cmds_a
+(base_dir / "cmds_a.txt").write_text("\\n".join(cmds_a), encoding="utf-8")
+
+# Part B: outer bridge(tok_outer) + nested inner SweepCallbackQueue(tok_inner).
+def _make_1d_plan(name):
+    return ExperimentPlan(
+        name=name,
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+emu_outer = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.10,
+)
+tr_outer = MockVisaTransport(emu_outer)
+cmds_outer = []
+orig_w_outer = tr_outer.write
+def _w_outer(cmd):
+    cmds_outer.append(cmd.strip().upper())
+    orig_w_outer(cmd)
+tr_outer.write = _w_outer  # type: ignore[method-assign]
+backend_outer = E5270BBackend(
+    "MOCK::BRIDGE_OUTER",
+    safety_latch=SafetyLatch("MOCK::BRIDGE_OUTER", state_dir=base_dir / "latch_outer"),
+    transport_factory=lambda _r, _t: tr_outer,
+)
+
+emu_inner = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.10,
+)
+tr_inner = MockVisaTransport(emu_inner)
+cmds_inner = []
+orig_w_inner = tr_inner.write
+def _w_inner(cmd):
+    cmds_inner.append(cmd.strip().upper())
+    orig_w_inner(cmd)
+tr_inner.write = _w_inner  # type: ignore[method-assign]
+backend_inner = E5270BBackend(
+    "MOCK::BRIDGE_INNER",
+    safety_latch=SafetyLatch("MOCK::BRIDGE_INNER", state_dir=base_dir / "latch_inner"),
+    transport_factory=lambda _r, _t: tr_inner,
+)
+
+tok_outer = CancellationToken()
+tok_inner = CancellationToken()
+outer_mode_after_first = []
+
+def _inner_cb():
+    def _send_first():
+        time.sleep(0.08)
+        _deliver_sigint()
+    threading.Thread(target=_send_first, daemon=True).start()
+    time.sleep(0.45)
+
+def _outer_cb():
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend_inner),
+            _make_1d_plan("nested_inner"),
+            base_dir / "runs_inner",
+            cancel_token=tok_inner,
+            on_xe_in_flight=_inner_cb,
+        )
+        raise AssertionError("Expected MeasurementAbortedError from uncovered inner sweep")
+    except MeasurementAbortedError as exc_in:
+        assert exc_in.mode == CancelMode.ACTIVE_ABORT.value, exc_in.mode
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok_outer.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    outer_mode_after_first.append(tok_outer.mode.value)
+    assert tok_outer.mode == CancelMode.STOP_AFTER_CURVE, tok_outer.mode
+    _deliver_sigint()
+
+with SigintCancellationBridge(tok_outer, stream=sys.stderr):
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend_outer),
+            _make_1d_plan("nested_outer"),
+            base_dir / "runs_outer",
+            cancel_token=tok_outer,
+            on_xe_in_flight=_outer_cb,
+        )
+        raise AssertionError("Expected MeasurementAbortedError from outer sweep")
+    except MeasurementAbortedError as exc_out:
+        assert exc_out.mode == CancelMode.ACTIVE_ABORT.value, exc_out.mode
+
+assert outer_mode_after_first == [CancelMode.STOP_AFTER_CURVE.value]
+assert "AB" in cmds_inner, cmds_inner
+assert "AB" in cmds_outer, cmds_outer
+"""
+    case_dir = tmp_path / "bridge_nested"
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code, str(case_dir)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+    assert SafetyLatch("MOCK::BRIDGE_COVERED", state_dir=case_dir / "latch_a").snapshot().state == (
+        SafetyState.SAFE
+    )
+    rec_a = RunStore.recover(next((case_dir / "runs_a").iterdir()))
+    assert rec_a.status_valid is True
+    assert rec_a.shutdown_verified is True
+    assert rec_a.status["state"] == "ABORTED"
+    assert rec_a.status["error"] == "Aborted (STOP_AFTER_CURVE)"
+    assert len(rec_a.dataframe) == 5
+
+    for tag, latch_name, runs_name in (
+        ("outer", "MOCK::BRIDGE_OUTER", "runs_outer"),
+        ("inner", "MOCK::BRIDGE_INNER", "runs_inner"),
+    ):
+        assert SafetyLatch(latch_name, state_dir=case_dir / f"latch_{tag}").snapshot().state == (
+            SafetyState.SAFE
+        )
+        rec = RunStore.recover(next((case_dir / runs_name).iterdir()))
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert rec.status["state"] == "ABORTED"
+        assert rec.status["error"] == "Aborted (ACTIVE_ABORT)"
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        assert len(rec.dataframe) < 11
+
+
+def test_transient_post_close_finalizing_failure_with_in_flight_hook_only_still_finalizes_failed(
+    tmp_path, monkeypatch
+):
+    """Post-close provisional FINALIZING write failure still executes terminal FAILED write."""
+    plan = ExperimentPlan(
+        name="transient_post_close_fin",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.04,
+    )
+    run_root = tmp_path / "runs"
+    backend = E5270BBackend(
+        "MOCK::TRANSIENT_HOOK_FIN",
+        safety_latch=SafetyLatch("MOCK::TRANSIENT_HOOK_FIN", state_dir=tmp_path / "latch"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+
+    orig_replace = os.replace
+    failed_once = {"done": False}
+    hook_released = {"ok": False}
+
+    def _fail_once_on_post_close_finalizing(src, dst):
+        dst_path = Path(dst)
+        if dst_path.name == "status.json" and not failed_once["done"]:
+            try:
+                payload = Path(src).read_text(encoding="utf-8")
+            except OSError:
+                payload = ""
+            if '"FINALIZING"' in payload:
+                failed_once["done"] = True
+                raise OSError("transient post-close status.json replace failure")
+        return orig_replace(src, dst)
+
+    def _slow_in_flight_hook():
+        time.sleep(0.25)
+        hook_released["ok"] = True
+
+    monkeypatch.setattr(os, "replace", _fail_once_on_post_close_finalizing)
+
+    with pytest.raises(
+        StorageError, match="transient post-close status.json replace failure"
+    ) as exc_info:
+        SweepEngine(backend).run(plan, run_root, on_xe_in_flight=_slow_in_flight_hook)
+
+    assert failed_once["done"] is True
+    assert hook_released["ok"] is True
+    assert backend.session.is_open is False
+    assert backend.safety_latch.snapshot().state == SafetyState.SAFE
+
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    sd_rep = getattr(exc_info.value, "shutdown_report", None)
+    assert sd_rep is not None and sd_rep.confirmed_safe is True
+
+    rec = RunStore.recover(run_dir)
+    assert rec.status_valid is True
+    assert rec.shutdown_verified is True
+    assert rec.status["state"] == "FAILED"
+    assert "transient post-close status.json replace failure" in (rec.status.get("error") or "")
+    assert rec.status["shutdown_report"]["confirmed_safe"] is True
+    assert len(rec.dataframe) == 9

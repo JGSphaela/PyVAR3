@@ -540,18 +540,33 @@ class _SigintWakeupHub:
 
 
 _SIGINT_WAKEUP_HUB = _SigintWakeupHub()
+_ACTIVE_BRIDGE_TOKENS_LOCK = threading.Lock()
+_ACTIVE_BRIDGE_TOKENS: list[CancellationToken] = []
+
+
+def _is_token_covered_by_bridge(token: CancellationToken | None) -> bool:
+    if token is None:
+        return False
+    with _ACTIVE_BRIDGE_TOKENS_LOCK:
+        return any(t is token for t in _ACTIVE_BRIDGE_TOKENS)
 
 
 class _WorkerSigintGuard:
     """Continuous C-level wakeup & SIGINT guard for SweepCallbackQueue (supports nesting)."""
 
-    def __init__(self, on_abort: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        on_abort: Callable[[str], None],
+        *,
+        token: CancellationToken | None = None,
+    ) -> None:
         self.active = False
         self.nested = False
         self.wakeup_only = False
         self.received = False
         self.prev_handler: Any = None
         self._on_abort = on_abort
+        self._token = token
         self._abort_disarmed = False
         self._abort_triggered = False
         self._sub_id: int | None = None
@@ -599,6 +614,24 @@ class _WorkerSigintGuard:
         if threading.current_thread() is not threading.main_thread():
             return self
 
+        try:
+            prev_handler = signal.getsignal(signal.SIGINT)
+        except Exception:
+            return self
+
+        if getattr(prev_handler, "_pyvar3_sigint_bridge", False):
+            if _is_token_covered_by_bridge(self._token):
+                return self
+            try:
+                self._sub_id, _fallback = _SIGINT_WAKEUP_HUB.subscribe(self._on_wakeup_sigint)
+            except Exception:
+                self._sub_id = None
+                return self
+            self.active = True
+            self.wakeup_only = True
+            self.prev_handler = prev_handler
+            return self
+
         if _SIGINT_DEFER_DEPTH > 0:
             _SIGINT_DEFER_DEPTH += 1
             self.active = True
@@ -616,15 +649,7 @@ class _WorkerSigintGuard:
                 self._sub_id = None
             return self
 
-        try:
-            prev_handler = signal.getsignal(signal.SIGINT)
-        except Exception:
-            return self
-        if (
-            prev_handler is None
-            or prev_handler == signal.SIG_IGN
-            or getattr(prev_handler, "_pyvar3_sigint_bridge", False)
-        ):
+        if prev_handler is None or prev_handler == signal.SIG_IGN:
             return self
 
         if prev_handler is signal.default_int_handler:
@@ -824,7 +849,17 @@ class SigintCancellationBridge:
 
         _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
         self._prev_handler = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGINT, _on_sigint)
+        with _ACTIVE_BRIDGE_TOKENS_LOCK:
+            _ACTIVE_BRIDGE_TOKENS.append(self._token)
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+        except Exception:
+            with _ACTIVE_BRIDGE_TOKENS_LOCK:
+                for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
+                    if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
+                        del _ACTIVE_BRIDGE_TOKENS[idx]
+                        break
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -841,7 +876,14 @@ class SigintCancellationBridge:
                 except Exception:
                     pass
 
-        _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, before_stop=_restore_handler)
+        try:
+            _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, before_stop=_restore_handler)
+        finally:
+            with _ACTIVE_BRIDGE_TOKENS_LOCK:
+                for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
+                    if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
+                        del _ACTIVE_BRIDGE_TOKENS[idx]
+                        break
         if self._diag_queue is not None:
             self._diag_queue.put_nowait(None)
         if self._listener_queue is not None:

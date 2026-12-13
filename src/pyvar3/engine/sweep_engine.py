@@ -406,7 +406,9 @@ class SweepCallbackQueue:
                     except Exception:
                         pass
 
-            with _WorkerSigintGuard(_abort_worker_nonblocking) as worker_sigint_guard:
+            with _WorkerSigintGuard(
+                _abort_worker_nonblocking, token=token
+            ) as worker_sigint_guard:
                 try:
                     caller_ctx = contextvars.copy_context()
                     run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -914,8 +916,8 @@ class SweepEngine:
             deferred_logs: list[tuple[int, str, tuple[Any, ...]]] = []
             teardown_interrupt: BaseException | None = None
             teardown_sigint_state: _SigintDeferState | None = None
-            pre_observer_checkpoint_failed = False
-            post_close_finalize_failed = False
+            provisional_checkpoint_failed = False
+            terminal_finalize_failed = False
             provisional_checkpoint: tuple[str, str | None, tuple[str, ...]] | None = None
             provisional_final_state = "FAILED"
 
@@ -1034,11 +1036,12 @@ class SweepEngine:
                 non_terminal: bool = False,
                 pre_observer: bool = False,
             ) -> None:
-                nonlocal primary_exc, pre_observer_checkpoint_failed, post_close_finalize_failed
+                nonlocal primary_exc, provisional_checkpoint_failed, terminal_finalize_failed
                 nonlocal provisional_checkpoint, provisional_final_state
-                if shutdown_report is None or post_close_finalize_failed:
+                is_provisional = pre_observer or non_terminal
+                if shutdown_report is None or terminal_finalize_failed:
                     return
-                if pre_observer and pre_observer_checkpoint_failed:
+                if is_provisional and provisional_checkpoint_failed:
                     return
                 ck_key = (
                     ("FINALIZING", None, ck_close_errors)
@@ -1076,10 +1079,10 @@ class SweepEngine:
                             primary_exc,
                             f"RunStore checkpoint finalization also failed: {fin_exc}",
                         )
-                    if pre_observer:
-                        pre_observer_checkpoint_failed = True
+                    if is_provisional:
+                        provisional_checkpoint_failed = True
                     else:
-                        post_close_finalize_failed = True
+                        terminal_finalize_failed = True
 
             def _has_pending_custom_sigint(active_defer: _SigintDeferState | None) -> bool:
                 if teardown_interrupt is not None:
@@ -1855,7 +1858,7 @@ class SweepEngine:
                 req_state = "COMPLETED"
                 err_str = None
 
-            if post_close_finalize_failed:
+            if terminal_finalize_failed:
                 final_state = "FAILED"
             elif provisional_checkpoint == (req_state, err_str, close_errors):
                 final_state = provisional_final_state

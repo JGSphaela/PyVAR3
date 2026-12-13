@@ -1675,23 +1675,23 @@ def test_historical_padded_terminal_role_archive_recovers_cleanly(tmp_path):
     }
     manifest["effective_plan"]["channels"][0]["role"] = " Force "
     manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
-    manifest_p.write_text(manifest_text, encoding="utf-8")
+    manifest_p.write_bytes(manifest_text.encode("utf-8"))
     new_msha = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
 
     csv_p = res.run_dir / "data.csv"
-    csv_bytes = csv_p.read_text(encoding="utf-8").replace("Force", " Force ").encode("utf-8")
+    csv_bytes = csv_p.read_bytes().decode("utf-8").replace("Force", " Force ").encode("utf-8")
     csv_p.write_bytes(csv_bytes)
     new_csha = hashlib.sha256(csv_bytes).hexdigest()
 
     chunks_p = res.run_dir / "chunks.jsonl"
     rec_line = json.loads(chunks_p.read_text(encoding="utf-8").strip())
     rec_line["csv_sha256"] = new_csha
-    chunks_p.write_text(json.dumps(rec_line, ensure_ascii=False) + "\n", encoding="utf-8")
+    chunks_p.write_bytes((json.dumps(rec_line, ensure_ascii=False) + "\n").encode("utf-8"))
 
     status_p = res.run_dir / "status.json"
     st = json.loads(status_p.read_text(encoding="utf-8"))
     st["manifest_sha256"] = new_msha
-    status_p.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+    status_p.write_bytes(json.dumps(st, indent=2, ensure_ascii=False).encode("utf-8"))
 
     rec = RunStore.recover(res.run_dir)
     assert rec.manifest_valid is True
@@ -1703,7 +1703,7 @@ def test_historical_padded_terminal_role_archive_recovers_cleanly(tmp_path):
 
     # Inconsistent role spelling between effective_plan and requested_plan is still rejected.
     manifest["effective_plan"]["channels"][0]["role"] = "Force"
-    manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    manifest_p.write_bytes(json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"))
     rec_bad = RunStore.recover(res.run_dir)
     assert rec_bad.manifest_valid is False
     assert rec_bad.status_valid is False

@@ -10921,11 +10921,13 @@ with SigintCancellationBridge(tok_outer, stream=sys.stderr):
     with SigintCancellationBridge(tok_inner, stream=sys.stderr):
         _deliver_sigint()
     assert tok_inner.mode == CancelMode.STOP_AFTER_CURVE, tok_inner.mode
+    assert tok_outer.mode == CancelMode.STOP_AFTER_CURVE, tok_outer.mode
     _deliver_sigint()
     dl = time.monotonic() + 2.0
-    while time.monotonic() < dl and tok_outer.mode == CancelMode.NONE:
+    while time.monotonic() < dl and not tok_outer.is_active_abort:
         time.sleep(0.01)
-    assert tok_outer.mode == CancelMode.STOP_AFTER_CURVE, tok_outer.mode
+    assert tok_outer.mode == CancelMode.ACTIVE_ABORT, tok_outer.mode
+    assert tok_inner.mode == CancelMode.STOP_AFTER_CURVE, tok_inner.mode
 
 _assert_clean()
 
@@ -10953,6 +10955,10 @@ finally:
     assert cur == kept_fd, (cur, kept_fd)
     if os.name != "nt" and kept_fd is not None:
         os.close(kept_fd)
+    elif kept_fd is not None:
+        import socket
+
+        socket.socket(fileno=kept_fd).close()
     _SIGINT_WAKEUP_HUB._registered_wakeup_fd = None
 
 # (d) Teardown SIGINT during custom-handler _WorkerSigintGuard.__exit__ unwinds cleanly.

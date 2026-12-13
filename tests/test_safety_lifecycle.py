@@ -9084,3 +9084,268 @@ def test_transient_post_close_finalizing_failure_with_in_flight_hook_only_still_
     assert "transient post-close status.json replace failure" in (rec.status.get("error") or "")
     assert rec.status["shutdown_report"]["confirmed_safe"] is True
     assert len(rec.dataframe) == 9
+
+
+def test_connect_sigint_during_latch_binding_unwinds_new_session_without_closing_existing_owner(
+    tmp_path, monkeypatch
+):
+    """BaseException during latch bind closes new session; duplicate connect leaves owner open."""
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch_dir = tmp_path / "latch"
+    backend = E5270BBackend(
+        "MOCK::CONN_SIGINT_BIND",
+        safety_latch=SafetyLatch("MOCK::CONN_SIGINT_BIND", state_dir=latch_dir),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+
+    def _sigint_during_bind(_res, *, aliases=()):
+        del aliases
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(backend.safety_latch, "bind_canonical_resource", _sigint_during_bind)
+    with pytest.raises(KeyboardInterrupt):
+        backend.connect()
+    assert backend.session.is_open is False
+
+    # Newly unwound session must allow a subsequent fresh backend to connect cleanly.
+    backend_next = E5270BBackend(
+        "MOCK::CONN_SIGINT_BIND",
+        safety_latch=SafetyLatch("MOCK::CONN_SIGINT_BIND", state_dir=latch_dir),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend_next.connect()
+    assert backend_next.session.is_open is True
+    backend_next.close()
+    assert backend_next.session.is_open is False
+
+    # Rejected duplicate connect() on an already-open session must leave the existing owner open.
+    backend_dup = E5270BBackend(
+        "MOCK::CONN_DUP_OPEN",
+        safety_latch=SafetyLatch("MOCK::CONN_DUP_OPEN", state_dir=latch_dir),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend_dup.connect()
+    try:
+        assert backend_dup.session.is_open is True
+        with pytest.raises(ResourceBusyError):
+            backend_dup.connect()
+        assert backend_dup.session.is_open is True
+    finally:
+        backend_dup.close()
+
+
+def test_sigint_before_final_completed_write_finalizes_failed_with_evidence_and_logging_handler(
+    tmp_path, monkeypatch
+):
+    """SIGINT during final COMPLETED replace writes terminal FAILED for default_int, keeps log."""
+    plan = ExperimentPlan(
+        name="final_write_sigint",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    orig_replace = os.replace
+
+    for case in ("on_chunk", "on_xe_in_flight"):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.04,
+        )
+        tag = f"MOCK::FIN_SIGINT_{case.upper()}"
+        backend = E5270BBackend(
+            tag,
+            safety_latch=SafetyLatch(tag, state_dir=tmp_path / f"latch_{case}"),
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        fired = {"done": False}
+
+        def _sigint_on_completed(src, dst, _fired=fired):
+            if Path(dst).name == "status.json" and not _fired["done"]:
+                try:
+                    payload = Path(src).read_text(encoding="utf-8")
+                except OSError:
+                    payload = ""
+                if '"COMPLETED"' in payload:
+                    _fired["done"] = True
+                    signal.raise_signal(signal.SIGINT)
+            return orig_replace(src, dst)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", _sigint_on_completed)
+            prev_h = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with pytest.raises(KeyboardInterrupt) as exc_info:
+                    if case == "on_chunk":
+                        SweepEngine(backend).run(
+                            plan, tmp_path / f"runs_{case}", on_chunk=lambda _c: None
+                        )
+                    else:
+                        SweepEngine(backend).run(
+                            plan,
+                            tmp_path / f"runs_{case}",
+                            on_xe_in_flight=lambda: time.sleep(0.2),
+                        )
+            finally:
+                signal.signal(signal.SIGINT, prev_h)
+
+        assert fired["done"] is True
+        assert backend.session.is_open is False
+        assert backend.safety_latch.snapshot().state == SafetyState.SAFE
+        run_dir = getattr(exc_info.value, "run_dir", None)
+        assert run_dir is not None, case
+        sd_rep = getattr(exc_info.value, "shutdown_report", None)
+        assert sd_rep is not None and sd_rep.confirmed_safe is True, case
+        rec = RunStore.recover(run_dir)
+        assert rec.status_valid is True, case
+        assert rec.shutdown_verified is True, case
+        assert rec.status["state"] == "FAILED", case
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True, case
+        assert len(rec.dataframe) == 9, case
+
+    # Preserve logging-only non-raising custom handler semantics -> COMPLETED retained.
+    emu_log = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_log = E5270BBackend(
+        "MOCK::FIN_SIGINT_LOGGING",
+        safety_latch=SafetyLatch("MOCK::FIN_SIGINT_LOGGING", state_dir=tmp_path / "latch_log"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_log),
+    )
+    fired_log = {"done": False}
+    handler_calls: list[int] = []
+
+    def _sigint_on_completed_log(src, dst):
+        if Path(dst).name == "status.json" and not fired_log["done"]:
+            try:
+                payload = Path(src).read_text(encoding="utf-8")
+            except OSError:
+                payload = ""
+            if '"COMPLETED"' in payload:
+                fired_log["done"] = True
+                signal.raise_signal(signal.SIGINT)
+        return orig_replace(src, dst)
+
+    def _log_handler(signum, _frame):
+        handler_calls.append(signum)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _sigint_on_completed_log)
+        prev_h = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _log_handler)
+        try:
+            res_log = SweepEngine(backend_log).run(
+                plan, tmp_path / "runs_log", on_chunk=lambda _c: None
+            )
+        finally:
+            signal.signal(signal.SIGINT, prev_h)
+
+    assert fired_log["done"] is True
+    assert handler_calls == [signal.SIGINT]
+    assert res_log.final_state == "COMPLETED"
+    rec_log = RunStore.recover(res_log.run_dir)
+    assert rec_log.status_valid is True
+    assert rec_log.shutdown_verified is True
+    assert rec_log.status["state"] == "COMPLETED"
+    assert len(rec_log.dataframe) == 9
+
+
+def test_sigint_bridge_rejects_non_main_thread_cleanly_and_deduplicates_nested_same_token(tmp_path):
+    """Non-main-thread bridge errors unwind cleanly; overlapping same-token bridges do not 2x."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+
+from pyvar3.instruments.safety import (
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+# (a) Non-main-thread entry raises ValueError without leaking hub subscription or threads.
+tok = CancellationToken()
+bg_errors = []
+
+def _bg_try():
+    bridge = SigintCancellationBridge(tok, stream=sys.stderr)
+    try:
+        bridge.__enter__()
+    except BaseException as exc:
+        bg_errors.append(type(exc).__name__)
+    else:
+        bridge.__exit__(None, None, None)
+
+th = threading.Thread(target=_bg_try, daemon=True)
+th.start()
+th.join(timeout=5.0)
+assert bg_errors == ["ValueError"], bg_errors
+
+with SigintCancellationBridge(tok, stream=sys.stderr):
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    time.sleep(0.05)
+    assert tok.mode == CancelMode.STOP_AFTER_CURVE, tok.mode
+    assert tok.is_active_abort is False
+
+# (b) Nested bridges for the same token deduplicate 1st SIGINT and preserve 2nd escalation.
+tok2 = CancellationToken()
+with SigintCancellationBridge(tok2, stream=sys.stderr) as b_outer:
+    try:
+        b_outer.__enter__()
+        raise AssertionError("Expected RuntimeError on same-instance re-entry")
+    except RuntimeError:
+        pass
+    with SigintCancellationBridge(tok2, stream=sys.stderr):
+        _deliver_sigint()
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and tok2.mode == CancelMode.NONE:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        assert tok2.mode == CancelMode.STOP_AFTER_CURVE, tok2.mode
+        assert tok2.is_active_abort is False
+    # After inner bridge exits, outer bridge still escalates 2nd SIGINT -> ACTIVE_ABORT.
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and not tok2.is_active_abort:
+        time.sleep(0.01)
+    assert tok2.mode == CancelMode.ACTIVE_ABORT, tok2.mode
+"""
+    del tmp_path
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )

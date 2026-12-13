@@ -297,8 +297,26 @@ class SMUInstrumentBackend(ABC):
                 self.session.normalized_resource,
                 aliases=self.session.aliases,
             )
-        except Exception:
-            self.session.close()
+        except BaseException as exc:
+            try:
+                with _defer_sigint_during_shutdown() as close_sigint:
+                    close_errs = self.session.close()
+                if close_errs:
+                    attach_exception_note(
+                        exc,
+                        "VISA session release failed while unwinding connect(): "
+                        + "; ".join(close_errs),
+                    )
+                if close_sigint.received and not isinstance(exc, KeyboardInterrupt):
+                    attach_exception_note(
+                        exc,
+                        "SIGINT received while unwinding connect() session cleanup",
+                    )
+            except BaseException as close_exc:
+                attach_exception_note(
+                    exc,
+                    f"Session cleanup raised while unwinding connect(): {close_exc}",
+                )
             raise
         self._session_unconfirmed_shutdown = None
         self._last_shutdown_interrupted = None

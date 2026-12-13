@@ -762,6 +762,8 @@ class SigintCancellationBridge:
         self._stream = sys.stderr if stream is None else stream
         self._sub_id: int | None = None
         self._prev_handler: Any = None
+        self._delegated_to_outer = False
+        self._token_registered = False
         self._diag_queue: queue.Queue[str | None] | None = None
         self._diag_thread: threading.Thread | None = None
         self._listener_queue: queue.Queue[tuple[Callable[[], None], ...] | None] | None = None
@@ -817,53 +819,7 @@ class SigintCancellationBridge:
         else:
             self._token._transition_active_abort("Second SIGINT")
 
-    def __enter__(self) -> SigintCancellationBridge:
-        diag_q: queue.Queue[str | None] = queue.Queue()
-        listener_q: queue.Queue[tuple[Callable[[], None], ...] | None] = queue.Queue()
-        self._diag_queue = diag_q
-        self._listener_queue = listener_q
-        self._diag_thread = threading.Thread(
-            target=self._diag_worker_loop,
-            args=(diag_q,),
-            name="pyvar3-sigint-stderr",
-            daemon=True,
-        )
-        self._listener_thread = threading.Thread(
-            target=self._listener_worker_loop,
-            args=(listener_q,),
-            name="pyvar3-sigint-listeners",
-            daemon=True,
-        )
-        self._diag_thread.start()
-        self._listener_thread.start()
-
-        sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(self._handle_sigint_wakeup)
-        self._sub_id = sub_id
-
-        def _on_sigint(signum: int, frame: Any) -> None:
-            del signum, frame
-            # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stderr writes.
-            # When C-level set_wakeup_fd is active, it already wrote the wakeup byte directly.
-            if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
-                fallback_writer()
-
-        _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
-        self._prev_handler = signal.getsignal(signal.SIGINT)
-        with _ACTIVE_BRIDGE_TOKENS_LOCK:
-            _ACTIVE_BRIDGE_TOKENS.append(self._token)
-        try:
-            signal.signal(signal.SIGINT, _on_sigint)
-        except Exception:
-            with _ACTIVE_BRIDGE_TOKENS_LOCK:
-                for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
-                    if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
-                        del _ACTIVE_BRIDGE_TOKENS[idx]
-                        break
-            raise
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        del exc_type, exc_val, exc_tb
+    def _cleanup_resources(self) -> None:
         prev_handler = self._prev_handler
         self._prev_handler = None
         sub_to_drop = self._sub_id
@@ -879,23 +835,82 @@ class SigintCancellationBridge:
         try:
             _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, before_stop=_restore_handler)
         finally:
+            if self._token_registered:
+                self._token_registered = False
+                with _ACTIVE_BRIDGE_TOKENS_LOCK:
+                    for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
+                        if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
+                            del _ACTIVE_BRIDGE_TOKENS[idx]
+                            break
+            if self._diag_queue is not None:
+                self._diag_queue.put_nowait(None)
+            if self._listener_queue is not None:
+                self._listener_queue.put_nowait(None)
+            if self._diag_thread is not None:
+                self._diag_thread.join(timeout=0.15)
+                self._diag_thread = None
+            if self._listener_thread is not None:
+                self._listener_thread.join(timeout=0.15)
+                self._listener_thread = None
+            self._diag_queue = None
+            self._listener_queue = None
+
+    def __enter__(self) -> SigintCancellationBridge:
+        if threading.current_thread() is not threading.main_thread():
+            raise ValueError("SigintCancellationBridge can only be entered on the main thread")
+        if self._sub_id is not None or self._delegated_to_outer or self._token_registered:
+            raise RuntimeError("SigintCancellationBridge instance is already active")
+        if _is_token_covered_by_bridge(self._token):
+            self._delegated_to_outer = True
+            return self
+
+        try:
+            diag_q: queue.Queue[str | None] = queue.Queue()
+            listener_q: queue.Queue[tuple[Callable[[], None], ...] | None] = queue.Queue()
+            self._diag_queue = diag_q
+            self._listener_queue = listener_q
+            self._diag_thread = threading.Thread(
+                target=self._diag_worker_loop,
+                args=(diag_q,),
+                name="pyvar3-sigint-stderr",
+                daemon=True,
+            )
+            self._listener_thread = threading.Thread(
+                target=self._listener_worker_loop,
+                args=(listener_q,),
+                name="pyvar3-sigint-listeners",
+                daemon=True,
+            )
+            self._diag_thread.start()
+            self._listener_thread.start()
+
+            sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(self._handle_sigint_wakeup)
+            self._sub_id = sub_id
+
+            def _on_sigint(signum: int, frame: Any) -> None:
+                del signum, frame
+                # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stderr writes.
+                # When C-level set_wakeup_fd is active, it already wrote the wakeup byte directly.
+                if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
+                    fallback_writer()
+
+            _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
+            self._prev_handler = signal.getsignal(signal.SIGINT)
             with _ACTIVE_BRIDGE_TOKENS_LOCK:
-                for idx in range(len(_ACTIVE_BRIDGE_TOKENS) - 1, -1, -1):
-                    if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
-                        del _ACTIVE_BRIDGE_TOKENS[idx]
-                        break
-        if self._diag_queue is not None:
-            self._diag_queue.put_nowait(None)
-        if self._listener_queue is not None:
-            self._listener_queue.put_nowait(None)
-        if self._diag_thread is not None:
-            self._diag_thread.join(timeout=0.15)
-            self._diag_thread = None
-        if self._listener_thread is not None:
-            self._listener_thread.join(timeout=0.15)
-            self._listener_thread = None
-        self._diag_queue = None
-        self._listener_queue = None
+                _ACTIVE_BRIDGE_TOKENS.append(self._token)
+                self._token_registered = True
+            signal.signal(signal.SIGINT, _on_sigint)
+            return self
+        except BaseException:
+            self._cleanup_resources()
+            raise
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        if self._delegated_to_outer:
+            self._delegated_to_outer = False
+            return
+        self._cleanup_resources()
 
 
 @dataclass(frozen=True)

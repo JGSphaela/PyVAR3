@@ -462,6 +462,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise StorageError(f"Failed atomic write to {path}: {exc}") from exc
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _extract_float_dict(val: Any) -> dict[str, float] | None:

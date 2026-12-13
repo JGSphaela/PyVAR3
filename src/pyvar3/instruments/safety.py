@@ -510,20 +510,27 @@ class _SigintWakeupHub:
                 self._teardown_hub_locked(thread=thread)
             raise
 
-    def subscribe(self, callback: Callable[[], None]) -> tuple[int, Callable[[], None]]:
+    def subscribe(
+        self,
+        callback: Callable[[], None],
+        *,
+        on_subscribed: Callable[[int], None] | None = None,
+    ) -> tuple[int, Callable[[], None]]:
         with self._lifecycle_lock:
             started_here = self._refcount == 0
-            if started_here:
-                self._start_locked()
             sub_id: int | None = None
             ref_incremented = False
             try:
+                if started_here:
+                    self._start_locked()
                 sub_id = self._next_sub_id
                 self._next_sub_id += 1
                 with self._sub_lock:
                     self._subscribers.append((sub_id, callback))
                 self._refcount += 1
                 ref_incremented = True
+                if on_subscribed is not None:
+                    on_subscribed(sub_id)
                 return sub_id, self._fallback_writer
             except BaseException:
                 with _defer_sigint_during_shutdown():
@@ -550,6 +557,12 @@ class _SigintWakeupHub:
                 before_stop()
             return
         with self._lifecycle_lock:
+            with self._sub_lock:
+                is_registered = any(sid == sub_id for sid, _cb in self._subscribers)
+            if not is_registered:
+                if before_stop is not None:
+                    before_stop()
+                return
             if self._refcount <= 1:
                 try:
                     self._teardown_hub_locked(before_stop=before_stop)
@@ -639,6 +652,30 @@ class _WorkerSigintGuard:
         if self.prev_handler == signal.SIG_DFL or callable(self.prev_handler):
             signal.raise_signal(signal.SIGINT)
 
+    def _subscribe_wakeup_hub(self) -> Callable[[], None] | None:
+        def _publish_sub_id(sid: int) -> None:
+            self._sub_id = sid
+
+        try:
+            _sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(
+                self._on_wakeup_sigint,
+                on_subscribed=_publish_sub_id,
+            )
+            return fallback_writer
+        except Exception:
+            sub_to_drop = self._sub_id
+            self._sub_id = None
+            if sub_to_drop is not None:
+                _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+            return None
+        except BaseException:
+            sub_to_drop = self._sub_id
+            self._sub_id = None
+            if sub_to_drop is not None:
+                with _defer_sigint_during_shutdown():
+                    _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+            raise
+
     def __enter__(self) -> _WorkerSigintGuard:
         global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED, _SIGINT_DEFER_PREV_HANDLER
         if threading.current_thread() is not threading.main_thread():
@@ -652,10 +689,7 @@ class _WorkerSigintGuard:
         if getattr(prev_handler, "_pyvar3_sigint_bridge", False):
             if _is_token_covered_by_bridge(self._token):
                 return self
-            try:
-                self._sub_id, _fallback = _SIGINT_WAKEUP_HUB.subscribe(self._on_wakeup_sigint)
-            except Exception:
-                self._sub_id = None
+            if self._subscribe_wakeup_hub() is None:
                 return self
             self.active = True
             self.wakeup_only = True
@@ -663,30 +697,21 @@ class _WorkerSigintGuard:
             return self
 
         if _SIGINT_DEFER_DEPTH > 0:
+            if self._subscribe_wakeup_hub() is None:
+                return self
             _SIGINT_DEFER_DEPTH += 1
             self.active = True
             self.nested = True
             self.prev_handler = _SIGINT_DEFER_PREV_HANDLER
             if _SIGINT_DEFER_RECEIVED:
                 self.received = True
-            try:
-                self._sub_id, _fallback = _SIGINT_WAKEUP_HUB.subscribe(self._on_wakeup_sigint)
-            except Exception:
-                _SIGINT_DEFER_DEPTH -= 1
-                self.active = False
-                self.nested = False
-                self.prev_handler = None
-                self._sub_id = None
             return self
 
         if prev_handler is None or prev_handler == signal.SIG_IGN:
             return self
 
         if prev_handler is signal.default_int_handler:
-            try:
-                self._sub_id, _fallback = _SIGINT_WAKEUP_HUB.subscribe(self._on_wakeup_sigint)
-            except Exception:
-                self._sub_id = None
+            if self._subscribe_wakeup_hub() is None:
                 return self
             self.active = True
             self.wakeup_only = True
@@ -696,17 +721,9 @@ class _WorkerSigintGuard:
         if prev_handler != signal.SIG_DFL and not callable(prev_handler):
             return self
 
-        try:
-            sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(self._on_wakeup_sigint)
-        except Exception:
+        fallback_writer = self._subscribe_wakeup_hub()
+        if fallback_writer is None:
             return self
-
-        self._sub_id = sub_id
-        _SIGINT_DEFER_RECEIVED = False
-        _SIGINT_DEFER_DEPTH = 1
-        _SIGINT_DEFER_PREV_HANDLER = prev_handler
-        self.active = True
-        self.prev_handler = prev_handler
 
         def _on_sigint(_signum: int, _frame: Any) -> None:
             global _SIGINT_DEFER_RECEIVED
@@ -717,6 +734,11 @@ class _WorkerSigintGuard:
                 fallback_writer()
 
         try:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 1
+            _SIGINT_DEFER_PREV_HANDLER = prev_handler
+            self.active = True
+            self.prev_handler = prev_handler
             signal.signal(signal.SIGINT, _on_sigint)
         except Exception:
             _SIGINT_DEFER_RECEIVED = False
@@ -727,6 +749,17 @@ class _WorkerSigintGuard:
             sub_to_drop = self._sub_id
             self._sub_id = None
             _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+        except BaseException:
+            _SIGINT_DEFER_RECEIVED = False
+            _SIGINT_DEFER_DEPTH = 0
+            _SIGINT_DEFER_PREV_HANDLER = None
+            self.active = False
+            self.prev_handler = None
+            sub_to_drop = self._sub_id
+            self._sub_id = None
+            with _defer_sigint_during_shutdown():
+                _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop)
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -920,8 +953,13 @@ class SigintCancellationBridge:
             )
             self._listener_thread.start()
 
-            sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(self._handle_sigint_wakeup)
-            self._sub_id = sub_id
+            def _publish_bridge_sub_id(sid: int) -> None:
+                self._sub_id = sid
+
+            _sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(
+                self._handle_sigint_wakeup,
+                on_subscribed=_publish_bridge_sub_id,
+            )
 
             def _on_sigint(signum: int, frame: Any) -> None:
                 del signum, frame

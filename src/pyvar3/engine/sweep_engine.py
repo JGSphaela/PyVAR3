@@ -1858,6 +1858,54 @@ class SweepEngine:
                 req_state = "COMPLETED"
                 err_str = None
 
+            def _write_status_deferred(
+                target_state: str,
+                target_err: str | None,
+                *,
+                checkpoint_only: bool = False,
+                note_exc: BaseException | None = None,
+            ) -> bool:
+                nonlocal final_state, primary_exc, terminal_finalize_failed
+                with _defer_sigint_during_shutdown():
+                    try:
+                        if checkpoint_only:
+                            final_state = store.checkpoint_shutdown(
+                                shutdown_report=shutdown_report,
+                                close_errors=close_errors,
+                            )
+                        else:
+                            final_state = store.finalize(
+                                target_state,
+                                shutdown_report=shutdown_report,
+                                error=target_err,
+                                close_errors=close_errors,
+                            )
+                        return True
+                    except Exception as fin_exc:
+                        deferred_logs.append(
+                            (
+                                logging.ERROR,
+                                "Failed finalizing RunStore checkpoint %s: %s",
+                                (store.run_dir, fin_exc),
+                            )
+                        )
+                        final_state = "FAILED"
+                        if note_exc is not None:
+                            attach_exception_note(
+                                note_exc,
+                                f"RunStore finalization also failed: {fin_exc}",
+                            )
+                        else:
+                            terminal_finalize_failed = True
+                            if primary_exc is None:
+                                primary_exc = fin_exc
+                            elif fin_exc is not primary_exc:
+                                attach_exception_note(
+                                    primary_exc,
+                                    f"RunStore finalization also failed: {fin_exc}",
+                                )
+                        return False
+
             store_finalize_sigint_state: _SigintDeferState | None = None
             if terminal_finalize_failed:
                 final_state = "FAILED"
@@ -1866,12 +1914,18 @@ class SweepEngine:
             else:
                 with _defer_sigint_during_shutdown() as store_finalize_sigint:
                     try:
-                        final_state = store.finalize(
-                            req_state,
-                            shutdown_report=shutdown_report,
-                            error=err_str,
-                            close_errors=close_errors,
-                        )
+                        if req_state == "COMPLETED" and store_finalize_sigint.poll_received():
+                            final_state = store.checkpoint_shutdown(
+                                shutdown_report=shutdown_report,
+                                close_errors=close_errors,
+                            )
+                        else:
+                            final_state = store.finalize(
+                                req_state,
+                                shutdown_report=shutdown_report,
+                                error=err_str,
+                                close_errors=close_errors,
+                            )
                     except Exception as fin_exc:
                         deferred_logs.append(
                             (
@@ -1903,60 +1957,44 @@ class SweepEngine:
                         and not store_finalize_sigint_state.is_native_default
                         and callable(store_finalize_sigint_state.prev_handler)
                     ):
-                        teardown_interrupted = True
-                        replayed_sig_done = True
-                        replayed_sig_exc = None
-                        try:
-                            store_finalize_sigint_state.replay_deferred()
-                        except BaseException as sig_exc:
-                            replayed_sig_exc = sig_exc
-                            with _defer_sigint_during_shutdown():
-                                try:
-                                    final_state = store.finalize(
-                                        "FAILED",
-                                        shutdown_report=shutdown_report,
-                                        error=(
-                                            f"Interrupted during safe shutdown teardown: {sig_exc}"
-                                            if str(sig_exc)
-                                            else "Interrupted during safe shutdown teardown"
-                                        ),
-                                        close_errors=close_errors,
-                                    )
-                                except Exception as fin_exc:
-                                    deferred_logs.append(
-                                        (
-                                            logging.ERROR,
-                                            "Failed finalizing RunStore checkpoint %s: %s",
-                                            (store.run_dir, fin_exc),
-                                        )
-                                    )
-                                    final_state = "FAILED"
-                                    attach_exception_note(
-                                        replayed_sig_exc,
-                                        f"RunStore finalization also failed: {fin_exc}",
-                                    )
+                        # Custom SIGINT handler must observe non-terminal FINALIZING on disk
+                        # before replay (and remain FINALIZING if it hard-exits via os._exit).
+                        rolled_back = (
+                            True
+                            if final_state == "FINALIZING"
+                            else _write_status_deferred("FINALIZING", None, checkpoint_only=True)
+                        )
+                        if not rolled_back:
+                            teardown_interrupted = True
+                            replayed_sig_done = False
+                            teardown_sigint_state = store_finalize_sigint_state
+                        else:
+                            teardown_interrupted = True
+                            replayed_sig_done = True
+                            replayed_sig_exc = None
+                            try:
+                                store_finalize_sigint_state.replay_deferred()
+                            except BaseException as sig_exc:
+                                replayed_sig_exc = sig_exc
+                                _write_status_deferred(
+                                    "FAILED",
+                                    (
+                                        f"Interrupted during safe shutdown teardown: {sig_exc}"
+                                        if str(sig_exc)
+                                        else "Interrupted during safe shutdown teardown"
+                                    ),
+                                    note_exc=replayed_sig_exc,
+                                )
+                            else:
+                                _write_status_deferred("COMPLETED", None)
                     else:
                         teardown_interrupted = True
                         replayed_sig_done = False
                         teardown_sigint_state = store_finalize_sigint_state
-                        with _defer_sigint_during_shutdown():
-                            try:
-                                final_state = store.finalize(
-                                    "FAILED",
-                                    shutdown_report=shutdown_report,
-                                    error="Interrupted during safe shutdown teardown",
-                                    close_errors=close_errors,
-                                )
-                            except Exception as fin_exc:
-                                deferred_logs.append(
-                                    (
-                                        logging.ERROR,
-                                        "Failed finalizing RunStore checkpoint %s: %s",
-                                        (store.run_dir, fin_exc),
-                                    )
-                                )
-                                final_state = "FAILED"
-                                primary_exc = fin_exc
+                        _write_status_deferred(
+                            "FAILED",
+                            "Interrupted during safe shutdown teardown",
+                        )
                 else:
                     teardown_interrupted = True
                     if teardown_sigint_state is None:

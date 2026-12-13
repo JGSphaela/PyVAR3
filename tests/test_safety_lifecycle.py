@@ -9349,3 +9349,301 @@ with SigintCancellationBridge(tok2, stream=sys.stderr) as b_outer:
     assert proc.returncode == 0, (
         f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
     )
+
+
+def test_direct_sweep_custom_hard_exit_sigint_during_final_completed_write_leaves_finalizing(
+    tmp_path, monkeypatch
+):
+    """Hard-exiting custom SIGINT during final COMPLETED replace leaves FINALIZING on disk."""
+    for case in ("on_chunk", "on_xe_in_flight"):
+        run_root = tmp_path / f"runs_{case}"
+        latch_dir = tmp_path / f"latch_{case}"
+        trace_path = tmp_path / f"trace_{case}.txt"
+        child_script = f"""
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+run_root = Path({str(run_root)!r})
+latch_dir = Path({str(latch_dir)!r})
+trace_path = Path({str(trace_path)!r})
+case = {case!r}
+
+def _log(msg):
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(msg + "\\n")
+        fh.flush()
+
+def _hard_exit_handler(signum, _frame):
+    del signum
+    dirs = sorted(p for p in run_root.iterdir() if p.is_dir())
+    obs = "MISSING"
+    if dirs:
+        status_p = dirs[0] / "status.json"
+        if status_p.is_file():
+            obs = json.loads(status_p.read_text(encoding="utf-8")).get("state", "NONE")
+    _log(f"HARD_EXIT_STATE:{{obs}}")
+    os._exit(130)
+
+signal.signal(signal.SIGINT, _hard_exit_handler)
+
+plan = ExperimentPlan(
+    name=f"hard_exit_{{case}}",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.04,
+)
+backend = E5270BBackend(
+    f"MOCK::FIN_HARD_{{case.upper()}}",
+    safety_latch=SafetyLatch(f"MOCK::FIN_HARD_{{case.upper()}}", state_dir=latch_dir),
+    transport_factory=lambda _r, _t: MockVisaTransport(emu),
+)
+orig_replace = os.replace
+fired = {{"done": False}}
+
+def _sigint_on_completed(src, dst):
+    if Path(dst).name == "status.json" and not fired["done"]:
+        try:
+            payload = Path(src).read_text(encoding="utf-8")
+        except OSError:
+            payload = ""
+        if '"COMPLETED"' in payload:
+            fired["done"] = True
+            _log("FIRING_SIGINT_ON_COMPLETED")
+            signal.raise_signal(signal.SIGINT)
+    return orig_replace(src, dst)
+
+os.replace = _sigint_on_completed
+try:
+    if case == "on_chunk":
+        SweepEngine(backend).run(plan, run_root, on_chunk=lambda _c: None)
+    else:
+        SweepEngine(backend).run(plan, run_root, on_xe_in_flight=lambda: time.sleep(0.05))
+finally:
+    os.replace = orig_replace
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+            check=False,
+        )
+        assert proc.returncode == 130, (
+            f"case={case} rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        )
+        trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
+        assert "FIRING_SIGINT_ON_COMPLETED" in trace_lines, trace_lines
+        assert "HARD_EXIT_STATE:FINALIZING" in trace_lines, trace_lines
+        run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(run_dirs) == 1, run_dirs
+        rec = RunStore.recover(run_dirs[0])
+        assert rec.status["state"] == "FINALIZING", rec.status
+        assert rec.status_valid is False
+        assert rec.shutdown_verified is True
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        assert len(rec.dataframe) == 9
+
+    # Logging-only custom handler also observes FINALIZING on disk, then commits COMPLETED.
+    plan_log = ExperimentPlan(
+        name="final_write_sigint_log_obs",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    run_obs = tmp_path / "runs_obs"
+    emu_obs = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_obs = E5270BBackend(
+        "MOCK::FIN_SIGINT_OBS",
+        safety_latch=SafetyLatch("MOCK::FIN_SIGINT_OBS", state_dir=tmp_path / "latch_obs"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_obs),
+    )
+    orig_replace = os.replace
+    fired_obs = {"done": False}
+    observed: list[tuple[int, str]] = []
+
+    def _sigint_on_completed_obs(src, dst):
+        if Path(dst).name == "status.json" and not fired_obs["done"]:
+            try:
+                payload = Path(src).read_text(encoding="utf-8")
+            except OSError:
+                payload = ""
+            if '"COMPLETED"' in payload:
+                fired_obs["done"] = True
+                signal.raise_signal(signal.SIGINT)
+        return orig_replace(src, dst)
+
+    def _obs_handler(signum, _frame):
+        dirs = sorted(p for p in run_obs.iterdir() if p.is_dir())
+        state_seen = json.loads((dirs[0] / "status.json").read_text(encoding="utf-8"))["state"]
+        observed.append((signum, state_seen))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _sigint_on_completed_obs)
+        prev_h = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _obs_handler)
+        try:
+            res_obs = SweepEngine(backend_obs).run(plan_log, run_obs, on_chunk=lambda _c: None)
+        finally:
+            signal.signal(signal.SIGINT, prev_h)
+
+    assert fired_obs["done"] is True
+    assert observed == [(signal.SIGINT, "FINALIZING")]
+    assert res_obs.final_state == "COMPLETED"
+    rec_obs = RunStore.recover(res_obs.run_dir)
+    assert rec_obs.status["state"] == "COMPLETED"
+    assert rec_obs.status_valid is True
+    assert rec_obs.shutdown_verified is True
+    assert len(rec_obs.dataframe) == 9
+
+
+def test_sigint_wakeup_hub_unwinds_fd_and_watcher_on_base_exception_during_thread_start(
+    monkeypatch,
+):
+    """BaseException after watcher thread launch unwinds wakeup_fd, watcher thread, and refcount."""
+    from pyvar3.instruments.safety import _SIGINT_WAKEUP_HUB
+
+    prev_wakeup = signal.set_wakeup_fd(-1)
+    assert prev_wakeup == -1
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+
+    orig_start = threading.Thread.start
+    launched: list[threading.Thread] = []
+
+    def _inject_ki_after_launch(self):
+        if self.name == "pyvar3-sigint-wakeup-hub":
+            orig_start(self)
+            launched.append(self)
+            raise KeyboardInterrupt("injected after watcher start")
+        return orig_start(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(threading.Thread, "start", _inject_ki_after_launch)
+        with pytest.raises(KeyboardInterrupt, match="injected after watcher start"):
+            _SIGINT_WAKEUP_HUB.subscribe(lambda: None)
+
+    assert len(launched) == 1
+    assert not launched[0].is_alive()
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._thread is None
+    assert _SIGINT_WAKEUP_HUB._c_wakeup_live is False
+    assert _SIGINT_WAKEUP_HUB._r_fd is None
+    assert _SIGINT_WAKEUP_HUB._w_fd is None
+    assert _SIGINT_WAKEUP_HUB._r_sock is None
+    assert _SIGINT_WAKEUP_HUB._w_sock is None
+    assert signal.set_wakeup_fd(-1) == -1
+
+    sub_id, _ = _SIGINT_WAKEUP_HUB.subscribe(lambda: None)
+    try:
+        assert _SIGINT_WAKEUP_HUB._refcount == 1
+    finally:
+        _SIGINT_WAKEUP_HUB.unsubscribe(sub_id)
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+
+
+def test_sigint_bridge_thread_start_oserror_propagates_without_masking_runtime_error(monkeypatch):
+    """Bridge cleanup never joins unstarted threads or masks startup OSError with RuntimeError."""
+    from pyvar3.instruments.safety import SigintCancellationBridge
+
+    orig_start = threading.Thread.start
+
+    def _fail_diag(self):
+        if self.name == "pyvar3-sigint-stderr":
+            raise OSError("diag start failed")
+        return orig_start(self)
+
+    token = CancellationToken()
+    bridge = SigintCancellationBridge(token, stream=sys.stderr)
+    with monkeypatch.context() as mp:
+        mp.setattr(threading.Thread, "start", _fail_diag)
+        with pytest.raises(OSError, match="diag start failed"):
+            bridge.__enter__()
+
+    assert bridge._diag_thread is None
+    assert bridge._listener_thread is None
+    assert bridge._diag_queue is None
+    assert bridge._listener_queue is None
+    assert bridge._sub_id is None
+    assert bridge._prev_handler is None
+    assert bridge._token_registered is False
+
+    started_diag: list[threading.Thread] = []
+
+    def _fail_listener(self):
+        if self.name == "pyvar3-sigint-stderr":
+            orig_start(self)
+            started_diag.append(self)
+            return None
+        if self.name == "pyvar3-sigint-listeners":
+            raise OSError("listener start failed")
+        return orig_start(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(threading.Thread, "start", _fail_listener)
+        with pytest.raises(OSError, match="listener start failed"):
+            bridge.__enter__()
+
+    assert len(started_diag) == 1
+    assert not started_diag[0].is_alive()
+    assert bridge._diag_thread is None
+    assert bridge._listener_thread is None
+    assert bridge._diag_queue is None
+    assert bridge._listener_queue is None
+    assert bridge._sub_id is None
+    assert bridge._prev_handler is None
+    assert bridge._token_registered is False
+
+    with bridge:
+        pass
+    assert bridge._sub_id is None

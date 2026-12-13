@@ -396,63 +396,107 @@ class _SigintWakeupHub:
         self._c_wakeup_live = False
         self._fallback_writer = lambda: None
 
+    def _teardown_hub_locked(
+        self,
+        *,
+        thread: threading.Thread | None = None,
+        before_stop: Callable[[], None] | None = None,
+    ) -> None:
+        target_thread = thread if thread is not None else self._thread
+        try:
+            c_was_live = self._c_wakeup_live
+            self._c_wakeup_live = False
+            if c_was_live:
+                try:
+                    signal.set_wakeup_fd(self._prev_wakeup_fd)
+                except (ValueError, OSError):
+                    pass
+            if before_stop is not None:
+                try:
+                    before_stop()
+                except Exception:
+                    logger.exception("SIGINT before_stop callback failed")
+            if self._w_sock is not None:
+                try:
+                    self._w_sock.send(b"\x00")
+                except OSError:
+                    try:
+                        self._w_sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            elif self._w_fd is not None:
+                try:
+                    os.write(self._w_fd, b"\x00")
+                except OSError:
+                    pass
+            if target_thread is not None and (
+                target_thread.ident is not None or target_thread.is_alive()
+            ):
+                try:
+                    target_thread.join(timeout=2.0)
+                except RuntimeError:
+                    pass
+        finally:
+            self._thread = None
+            self._close_transport_locked()
+
     def _start_locked(self) -> None:
         sig_byte = bytes((int(signal.SIGINT),))
         r_fd: int | None = None
         w_fd: int | None = None
         r_sock: socket.socket | None = None
         w_sock: socket.socket | None = None
-        wakeup_fd: int
-        if os.name == "nt":
-            r_sock, w_sock = socket.socketpair()
-            try:
-                w_sock.setblocking(False)
-            except OSError:
-                pass
-            wakeup_fd = w_sock.fileno()
-
-            def _fallback_sock_write() -> None:
-                try:
-                    w_sock.send(sig_byte)
-                except OSError:
-                    pass
-
-            fallback_writer = _fallback_sock_write
-        else:
-            r_fd, w_fd = os.pipe()
-            try:
-                os.set_blocking(w_fd, False)
-            except OSError:
-                pass
-            wakeup_fd = w_fd
-
-            def _fallback_pipe_write() -> None:
-                try:
-                    os.write(w_fd, sig_byte)
-                except OSError:
-                    pass
-
-            fallback_writer = _fallback_pipe_write
-
-        self._r_fd = r_fd
-        self._w_fd = w_fd
-        self._r_sock = r_sock
-        self._w_sock = w_sock
-        self._fallback_writer = fallback_writer
-
-        prev_fd = -1
-        c_live = False
+        thread: threading.Thread | None = None
         try:
-            prev_fd = signal.set_wakeup_fd(wakeup_fd, warn_on_full_buffer=False)
-            c_live = True
-        except (ValueError, OSError):
+            if os.name == "nt":
+                r_sock, w_sock = socket.socketpair()
+                self._r_sock = r_sock
+                self._w_sock = w_sock
+                try:
+                    w_sock.setblocking(False)
+                except OSError:
+                    pass
+                wakeup_fd = w_sock.fileno()
+
+                def _fallback_sock_write() -> None:
+                    try:
+                        w_sock.send(sig_byte)
+                    except OSError:
+                        pass
+
+                fallback_writer = _fallback_sock_write
+            else:
+                r_fd, w_fd = os.pipe()
+                self._r_fd = r_fd
+                self._w_fd = w_fd
+                try:
+                    os.set_blocking(w_fd, False)
+                except OSError:
+                    pass
+                wakeup_fd = w_fd
+
+                def _fallback_pipe_write() -> None:
+                    try:
+                        os.write(w_fd, sig_byte)
+                    except OSError:
+                        pass
+
+                fallback_writer = _fallback_pipe_write
+
+            self._fallback_writer = fallback_writer
+
             prev_fd = -1
             c_live = False
+            try:
+                prev_fd = signal.set_wakeup_fd(wakeup_fd, warn_on_full_buffer=False)
+                c_live = True
+            except (ValueError, OSError):
+                prev_fd = -1
+                c_live = False
+            finally:
+                self._prev_wakeup_fd = prev_fd
+                self._c_wakeup_live = c_live
 
-        self._prev_wakeup_fd = prev_fd
-        self._c_wakeup_live = c_live
-
-        try:
             thread = threading.Thread(
                 target=self._watcher_loop,
                 kwargs={"r_fd": r_fd, "r_sock": r_sock, "prev_fd": prev_fd},
@@ -461,26 +505,39 @@ class _SigintWakeupHub:
             )
             thread.start()
             self._thread = thread
-        except Exception:
-            self._c_wakeup_live = False
-            if c_live:
-                try:
-                    signal.set_wakeup_fd(prev_fd)
-                except (ValueError, OSError):
-                    pass
-            self._close_transport_locked()
+        except BaseException:
+            with _defer_sigint_during_shutdown():
+                self._teardown_hub_locked(thread=thread)
             raise
 
     def subscribe(self, callback: Callable[[], None]) -> tuple[int, Callable[[], None]]:
         with self._lifecycle_lock:
-            if self._refcount == 0:
+            started_here = self._refcount == 0
+            if started_here:
                 self._start_locked()
-            sub_id = self._next_sub_id
-            self._next_sub_id += 1
-            with self._sub_lock:
-                self._subscribers.append((sub_id, callback))
-            self._refcount += 1
-            return sub_id, self._fallback_writer
+            sub_id: int | None = None
+            ref_incremented = False
+            try:
+                sub_id = self._next_sub_id
+                self._next_sub_id += 1
+                with self._sub_lock:
+                    self._subscribers.append((sub_id, callback))
+                self._refcount += 1
+                ref_incremented = True
+                return sub_id, self._fallback_writer
+            except BaseException:
+                with _defer_sigint_during_shutdown():
+                    if sub_id is not None:
+                        with self._sub_lock:
+                            self._subscribers = [
+                                (sid, cb) for sid, cb in self._subscribers if sid != sub_id
+                            ]
+                    if ref_incremented:
+                        self._refcount = max(0, self._refcount - 1)
+                    if started_here:
+                        self._teardown_hub_locked()
+                        self._refcount = 0
+                raise
 
     def unsubscribe(
         self,
@@ -495,40 +552,13 @@ class _SigintWakeupHub:
         with self._lifecycle_lock:
             if self._refcount <= 1:
                 try:
-                    c_was_live = self._c_wakeup_live
-                    self._c_wakeup_live = False
-                    if c_was_live:
-                        try:
-                            signal.set_wakeup_fd(self._prev_wakeup_fd)
-                        except (ValueError, OSError):
-                            pass
-                    if before_stop is not None:
-                        try:
-                            before_stop()
-                        except Exception:
-                            logger.exception("SIGINT before_stop callback failed")
-                    if self._w_sock is not None:
-                        try:
-                            self._w_sock.send(b"\x00")
-                        except OSError:
-                            try:
-                                self._w_sock.shutdown(socket.SHUT_WR)
-                            except OSError:
-                                pass
-                    elif self._w_fd is not None:
-                        try:
-                            os.write(self._w_fd, b"\x00")
-                        except OSError:
-                            pass
-                    if self._thread is not None:
-                        self._thread.join(timeout=2.0)
+                    self._teardown_hub_locked(before_stop=before_stop)
                 finally:
                     with self._sub_lock:
                         self._subscribers = [
                             (sid, cb) for sid, cb in self._subscribers if sid != sub_id
                         ]
                     self._refcount = 0
-                    self._close_transport_locked()
             else:
                 with self._sub_lock:
                     self._subscribers = [
@@ -824,6 +854,14 @@ class SigintCancellationBridge:
         self._prev_handler = None
         sub_to_drop = self._sub_id
         self._sub_id = None
+        diag_queue = self._diag_queue
+        self._diag_queue = None
+        listener_queue = self._listener_queue
+        self._listener_queue = None
+        diag_thread = self._diag_thread
+        self._diag_thread = None
+        listener_thread = self._listener_thread
+        self._listener_thread = None
 
         def _restore_handler() -> None:
             if prev_handler is not None:
@@ -842,18 +880,16 @@ class SigintCancellationBridge:
                         if _ACTIVE_BRIDGE_TOKENS[idx] is self._token:
                             del _ACTIVE_BRIDGE_TOKENS[idx]
                             break
-            if self._diag_queue is not None:
-                self._diag_queue.put_nowait(None)
-            if self._listener_queue is not None:
-                self._listener_queue.put_nowait(None)
-            if self._diag_thread is not None:
-                self._diag_thread.join(timeout=0.15)
-                self._diag_thread = None
-            if self._listener_thread is not None:
-                self._listener_thread.join(timeout=0.15)
-                self._listener_thread = None
-            self._diag_queue = None
-            self._listener_queue = None
+            if diag_queue is not None:
+                diag_queue.put_nowait(None)
+            if listener_queue is not None:
+                listener_queue.put_nowait(None)
+            for th in (diag_thread, listener_thread):
+                if th is not None and (th.ident is not None or th.is_alive()):
+                    try:
+                        th.join(timeout=0.15)
+                    except RuntimeError:
+                        pass
 
     def __enter__(self) -> SigintCancellationBridge:
         if threading.current_thread() is not threading.main_thread():
@@ -875,13 +911,13 @@ class SigintCancellationBridge:
                 name="pyvar3-sigint-stderr",
                 daemon=True,
             )
+            self._diag_thread.start()
             self._listener_thread = threading.Thread(
                 target=self._listener_worker_loop,
                 args=(listener_q,),
                 name="pyvar3-sigint-listeners",
                 daemon=True,
             )
-            self._diag_thread.start()
             self._listener_thread.start()
 
             sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(self._handle_sigint_wakeup)

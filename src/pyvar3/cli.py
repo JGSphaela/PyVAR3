@@ -83,6 +83,30 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_commit_durability_warning(exc: BaseException) -> str | None:
+    """Return human-facing disclosure when COMPLETED visibility or durability is uncertain."""
+    run_dir = getattr(exc, "run_dir", None)
+    loc = f" (run_dir={run_dir})" if run_dir is not None else ""
+    recover_hint = f"; verify with `pyvar3 recover {run_dir}`" if run_dir is not None else ""
+    if getattr(exc, "post_commit_durability_error", False):
+        return (
+            f"Warning: Run COMPLETED status is visible on disk{loc}, "
+            f"but post-commit durability sync failed (durability unconfirmed){recover_hint}."
+        )
+    if getattr(exc, "post_commit_interrupt", False):
+        return (
+            f"Warning: Run COMPLETED status is visible on disk{loc}, "
+            "but post-commit interruption occurred before durability sync completed "
+            f"(durability uncertain){recover_hint}."
+        )
+    if getattr(exc, "commit_state_uncertain", False):
+        return (
+            f"Warning: Run COMPLETED commit visibility and durability are uncertain{loc}"
+            f"{recover_hint}."
+        )
+    return None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     plan = _load_plan(args.plan)
     inv = _load_inventory(args.inventory, "e5270b") if args.inventory else None
@@ -119,6 +143,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"Run aborted: {exc}", file=sys.stderr)
             if args.export_csv and exc.run_dir:
                 export_derivative_csv(exc.run_dir, args.export_csv)
+            return 130
+        except KeyboardInterrupt as exc:
+            warn = _format_commit_durability_warning(exc)
+            if warn is not None:
+                print(warn, file=sys.stderr)
+            else:
+                print(f"Run interrupted: {exc}", file=sys.stderr)
             return 130
 
 
@@ -307,6 +338,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.func(args))
     except PyVARError as exc:
         print(f"PyVAR3 error: {exc}", file=sys.stderr)
+        warn = _format_commit_durability_warning(exc)
+        if warn is not None:
+            print(warn, file=sys.stderr)
         return 2
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)

@@ -1421,3 +1421,290 @@ def test_recover_malformed_manifest_range_fields_preserves_rows_and_unverified_e
     assert rec_raw.is_clean is False
     assert any("current_range_code" in err for err in rec_raw.integrity_errors)
     assert any("SHA-256 mismatch" in err for err in rec_raw.integrity_errors)
+
+
+def test_journal_dir_fsync_failure_reconciles_counters_and_preserves_shutdown_verified(
+    tmp_path, monkeypatch
+):
+    """Dir-fsync EIO after chunks.jsonl append retains StorageError and reconciles counts."""
+    import errno
+
+    import pyvar3.storage.run_store as run_store_mod
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="journal_dir_fsync_reconcile",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend = E5270BBackend(
+        "MOCK::JOURNAL_DIR_EIO",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    orig_fsync_dir = run_store_mod._fsync_directory
+    injected = {"done": False}
+
+    def _fail_after_journal_append(directory):
+        chunks_p = Path(directory) / "chunks.jsonl"
+        if not injected["done"] and chunks_p.is_file() and chunks_p.stat().st_size > 0:
+            injected["done"] = True
+            raise OSError(errno.EIO, "injected journal dir fsync EIO")
+        return orig_fsync_dir(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(run_store_mod, "_fsync_directory", _fail_after_journal_append)
+        with pytest.raises(StorageError, match="injected journal dir fsync EIO"):
+            SweepEngine(backend).run(plan, tmp_path)
+
+    assert injected["done"] is True
+    run_dir = next(p for p in tmp_path.iterdir() if p.is_dir())
+    rec = RunStore.recover(run_dir)
+    assert rec.status["state"] == "FAILED"
+    assert rec.status["completed_chunks"] == 1
+    assert rec.status["last_chunk_id"] == 0
+    assert len(rec.committed_chunks) == 1
+    assert len(rec.dataframe) == 9
+    assert rec.status_valid is True
+    assert rec.shutdown_verified is True
+
+
+def test_recover_requires_complete_shutdown_evidence_and_consistent_unknown_state(tmp_path):
+    """Recover rejects missing/1-field ERR? evidence, missing steps, or paradoxical states."""
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="shutdown_evidence_completeness",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::SD_COMPLETE", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "base")
+
+    status_path = res.run_dir / "status.json"
+    orig_status = json.loads(status_path.read_text(encoding="utf-8"))
+
+    # Clean baseline passes
+    base_rec = RunStore.recover(res.run_dir)
+    assert base_rec.is_clean is True
+    assert base_rec.shutdown_verified is True
+
+    # (a) Missing/null err_response
+    st_null_err = json.loads(json.dumps(orig_status))
+    st_null_err["shutdown_report"]["err_response"] = None
+    status_path.write_text(json.dumps(st_null_err, indent=2), encoding="utf-8")
+    rec_null_err = RunStore.recover(res.run_dir)
+    assert rec_null_err.status_valid is False
+    assert rec_null_err.shutdown_verified is False
+    assert rec_null_err.is_clean is False
+
+    # (b) Single-field err_response="0" (not mode-0 4-field response)
+    st_one_err = json.loads(json.dumps(orig_status))
+    st_one_err["shutdown_report"]["err_response"] = "0"
+    status_path.write_text(json.dumps(st_one_err, indent=2), encoding="utf-8")
+    rec_one_err = RunStore.recover(res.run_dir)
+    assert rec_one_err.status_valid is False
+    assert rec_one_err.shutdown_verified is False
+    assert rec_one_err.is_clean is False
+
+    # (c) Missing required IN / ERR? step
+    for dropped in ("IN", "ERR?"):
+        st_step = json.loads(json.dumps(orig_status))
+        st_step["shutdown_report"]["steps_executed"] = [
+            s for s in st_step["shutdown_report"]["steps_executed"] if s != dropped
+        ]
+        status_path.write_text(json.dumps(st_step, indent=2), encoding="utf-8")
+        rec_step = RunStore.recover(res.run_dir)
+        assert rec_step.status_valid is False
+        assert rec_step.shutdown_verified is False
+        assert rec_step.is_clean is False
+
+    # (d) UNKNOWN_OUTPUT_STATE paired with confirmed_safe=True
+    st_paradox = json.loads(json.dumps(orig_status))
+    st_paradox["state"] = "UNKNOWN_OUTPUT_STATE"
+    status_path.write_text(json.dumps(st_paradox, indent=2), encoding="utf-8")
+    rec_paradox = RunStore.recover(res.run_dir)
+    assert rec_paradox.status_valid is False
+    assert rec_paradox.shutdown_verified is False
+    assert rec_paradox.is_clean is False
+
+
+def test_recover_rebuilds_from_cached_verified_raw_bytes_without_reopening_file(
+    tmp_path, monkeypatch
+):
+    """Raw fallback rebuild uses hash-verified cached bytes instead of re-reading from disk."""
+    import pyvar3.storage.run_store as run_store_mod
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="raw_cached_bytes_toctou",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend(
+            "MOCK::RAW_CACHE_TOCTOU",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu),
+        )
+    ).run(plan, tmp_path)
+
+    raw_file = res.run_dir / "raw" / "chunk_000000.txt"
+    orig_raw_bytes = raw_file.read_bytes()
+    (res.run_dir / "data.csv").unlink()
+    expected_df = RunStore.recover(res.run_dir).dataframe.copy()
+    assert len(expected_df) == 9
+
+    orig_validate_manifest = run_store_mod._validate_manifest_metadata
+    for mode in ("replace", "unlink"):
+        raw_file.write_bytes(orig_raw_bytes)
+        hook_state = {"done": False}
+
+        def _tamper_between_hash_and_rebuild(manifest, spec, spec_error, _m=mode, _hs=hook_state):
+            errs = orig_validate_manifest(manifest, spec, spec_error)
+            if not _hs["done"]:
+                _hs["done"] = True
+                if _m == "replace":
+                    altered = orig_raw_bytes.decode("utf-8").replace("NCI+9", "NCI+1")
+                    if altered == orig_raw_bytes.decode("utf-8"):
+                        altered = "NCI+9.999999E-03,NCV+0.000000E+00," * 9
+                    raw_file.write_text(altered, encoding="utf-8")
+                else:
+                    raw_file.unlink()
+            return errs
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                run_store_mod,
+                "_validate_manifest_metadata",
+                _tamper_between_hash_and_rebuild,
+            )
+            rec = RunStore.recover(res.run_dir)
+
+        assert hook_state["done"] is True
+        assert not any("Raw SHA-256 mismatch" in e for e in rec.integrity_errors)
+        pd.testing.assert_frame_equal(rec.dataframe, expected_df)
+
+
+def test_historical_padded_terminal_role_archive_recovers_cleanly(tmp_path):
+    """Untouched historical archives with consistently padded role spelling recover cleanly."""
+    import hashlib
+
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="historical_padded_role",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::HIST_PAD", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path)
+
+    # Rewrite archive consistently with legacy unstripped SDK role spelling " Force ".
+    manifest_p = res.run_dir / "manifest.json"
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    manifest["requested_plan"]["terminals"][0]["role"] = " Force "
+    manifest["requested_plan"]["inner_sweep"]["role"] = " Force "
+    manifest["effective_plan"]["role_to_slot"] = {
+        " Force ": manifest["effective_plan"]["role_to_slot"]["Force"],
+        "Return": manifest["effective_plan"]["role_to_slot"]["Return"],
+    }
+    manifest["effective_plan"]["channels"][0]["role"] = " Force "
+    manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
+    manifest_p.write_text(manifest_text, encoding="utf-8")
+    new_msha = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+
+    csv_p = res.run_dir / "data.csv"
+    csv_bytes = csv_p.read_text(encoding="utf-8").replace("Force", " Force ").encode("utf-8")
+    csv_p.write_bytes(csv_bytes)
+    new_csha = hashlib.sha256(csv_bytes).hexdigest()
+
+    chunks_p = res.run_dir / "chunks.jsonl"
+    rec_line = json.loads(chunks_p.read_text(encoding="utf-8").strip())
+    rec_line["csv_sha256"] = new_csha
+    chunks_p.write_text(json.dumps(rec_line, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    status_p = res.run_dir / "status.json"
+    st = json.loads(status_p.read_text(encoding="utf-8"))
+    st["manifest_sha256"] = new_msha
+    status_p.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    rec = RunStore.recover(res.run_dir)
+    assert rec.manifest_valid is True
+    assert rec.status_valid is True
+    assert rec.shutdown_verified is True
+    assert rec.is_clean is True
+    assert len(rec.dataframe) == 9
+    assert "set_ Force _V" in rec.dataframe.columns
+
+    # Inconsistent role spelling between effective_plan and requested_plan is still rejected.
+    manifest["effective_plan"]["channels"][0]["role"] = "Force"
+    manifest_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    rec_bad = RunStore.recover(res.run_dir)
+    assert rec_bad.manifest_valid is False
+    assert rec_bad.status_valid is False
+    assert rec_bad.is_clean is False

@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import pandas as pd
 
@@ -184,7 +184,12 @@ def _validate_status_metadata(
 
     sd_rep = status.get("shutdown_report")
     sd_confirmed: bool | None = None
-    if sd_rep is not None:
+    if sd_rep is None:
+        if state == "UNKNOWN_OUTPUT_STATE":
+            errors.append(
+                "status.json state is UNKNOWN_OUTPUT_STATE without shutdown_report"
+            )
+    else:
         if not isinstance(sd_rep, dict):
             errors.append(
                 f"Invalid status.json shutdown_report type: {type(sd_rep).__name__}"
@@ -201,14 +206,17 @@ def _validate_status_metadata(
                     errors.append(
                         f"status.json claims {state} despite shutdown_report.confirmed_safe=False"
                     )
+                elif sd_confirmed and state == "UNKNOWN_OUTPUT_STATE":
+                    errors.append(
+                        "status.json state is UNKNOWN_OUTPUT_STATE despite "
+                        "shutdown_report.confirmed_safe=True"
+                    )
                 if sd_confirmed:
                     sd_errors_raw = sd_rep.get("errors")
-                    if "errors" in sd_rep and (
-                        not isinstance(sd_errors_raw, list) or len(sd_errors_raw) > 0
-                    ):
+                    if not isinstance(sd_errors_raw, list) or len(sd_errors_raw) > 0:
                         errors.append(
                             "status.json shutdown_report claims confirmed_safe=True despite "
-                            f"non-empty errors={sd_errors_raw!r}"
+                            f"non-empty or invalid errors={sd_errors_raw!r}"
                         )
                     sd_reason = sd_rep.get("reason")
                     inv_raw = manifest.get("inventory")
@@ -248,13 +256,18 @@ def _validate_status_metadata(
                         errors.append(
                             "status.json shutdown_report.steps_executed must be a list of strings"
                         )
-                    elif sd_reason != "never_energized" and (
-                        "CL" not in steps_raw or "CM 0" not in steps_raw
-                    ):
-                        errors.append(
-                            "status.json shutdown_report claims confirmed_safe=True without "
-                            "required CL and CM 0 steps"
-                        )
+                    elif sd_reason != "never_energized":
+                        required_steps = ["IN", "CL", "CM 0", "ERR?"]
+                        if supports_lop:
+                            required_steps.append("LOP?")
+                        if supports_wz:
+                            required_steps.append("WZ?")
+                        missing_steps = [st for st in required_steps if st not in steps_raw]
+                        if missing_steps:
+                            errors.append(
+                                "status.json shutdown_report claims confirmed_safe=True without "
+                                f"required steps {missing_steps!r}"
+                            )
 
                     lop_resp = sd_rep.get("lop_response")
                     if lop_resp is not None:
@@ -311,14 +324,19 @@ def _validate_status_metadata(
                         else:
                             err_toks = [t.strip() for t in err_resp.strip().split(",")]
                             if (
-                                len(err_toks) not in (1, 4)
+                                len(err_toks) != 4
                                 or any(not re.fullmatch(r"\d+", t) for t in err_toks)
                                 or any(int(t) not in (0, 227) for t in err_toks)
                             ):
                                 errors.append(
                                     "status.json shutdown_report claims confirmed_safe=True "
-                                    f"despite nonzero err_response={err_resp!r}"
+                                    f"despite unsafe or incomplete err_response={err_resp!r}"
                                 )
+                    elif sd_reason != "never_energized":
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True without "
+                            "err_response"
+                        )
 
     if state in ("COMPLETED", "FINALIZING"):
         if sd_confirmed is not True:
@@ -445,7 +463,13 @@ def _detect_working_dir_git_commit() -> str | None:
     return None
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    on_replace_attempted: Callable[[], None] | None = None,
+    on_replaced: Callable[[], None] | None = None,
+) -> None:
     """Atomically write UTF-8 text and fsync before replacing (NTFS-safe)."""
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
@@ -453,7 +477,11 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        if on_replace_attempted is not None:
+            on_replace_attempted()
         os.replace(tmp_path, path)
+        if on_replaced is not None:
+            on_replaced()
         _fsync_directory(path.parent)
     except OSError as exc:
         try:
@@ -495,21 +523,25 @@ def _build_fallback_curves(
     raw_const = req_plan.get("constant_biases")
     if isinstance(raw_const, list):
         for cb in raw_const:
-            if isinstance(cb, dict) and isinstance(cb.get("role"), str):
+            if isinstance(cb, dict) and isinstance(cb.get("role"), str) and cb["role"].strip():
                 v = cb.get("voltage_v")
                 if (
                     not isinstance(v, bool)
                     and isinstance(v, (int, float))
                     and math.isfinite(float(v))
                 ):
-                    const_biases[cb["role"].strip()] = float(v)
+                    const_biases[cb["role"]] = float(v)
 
     outer_roles: list[str] = []
     outer_lists: list[tuple[float, ...]] = []
     raw_outer = req_plan.get("outer_axes")
     if isinstance(raw_outer, list):
         for ax in raw_outer:
-            if not isinstance(ax, dict) or not isinstance(ax.get("role"), str):
+            if (
+                not isinstance(ax, dict)
+                or not isinstance(ax.get("role"), str)
+                or not ax["role"].strip()
+            ):
                 return {}
             try:
                 vals_raw = ax.get("values_v")
@@ -517,7 +549,7 @@ def _build_fallback_curves(
                     tuple(float(x) for x in vals_raw) if isinstance(vals_raw, list) else None
                 )
                 vals = OuterVoltageAxis(
-                    role=ax["role"].strip(),
+                    role=ax["role"],
                     values_v=vals_tuple,
                     start_v=ax.get("start_v"),
                     stop_v=ax.get("stop_v"),
@@ -525,7 +557,7 @@ def _build_fallback_curves(
                 ).resolved_values()
             except Exception:
                 return {}
-            outer_roles.append(ax["role"].strip())
+            outer_roles.append(ax["role"])
             outer_lists.append(vals)
 
     if not outer_roles:
@@ -566,7 +598,7 @@ def _build_recovery_spec(
         slot = item.get("slot")
         if not isinstance(role, str) or not role.strip():
             raise ValueError(f"requested_plan.terminals[{idx}].role invalid")
-        role_clean = role.strip()
+        role_clean = role
         if role_clean in seen_roles:
             raise ValueError(f"Duplicate terminal role in requested_plan: {role_clean!r}")
         seen_roles.add(role_clean)
@@ -594,7 +626,7 @@ def _build_recovery_spec(
     inner_role_raw = inner.get("role")
     if not isinstance(inner_role_raw, str) or not inner_role_raw.strip():
         raise ValueError("requested_plan.inner_sweep.role invalid")
-    inner_role = inner_role_raw.strip()
+    inner_role = inner_role_raw
 
     start_v = inner.get("start_v")
     stop_v = inner.get("stop_v")
@@ -764,7 +796,11 @@ def _validate_manifest_metadata(
                 errors.append("manifest.json requested_plan.outer_axes must be a list")
             else:
                 for idx, ax in enumerate(raw_outer):
-                    if not isinstance(ax, dict) or not isinstance(ax.get("role"), str):
+                    if (
+                        not isinstance(ax, dict)
+                        or not isinstance(ax.get("role"), str)
+                        or not ax["role"].strip()
+                    ):
                         errors.append(
                             f"manifest.json requested_plan.outer_axes[{idx}] invalid"
                         )
@@ -777,7 +813,7 @@ def _validate_manifest_metadata(
                             else None
                         )
                         OuterVoltageAxis(
-                            role=ax["role"].strip(),
+                            role=ax["role"],
                             values_v=vals_tuple,
                             start_v=ax.get("start_v"),
                             stop_v=ax.get("stop_v"),
@@ -1096,7 +1132,7 @@ def _validate_manifest_metadata(
         _, inner_grid, meas_terms, _, fallback_curves = spec
         if isinstance(req_plan, dict) and isinstance(req_plan.get("terminals"), list):
             req_rts = {
-                item["role"].strip(): item["slot"]
+                item["role"]: item["slot"]
                 for item in req_plan["terminals"]
             }
             req_ms = [t.slot for t in meas_terms]
@@ -1152,18 +1188,19 @@ def _validate_manifest_metadata(
                 req_terms_raw = req_plan["terminals"]
                 req_inner_raw = req_plan.get("inner_sweep") or {}
                 req_inner_role = (
-                    str(req_inner_raw.get("role", "")).strip()
+                    req_inner_raw["role"]
                     if isinstance(req_inner_raw, dict)
+                    and isinstance(req_inner_raw.get("role"), str)
                     else ""
                 )
                 req_outer_map: dict[str, dict[str, Any]] = {}
                 for ax in req_plan.get("outer_axes") or []:
                     if isinstance(ax, dict) and isinstance(ax.get("role"), str):
-                        req_outer_map[ax["role"].strip()] = ax
+                        req_outer_map[ax["role"]] = ax
                 req_const_map: dict[str, dict[str, Any]] = {}
                 for cb in req_plan.get("constant_biases") or []:
                     if isinstance(cb, dict) and isinstance(cb.get("role"), str):
-                        req_const_map[cb["role"].strip()] = cb
+                        req_const_map[cb["role"]] = cb
 
                 prot_raw = req_plan.get("protection")
                 req_explicit_comp = True
@@ -1232,7 +1269,7 @@ def _validate_manifest_metadata(
                                 f"manifest.json effective_plan.channels[{c_idx}] must be an object"
                             )
                             continue
-                        t_role = str(t_raw["role"]).strip()
+                        t_role = str(t_raw["role"])
                         t_slot = t_raw["slot"]
                         if ch_obj.get("role") != t_role or ch_obj.get("slot") != t_slot:
                             errors.append(
@@ -1713,10 +1750,11 @@ def _candidate_span_lengths(
 
 def _rebuild_single_chunk_from_raw(
     rec: dict[str, Any],
-    raw_file: Path,
+    raw_source: bytes | Path,
     spec: RecoverySpec,
     *,
     emit_coord_errors: bool = True,
+    raw_label: str | None = None,
 ) -> tuple[pd.DataFrame | None, list[str]]:
     """Reconstruct one committed chunk DataFrame directly from its verified raw payload."""
     inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
@@ -1727,10 +1765,18 @@ def _rebuild_single_chunk_from_raw(
     outer_coords, constant_biases = coords
 
     chunk_errors: list[str] = list(coord_errors) if emit_coord_errors else []
+    label = raw_label or (
+        raw_source.name
+        if isinstance(raw_source, Path)
+        else str(rec.get("raw_file") or f"chunk_{cid}")
+    )
     try:
-        raw_text = raw_file.read_text(encoding="utf-8")
+        if isinstance(raw_source, (bytes, bytearray)):
+            raw_text = bytes(raw_source).decode("utf-8")
+        else:
+            raw_text = raw_source.read_text(encoding="utf-8")
     except Exception as exc:
-        chunk_errors.append(f"Failed reading raw chunk {cid} ({raw_file.name}): {exc}")
+        chunk_errors.append(f"Failed reading raw chunk {cid} ({label}): {exc}")
         return None, chunk_errors
 
     parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
@@ -2000,7 +2046,68 @@ class RunStore:
         self._csv_columns_set: bool = False
         self._csv_header_written: bool = False
         self._finalized: bool = False
+        self._completed_commit_state: Literal["not_committed", "committed", "uncertain"] = (
+            "not_committed"
+        )
         self._manifest_sha256: str | None = None
+
+    def _reconcile_counters_from_journal(self) -> None:
+        """Reconcile committed counters from chunks.jsonl so status stays consistent."""
+        try:
+            if not self.chunks_path.is_file():
+                return
+            raw_lines = self.chunks_path.read_bytes().splitlines()
+        except OSError:
+            return
+
+        committed_ids: set[int] = set()
+        completed = 0
+        incomplete = 0
+        last_cid: int | None = None
+        for raw_line in raw_lines:
+            if not raw_line.strip():
+                continue
+            try:
+                rec = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            cid = rec.get("chunk_id")
+            if isinstance(cid, bool) or not isinstance(cid, int) or cid < 0:
+                continue
+            if cid in committed_ids:
+                continue
+            raw_rel = rec.get("raw_file")
+            if (
+                not isinstance(raw_rel, str)
+                or not raw_rel.strip()
+                or raw_rel.startswith(("/", "\\"))
+                or Path(raw_rel).is_absolute()
+                or ".." in raw_rel.replace("\\", "/").split("/")
+            ):
+                continue
+            row_count = rec.get("row_count", 0)
+            if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
+                continue
+            if "is_complete" in rec and not isinstance(rec["is_complete"], bool):
+                continue
+            committed_ids.add(cid)
+            last_cid = cid
+            if rec.get("is_complete") is True:
+                completed += 1
+            else:
+                incomplete += 1
+
+        self._committed_ids = committed_ids
+        self._completed_chunks = completed
+        self._incomplete_chunks = incomplete
+        self._last_chunk_id = last_cid
+
+    @property
+    def completed_commit_state(self) -> Literal["not_committed", "committed", "uncertain"]:
+        """Return monotonic COMPLETED commit status observed by this RunStore."""
+        return self._completed_commit_state
 
     @classmethod
     def create_run(
@@ -2062,6 +2169,8 @@ class RunStore:
         shutdown_report: ShutdownReport | None,
         error: str | None,
         close_errors: Sequence[str] = (),
+        on_replace_attempted: Callable[[], None] | None = None,
+        on_replaced: Callable[[], None] | None = None,
     ) -> None:
         payload = {
             "run_id": self.run_dir.name,
@@ -2076,7 +2185,12 @@ class RunStore:
             "close_errors": list(close_errors),
             "shutdown_report": shutdown_report.to_dict() if shutdown_report else None,
         }
-        _atomic_write_text(self.status_path, json.dumps(payload, indent=2, ensure_ascii=False))
+        _atomic_write_text(
+            self.status_path,
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            on_replace_attempted=on_replace_attempted,
+            on_replaced=on_replaced,
+        )
 
     def commit_chunk(self, chunk: SweepChunk) -> ChunkReceipt:
         """Persist raw payload, CSV slice, JSONL record, and checkpoint atomically."""
@@ -2129,6 +2243,7 @@ class RunStore:
             raise StorageError(
                 f"Failed appending chunk {chunk.chunk_id} to data.csv: {exc}"
             ) from exc
+        self._csv_header_written = True
 
         committed_utc = datetime.now(timezone.utc).isoformat()
         record = {
@@ -2155,20 +2270,18 @@ class RunStore:
                 jf.write(record_line)
                 jf.flush()
                 os.fsync(jf.fileno())
+            self._committed_ids.add(chunk.chunk_id)
+            self._last_chunk_id = chunk.chunk_id
+            if chunk.parsed.is_complete:
+                self._completed_chunks += 1
+            else:
+                self._incomplete_chunks += 1
             _fsync_directory(self.run_dir)
         except OSError as exc:
+            self._reconcile_counters_from_journal()
             raise StorageError(
                 f"Failed committing chunk {chunk.chunk_id} to chunks.jsonl: {exc}"
             ) from exc
-
-        # Mark committed in-memory only AFTER fsync'd write to chunks.jsonl succeeds.
-        self._csv_header_written = True
-        self._committed_ids.add(chunk.chunk_id)
-        self._last_chunk_id = chunk.chunk_id
-        if chunk.parsed.is_complete:
-            self._completed_chunks += 1
-        else:
-            self._incomplete_chunks += 1
 
         self._write_status(state="RUNNING", shutdown_report=None, error=None)
 
@@ -2188,6 +2301,7 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Record verified electrical shutdown state before blocking on user callbacks."""
+        self._reconcile_counters_from_journal()
         if not shutdown_report.confirmed_safe:
             err_msg = "; ".join(shutdown_report.errors) or shutdown_report.reason
             self._write_status(
@@ -2219,12 +2333,36 @@ class RunStore:
 
     def is_completed_on_disk(self) -> bool:
         """Return True iff status.json on disk already records state == 'COMPLETED'."""
+        if self._completed_commit_state == "committed":
+            return True
         try:
             raw = self.status_path.read_text(encoding="utf-8")
             payload = json.loads(raw)
         except (OSError, ValueError):
             return False
-        return isinstance(payload, dict) and payload.get("state") == "COMPLETED"
+        if isinstance(payload, dict) and payload.get("state") == "COMPLETED":
+            self._completed_commit_state = "committed"
+            self._finalized = True
+            return True
+        return False
+
+    def _probe_completed_commit_once(
+        self,
+    ) -> Literal["not_committed", "committed", "uncertain"]:
+        if self._completed_commit_state == "committed":
+            return "committed"
+        try:
+            raw = self.status_path.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            self._completed_commit_state = "uncertain"
+            self._finalized = True
+            return "uncertain"
+        if isinstance(payload, dict) and payload.get("state") == "COMPLETED":
+            self._completed_commit_state = "committed"
+            self._finalized = True
+            return "committed"
+        return "not_committed"
 
     def finalize(
         self,
@@ -2235,6 +2373,7 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
+        self._reconcile_counters_from_journal()
         if not shutdown_report.confirmed_safe:
             final_state = "UNKNOWN_OUTPUT_STATE"
         elif requested_state == "FAILED":
@@ -2252,17 +2391,38 @@ class RunStore:
         else:
             final_state = requested_state
 
+        replace_attempted = False
+
+        def _mark_replace_attempted() -> None:
+            nonlocal replace_attempted
+            replace_attempted = True
+
+        def _mark_completed_replaced() -> None:
+            if final_state == "COMPLETED":
+                self._completed_commit_state = "committed"
+                self._finalized = True
+
         try:
             self._write_status(
                 state=final_state,
                 shutdown_report=shutdown_report,
                 error=error,
                 close_errors=close_errors,
+                on_replace_attempted=(
+                    _mark_replace_attempted if final_state == "COMPLETED" else None
+                ),
+                on_replaced=(_mark_completed_replaced if final_state == "COMPLETED" else None),
             )
         except BaseException:
-            if final_state == "COMPLETED" and self.is_completed_on_disk():
-                self._finalized = True
+            if (
+                final_state == "COMPLETED"
+                and self._completed_commit_state != "committed"
+                and replace_attempted
+            ):
+                self._probe_completed_commit_once()
             raise
+        if final_state == "COMPLETED":
+            self._completed_commit_state = "committed"
         self._finalized = True
         return final_state
 
@@ -2329,7 +2489,6 @@ class RunStore:
         rdir_resolved = rdir.resolve()
         committed_records: list[dict[str, Any]] = []
         valid_domain_cids: set[int] = set()
-        verified_raw_by_cid: dict[int, Path] = {}
         verified_raw_bytes_by_cid: dict[int, bytes] = {}
         seen_ids: set[int] = set()
         prev_cid: int | None = None
@@ -2432,7 +2591,6 @@ class RunStore:
                     )
                     raw_file_matches_cid = False
 
-                raw_verified = False
                 if raw_path_ok:
                     try:
                         if not raw_file.is_file():
@@ -2447,7 +2605,6 @@ class RunStore:
                                     f"expected {expected_sha}, got {actual_sha}"
                                 )
                             elif cid_in_domain and raw_file_matches_cid:
-                                raw_verified = True
                                 verified_raw_bytes_by_cid[cid] = raw_bytes
                     except OSError as exc:
                         integrity_errors.append(
@@ -2461,8 +2618,6 @@ class RunStore:
 
                 expected_csv_rows += row_count
                 committed_records.append(rec)
-                if raw_verified:
-                    verified_raw_by_cid[cid] = raw_file
         else:
             integrity_errors.append("Missing chunks.jsonl")
 
@@ -2962,7 +3117,7 @@ class RunStore:
         elif expected_csv_rows > 0 and not csv_read_error:
             integrity_errors.append("Missing or empty data.csv despite committed chunks")
 
-        if not csv_prefix_ok and (verified_csv_slices or verified_raw_by_cid):
+        if not csv_prefix_ok and (verified_csv_slices or verified_raw_bytes_by_cid):
             raw_header_bytes = header_bytes if header_parse_ok else None
 
             frames: list[pd.DataFrame] = []
@@ -2977,7 +3132,7 @@ class RunStore:
                 if (
                     rec_rows == 0
                     and cid not in verified_csv_slices
-                    and cid not in verified_raw_by_cid
+                    and cid not in verified_raw_bytes_by_cid
                 ):
                     continue
 
@@ -2998,7 +3153,7 @@ class RunStore:
                     else:
                         integrity_errors.extend(csv_errs)
 
-                if chunk_df is None and cid in verified_raw_by_cid:
+                if chunk_df is None and cid in verified_raw_bytes_by_cid:
                     if spec is None:
                         if not spec_error_reported and spec_error is not None:
                             integrity_errors.append(spec_error)
@@ -3006,9 +3161,10 @@ class RunStore:
                     else:
                         rebuilt_chunk, raw_errs = _rebuild_single_chunk_from_raw(
                             rec,
-                            verified_raw_by_cid[cid],
+                            verified_raw_bytes_by_cid[cid],
                             spec,
                             emit_coord_errors=(cid not in coord_errors_recorded),
+                            raw_label=str(rec.get("raw_file") or ""),
                         )
                         integrity_errors.extend(raw_errs)
                         if rebuilt_chunk is not None and not rebuilt_chunk.empty:
@@ -3072,6 +3228,7 @@ class RunStore:
         shutdown_verified = bool(
             status_loaded
             and manifest_valid
+            and status.get("state") != "UNKNOWN_OUTPUT_STATE"
             and isinstance(status.get("shutdown_report"), dict)
             and status["shutdown_report"].get("confirmed_safe") is True
             and len(non_finalizing_status_errors) == 0

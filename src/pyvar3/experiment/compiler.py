@@ -304,6 +304,11 @@ class PlanCompiler:
             if not term.role.strip():
                 errors.append("Terminal role must be non-empty")
                 continue
+            if term.role != term.role.strip():
+                errors.append(
+                    f"Terminal role {term.role!r} must not have leading or trailing whitespace"
+                )
+                continue
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in term.role):
                 errors.append(
                     f"Terminal role {term.role!r} must not contain newlines or control characters"

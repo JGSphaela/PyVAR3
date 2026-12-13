@@ -1489,10 +1489,13 @@ class SMUInstrumentBackend(ABC):
                     self._outputs_may_be_energized = False
                     confirmed = (
                         len(errors) == 0
+                        and ("IN" in steps)
                         and ("CL" in steps)
                         and ("CM 0" in steps)
-                        and (not check_lop or lop_resp is not None)
-                        and (not check_wz or wz_resp is not None)
+                        and ("ERR?" in steps)
+                        and (err_resp is not None)
+                        and (not check_lop or ("LOP?" in steps and lop_resp is not None))
+                        and (not check_wz or ("WZ?" in steps and wz_resp is not None))
                     )
                     report = ShutdownReport(
                         confirmed_safe=confirmed,

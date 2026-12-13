@@ -410,6 +410,10 @@ class SweepCallbackQueue:
             with _WorkerSigintGuard(
                 _abort_worker_nonblocking, token=token
             ) as worker_sigint_guard:
+                if worker_sigint_guard.protection_required and not worker_sigint_guard.active:
+                    raise RuntimeError(
+                        "Worker SIGINT guard failed to arm before VISA worker launch"
+                    )
                 try:
                     caller_ctx = contextvars.copy_context()
                     run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -1919,7 +1923,8 @@ class SweepEngine:
                             (store.run_dir, fin_exc),
                         )
                     )
-                    if store.is_completed_on_disk():
+                    commit_state = store.completed_commit_state
+                    if commit_state == "committed":
                         final_state = "COMPLETED"
                         terminal_finalize_failed = True
                         attach_exception_note(
@@ -1930,7 +1935,24 @@ class SweepEngine:
                         )
                         try:
                             setattr(fin_exc, "post_commit_durability_error", True)
+                            setattr(fin_exc, "durability_confirmed", False)
                             setattr(fin_exc, "final_state", "COMPLETED")
+                        except Exception:
+                            pass
+                    elif commit_state == "uncertain":
+                        final_state = "UNKNOWN"
+                        terminal_finalize_failed = True
+                        attach_exception_note(
+                            fin_exc,
+                            "Run COMPLETED commit visibility and power-loss durability could "
+                            "not be confirmed after os.replace attempt (archive status on disk "
+                            "may already be COMPLETED; inspect with RunStore.recover()): "
+                            f"{fin_exc}",
+                        )
+                        try:
+                            setattr(fin_exc, "commit_state_uncertain", True)
+                            setattr(fin_exc, "durability_confirmed", False)
+                            setattr(fin_exc, "final_state", "UNKNOWN")
                         except Exception:
                             pass
                     else:
@@ -1944,7 +1966,8 @@ class SweepEngine:
                             f"RunStore finalization also failed: {fin_exc}",
                         )
                 except BaseException as sig_exc:
-                    if store.is_completed_on_disk():
+                    commit_state = store.completed_commit_state
+                    if commit_state == "committed":
                         final_state = "COMPLETED"
                         teardown_interrupted = True
                         replayed_sig_done = True
@@ -1957,7 +1980,25 @@ class SweepEngine:
                         )
                         try:
                             setattr(replayed_sig_exc, "post_commit_interrupt", True)
+                            setattr(replayed_sig_exc, "durability_confirmed", False)
                             setattr(replayed_sig_exc, "final_state", "COMPLETED")
+                        except Exception:
+                            pass
+                    elif commit_state == "uncertain":
+                        final_state = "UNKNOWN"
+                        teardown_interrupted = True
+                        replayed_sig_done = True
+                        replayed_sig_exc = sig_exc
+                        attach_exception_note(
+                            replayed_sig_exc,
+                            "Interruption occurred during COMPLETED commit; archive commit "
+                            "visibility and directory fsync durability could not be confirmed "
+                            "(inspect with RunStore.recover())",
+                        )
+                        try:
+                            setattr(replayed_sig_exc, "commit_state_uncertain", True)
+                            setattr(replayed_sig_exc, "durability_confirmed", False)
+                            setattr(replayed_sig_exc, "final_state", "UNKNOWN")
                         except Exception:
                             pass
                     else:

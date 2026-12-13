@@ -10802,3 +10802,633 @@ _assert_clean()
     assert proc.returncode == 0, (
         f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
     )
+
+
+def test_atomic_sigint_teardown_prevents_self_forward_and_delivers_immediate_exit_signals():
+    """Teardown SIGINT never leaves a dangling writer FD or drops immediate-exit signals."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._thread is None
+    assert _SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert _ACTIVE_BRIDGE_TOKENS == []
+
+# (a) Teardown SIGINT right before set_wakeup_fd(-1) restoration must NOT leak or self-forward.
+orig_set_wakeup = signal.set_wakeup_fd
+fired_restore = {"done": False}
+seen_restores = []
+
+def _sigint_before_restore(fd, *args, **kwargs):
+    if (
+        fd == -1
+        and _SIGINT_WAKEUP_HUB._registered_wakeup_fd is not None
+        and not fired_restore["done"]
+    ):
+        fired_restore["done"] = True
+        _deliver_sigint()
+    seen_restores.append(fd)
+    return orig_set_wakeup(fd, *args, **kwargs)
+
+sub_calls = []
+signal.set_wakeup_fd = _sigint_before_restore
+try:
+    sid, _ = _SIGINT_WAKEUP_HUB.subscribe(lambda: sub_calls.append("hit"))
+    try:
+        _SIGINT_WAKEUP_HUB.unsubscribe(sid, drain=True)
+        raise AssertionError("Expected deferred KeyboardInterrupt from teardown unsubscribe")
+    except KeyboardInterrupt:
+        pass
+finally:
+    signal.set_wakeup_fd = orig_set_wakeup
+
+assert fired_restore["done"] is True
+assert -1 in seen_restores
+_assert_clean()
+
+# Even if set_wakeup_fd somehow reports our own transport FD, self-forwarding is refused.
+orig_sw2 = signal.set_wakeup_fd
+fake_self_once = {"done": False}
+
+def _self_fd_wakeup(fd, *args, **kwargs):
+    prev = orig_sw2(fd, *args, **kwargs)
+    if fd != -1 and not fake_self_once["done"]:
+        fake_self_once["done"] = True
+        return fd
+    return prev
+
+signal.set_wakeup_fd = _self_fd_wakeup
+try:
+    tok_self = CancellationToken()
+    with SigintCancellationBridge(tok_self, stream=sys.stderr):
+        _deliver_sigint()
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and tok_self.mode == CancelMode.NONE:
+            time.sleep(0.01)
+        time.sleep(0.08)
+        assert tok_self.mode == CancelMode.STOP_AFTER_CURVE, tok_self.mode
+        assert tok_self.is_active_abort is False
+finally:
+    signal.set_wakeup_fd = orig_sw2
+
+_assert_clean()
+
+# (b) Uninstrumented immediate normal exit delivers 1-SIGINT and 2-SIGINT reliably (25/25).
+for i in range(25):
+    t1 = CancellationToken()
+    with SigintCancellationBridge(t1, stream=sys.stderr):
+        _deliver_sigint()
+    assert t1.mode == CancelMode.STOP_AFTER_CURVE, (i, t1.mode)
+
+    t2 = CancellationToken()
+    with SigintCancellationBridge(t2, stream=sys.stderr):
+        _deliver_sigint()
+        _deliver_sigint()
+    assert t2.mode == CancelMode.ACTIVE_ABORT, (i, t2.mode)
+
+_assert_clean()
+
+# Nested distinct-token immediate normal exit (refcount > 1) also delivers before removing sub.
+tok_outer = CancellationToken()
+tok_inner = CancellationToken()
+with SigintCancellationBridge(tok_outer, stream=sys.stderr):
+    with SigintCancellationBridge(tok_inner, stream=sys.stderr):
+        _deliver_sigint()
+    assert tok_inner.mode == CancelMode.STOP_AFTER_CURVE, tok_inner.mode
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok_outer.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    assert tok_outer.mode == CancelMode.STOP_AFTER_CURVE, tok_outer.mode
+
+_assert_clean()
+
+# (c) Never close a writer FD if set_wakeup_fd restoration fails completely.
+orig_sw3 = signal.set_wakeup_fd
+block_restore = {"active": False}
+
+def _fail_restore(fd, *args, **kwargs):
+    if block_restore["active"] and fd == -1:
+        raise ValueError("injected wakeup restore failure")
+    return orig_sw3(fd, *args, **kwargs)
+
+signal.set_wakeup_fd = _fail_restore
+kept_fd = None
+try:
+    sid3, _ = _SIGINT_WAKEUP_HUB.subscribe(lambda: None)
+    kept_fd = _SIGINT_WAKEUP_HUB._registered_wakeup_fd
+    assert kept_fd is not None
+    block_restore["active"] = True
+    _SIGINT_WAKEUP_HUB.unsubscribe(sid3)
+finally:
+    block_restore["active"] = False
+    signal.set_wakeup_fd = orig_sw3
+    cur = signal.set_wakeup_fd(-1)
+    assert cur == kept_fd, (cur, kept_fd)
+    if os.name != "nt" and kept_fd is not None:
+        os.close(kept_fd)
+    _SIGINT_WAKEUP_HUB._registered_wakeup_fd = None
+
+# (d) Teardown SIGINT during custom-handler _WorkerSigintGuard.__exit__ unwinds cleanly.
+def _custom_noop(_s, _f):
+    return None
+
+prev_h = signal.signal(signal.SIGINT, _custom_noop)
+try:
+    g = _WorkerSigintGuard(lambda _r: None, token=CancellationToken())
+    g.__enter__()
+    orig_unsub = _SIGINT_WAKEUP_HUB.unsubscribe
+    sig_sent = {"done": False}
+
+    def _sig_during_guard_exit(*args, **kwargs):
+        if not sig_sent["done"]:
+            sig_sent["done"] = True
+            _deliver_sigint()
+        return orig_unsub(*args, **kwargs)
+
+    _SIGINT_WAKEUP_HUB.unsubscribe = _sig_during_guard_exit
+    try:
+        g.__exit__(None, None, None)
+    finally:
+        _SIGINT_WAKEUP_HUB.unsubscribe = orig_unsub
+    assert sig_sent["done"] is True
+    assert g.active is False
+    assert g.received is True
+finally:
+    signal.signal(signal.SIGINT, prev_h)
+
+_assert_clean()
+
+# (e) Bridge exit SIGINT right before set_wakeup_fd(-1) delivers once without raising KI.
+orig_sw4 = signal.set_wakeup_fd
+exit_bridge_fired = {"done": False}
+
+def _bridge_exit_before_restore(fd, *args, **kwargs):
+    if (
+        fd == -1
+        and _SIGINT_WAKEUP_HUB._registered_wakeup_fd is not None
+        and not exit_bridge_fired["done"]
+    ):
+        exit_bridge_fired["done"] = True
+        _deliver_sigint()
+    return orig_sw4(fd, *args, **kwargs)
+
+signal.set_wakeup_fd = _bridge_exit_before_restore
+try:
+    tok_be = CancellationToken()
+    with SigintCancellationBridge(tok_be, stream=sys.stderr):
+        pass
+    assert exit_bridge_fired["done"] is True
+    assert tok_be.mode == CancelMode.STOP_AFTER_CURVE, tok_be.mode
+    assert tok_be.is_active_abort is False
+finally:
+    signal.set_wakeup_fd = orig_sw4
+
+_assert_clean()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+
+def test_worker_guard_arming_failure_and_defer_rollback_do_not_expose_energized_run(tmp_path):
+    """Unarmed guard fails before worker launch, and KI in defer/subscribe rolls back cleanly."""
+    child_code = f"""
+import signal
+import sys
+import threading
+
+import pyvar3.instruments.safety as safety_mod
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    _defer_sigint_during_shutdown,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+def _deliver_sigint():
+    import os
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+# (a) Inject watcher thread-start failure: SweepCallbackQueue MUST fail before starting worker.
+custom_hits = []
+def _custom_handler(_s, _f):
+    custom_hits.append(True)
+
+prev_h = signal.signal(signal.SIGINT, _custom_handler)
+plan = ExperimentPlan(
+    name="guard_fail_before_worker",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.2, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+created_transports = []
+def _mk_transport(_r, _t):
+    tr = MockVisaTransport(emu)
+    created_transports.append(tr)
+    return tr
+
+backend = E5270BBackend("MOCK::GUARD_FAIL", transport_factory=_mk_transport)
+engine = SweepEngine(backend)
+
+orig_thread_start = threading.Thread.start
+def _fail_wakeup_hub_thread(self):
+    if self.name == "pyvar3-sigint-wakeup-hub":
+        raise RuntimeError("injected wakeup thread start error")
+    return orig_thread_start(self)
+
+threading.Thread.start = _fail_wakeup_hub_thread
+try:
+    try:
+        SweepCallbackQueue().run_on_worker(
+            engine, plan, {repr(str(tmp_path / "runs"))}
+        )
+        raise AssertionError("Expected RuntimeError from failed worker guard arming")
+    except RuntimeError as exc:
+        assert "injected wakeup thread start error" in str(exc), exc
+finally:
+    threading.Thread.start = orig_thread_start
+    assert signal.getsignal(signal.SIGINT) is _custom_handler
+    assert safety_mod._SIGINT_DEFER_DEPTH == 0
+    assert created_transports == []
+    signal.signal(signal.SIGINT, prev_h)
+
+# (b) KeyboardInterrupt during _defer_sigint_during_shutdown() setup rolls back _SIGINT_DEFER_DEPTH.
+orig_signal_fn = signal.signal
+inject_ki = {{"arm": True, "done": False}}
+def _ki_on_defer_install(signum, handler):
+    if (
+        inject_ki["arm"]
+        and signum == signal.SIGINT
+        and getattr(handler, "__name__", "") == "_on_deferred_sigint"
+    ):
+        inject_ki["done"] = True
+        raise KeyboardInterrupt("injected KI during defer setup")
+    return orig_signal_fn(signum, handler)
+
+signal.signal = _ki_on_defer_install
+try:
+    try:
+        with _defer_sigint_during_shutdown():
+            raise AssertionError("Expected KeyboardInterrupt during defer setup")
+    except KeyboardInterrupt:
+        pass
+finally:
+    inject_ki["arm"] = False
+    signal.signal = orig_signal_fn
+
+assert inject_ki["done"] is True
+assert safety_mod._SIGINT_DEFER_DEPTH == 0
+# Subsequent defer scope MUST own deferral properly (not think nested!).
+with _defer_sigint_during_shutdown() as st_next:
+    assert st_next.active is True and st_next.nested is False
+    _deliver_sigint()
+assert st_next.received is True
+assert safety_mod._SIGINT_DEFER_DEPTH == 0
+
+# (c) 2nd SIGINT during subscribe() handler restore cannot abort rollback or leak watcher.
+seen_custom = []
+def _replay_then_interrupt(_s, _f):
+    seen_custom.append(len(seen_custom) + 1)
+    if len(seen_custom) == 1:
+        _deliver_sigint()
+
+prev_h2 = signal.signal(signal.SIGINT, _replay_then_interrupt)
+orig_sw = signal.set_wakeup_fd
+first_sub = {{"done": False}}
+def _sigint_inside_subscribe(fd, *args, **kwargs):
+    prev = orig_sw(fd, *args, **kwargs)
+    if fd != -1 and not first_sub["done"]:
+        first_sub["done"] = True
+        _deliver_sigint()
+    return prev
+
+signal.set_wakeup_fd = _sigint_inside_subscribe
+try:
+    tok_sub = CancellationToken()
+    with SigintCancellationBridge(tok_sub, stream=sys.stderr):
+        _deliver_sigint()
+        import time
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl and tok_sub.mode == CancelMode.NONE:
+            time.sleep(0.01)
+        time.sleep(0.06)
+        assert tok_sub.mode == CancelMode.STOP_AFTER_CURVE, tok_sub.mode
+        assert tok_sub.is_active_abort is False
+finally:
+    signal.set_wakeup_fd = orig_sw
+    signal.signal(signal.SIGINT, prev_h2)
+
+assert _SIGINT_WAKEUP_HUB._refcount == 0
+assert _SIGINT_WAKEUP_HUB._subscribers == []
+assert _SIGINT_WAKEUP_HUB._thread is None
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+
+
+def test_monotonic_post_commit_verdict_and_cli_durability_disclosure(tmp_path, monkeypatch, capsys):
+    """Post-rename verdict is monotonic across transient 2nd reads, and CLI discloses it."""
+    import pyvar3.storage.run_store as run_store_mod
+    from pyvar3.cli import main as cli_main
+    from pyvar3.storage.run_store import RunStore
+
+    plan = ExperimentPlan(
+        name="monotonic_commit_and_cli",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 1. Post-rename COMPLETED SIGINT + transient 2nd read error preserves COMPLETED monotonically.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend1 = E5270BBackend(
+        "MOCK::MONOTONIC_POST_COMMIT",
+        safety_latch=SafetyLatch("MOCK::MONOTONIC_POST_COMMIT", state_dir=tmp_path / "l1"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu1),
+    )
+    orig_replace = os.replace
+    orig_read_text = Path.read_text
+    state1 = {"renamed": False, "reads": 0}
+
+    def _sigint_after_rename(src, dst):
+        if Path(dst).name == "status.json":
+            try:
+                raw_txt = orig_read_text(Path(src), encoding="utf-8")
+                if '"COMPLETED"' in raw_txt and not state1["renamed"]:
+                    res = orig_replace(src, dst)
+                    state1["renamed"] = True
+                    signal.raise_signal(signal.SIGINT)
+                    return res
+            except OSError:
+                pass
+        return orig_replace(src, dst)
+
+    def _fail_second_status_read(self, *args, **kwargs):
+        if self.name == "status.json" and state1["renamed"]:
+            state1["reads"] += 1
+            if state1["reads"] >= 2:
+                raise OSError("transient 2nd status read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _sigint_after_rename)
+        mp.setattr(Path, "read_text", _fail_second_status_read)
+        prev_h = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with pytest.raises(KeyboardInterrupt) as exc1:
+                SweepEngine(backend1).run(plan, tmp_path / "runs1")
+        finally:
+            signal.signal(signal.SIGINT, prev_h)
+
+    assert state1["renamed"] is True
+    assert state1["reads"] == 1
+    assert getattr(exc1.value, "post_commit_interrupt", False) is True
+    assert getattr(exc1.value, "durability_confirmed", True) is False
+    assert getattr(exc1.value, "final_state", None) == "COMPLETED"
+    rec1 = RunStore.recover(getattr(exc1.value, "run_dir"))
+    assert rec1.status["state"] == "COMPLETED"
+    assert rec1.status_valid is True
+    assert rec1.shutdown_verified is True
+
+    # 2. If 1st post-replace read itself fails, commit state stays 'uncertain' (not FAILED).
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend2 = E5270BBackend(
+        "MOCK::UNCERTAIN_COMMIT",
+        safety_latch=SafetyLatch("MOCK::UNCERTAIN_COMMIT", state_dir=tmp_path / "l2"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu2),
+    )
+    state2 = {"renamed": False, "downgrades": 0}
+
+    def _sigint_and_unreadable(src, dst):
+        if Path(dst).name == "status.json":
+            if state2["renamed"]:
+                state2["downgrades"] += 1
+            raw_txt = orig_read_text(Path(src), encoding="utf-8")
+            if '"COMPLETED"' in raw_txt and not state2["renamed"]:
+                res = orig_replace(src, dst)
+                state2["renamed"] = True
+                signal.raise_signal(signal.SIGINT)
+                return res
+        return orig_replace(src, dst)
+
+    probe_blocked = {"block": True}
+
+    def _fail_first_read(self, *args, **kwargs):
+        if probe_blocked["block"] and self.name == "status.json" and state2["renamed"]:
+            raise OSError("unreadable on 1st post-rename probe")
+        return orig_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _sigint_and_unreadable)
+        mp.setattr(Path, "read_text", _fail_first_read)
+        prev_h = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with pytest.raises(KeyboardInterrupt) as exc2:
+                SweepEngine(backend2).run(plan, tmp_path / "runs2")
+        finally:
+            signal.signal(signal.SIGINT, prev_h)
+            probe_blocked["block"] = False
+
+    assert state2 == {"renamed": True, "downgrades": 0}, state2
+    assert getattr(exc2.value, "commit_state_uncertain", False) is True
+    assert getattr(exc2.value, "durability_confirmed", True) is False
+    assert getattr(exc2.value, "final_state", None) == "UNKNOWN"
+    rec2 = RunStore.recover(getattr(exc2.value, "run_dir"))
+    assert rec2.status["state"] == "COMPLETED"
+
+    # 3. CLI discloses unconfirmed durability for both post-rename StorageError & KeyboardInterrupt.
+    plan_file = tmp_path / "cli_plan.json"
+    plan_file.write_text(json.dumps(plan.to_dict(), indent=2), encoding="utf-8")
+
+    orig_fsync_dir = run_store_mod._fsync_directory
+    fs_done = {"fired": False}
+
+    def _fail_completed_dir_fsync(directory):
+        sp = Path(directory) / "status.json"
+        if not fs_done["fired"] and sp.is_file():
+            try:
+                if json.loads(sp.read_text(encoding="utf-8")).get("state") == "COMPLETED":
+                    fs_done["fired"] = True
+                    raise OSError(errno.EIO, "cli dir fsync failed")
+            except ValueError:
+                pass
+        return orig_fsync_dir(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(run_store_mod, "_fsync_directory", _fail_completed_dir_fsync)
+        capsys.readouterr()
+        rc_err = cli_main(
+            [
+                "run",
+                str(plan_file),
+                "--resource",
+                "sim://e5270b-resistor",
+                "--out-dir",
+                str(tmp_path / "cli_fs"),
+            ]
+        )
+    err_out = capsys.readouterr().err
+    assert rc_err == 2
+    assert "COMPLETED" in err_out and "durability" in err_out.lower()
+
+    # Also verify CLI discloses uncertainty when post-rename durability fails AND read fails
+    # (commit_state_uncertain), and when KeyboardInterrupt lands post-rename in _cmd_run.
+    cli_unc = {"renamed": False}
+
+    def _cli_uncertain_replace(src, dst):
+        if Path(dst).name == "status.json":
+            raw_txt = orig_read_text(Path(src), encoding="utf-8")
+            if '"COMPLETED"' in raw_txt and not cli_unc["renamed"]:
+                cli_unc["renamed"] = True
+        return orig_replace(src, dst)
+
+    def _cli_fail_probe(self, *args, **kwargs):
+        if self.name == "status.json" and cli_unc["renamed"]:
+            raise OSError("cli post-replace read failed")
+        return orig_read_text(self, *args, **kwargs)
+
+    def _cli_raise_eio_after_replace(src, dst):
+        res = _cli_uncertain_replace(src, dst)
+        if Path(dst).name == "status.json" and cli_unc["renamed"]:
+            raise OSError(errno.EIO, "injected post-replace replace error")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _cli_raise_eio_after_replace)
+        mp.setattr(Path, "read_text", _cli_fail_probe)
+        capsys.readouterr()
+        rc_unc = cli_main(
+            [
+                "run",
+                str(plan_file),
+                "--resource",
+                "sim://e5270b-resistor",
+                "--out-dir",
+                str(tmp_path / "cli_unc"),
+            ]
+        )
+    unc_out = capsys.readouterr().err
+    assert rc_unc == 2
+    assert "COMPLETED" in unc_out and "uncertain" in unc_out.lower()
+
+    cli_sig = {"fired": False}
+
+    def _cli_post_rename_sigint(src, dst):
+        if Path(dst).name == "status.json":
+            raw_txt = orig_read_text(Path(src), encoding="utf-8")
+            if '"COMPLETED"' in raw_txt and not cli_sig["fired"]:
+                orig_replace(src, dst)
+                cli_sig["fired"] = True
+                raise KeyboardInterrupt("post-rename interrupt")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", _cli_post_rename_sigint)
+        capsys.readouterr()
+        rc_sig = cli_main(
+            [
+                "run",
+                str(plan_file),
+                "--resource",
+                "sim://e5270b-resistor",
+                "--out-dir",
+                str(tmp_path / "cli_ki"),
+            ]
+        )
+    sig_out = capsys.readouterr().err
+    assert rc_sig == 130
+    assert "COMPLETED" in sig_out and "durability" in sig_out.lower()

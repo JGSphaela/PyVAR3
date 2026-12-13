@@ -658,3 +658,29 @@ def test_compiled_channel_provenance_and_auto_current_range_defaults():
     }
     assert by_role["Drain"]["actual_current_range"] == "unknown"
     assert by_role["Drain"]["source_compliance_a"] == pytest.approx(0.05)
+
+
+def test_compiler_rejects_padded_sdk_terminal_roles():
+    """Direct SDK ExperimentPlan objects with leading/trailing role whitespace are rejected."""
+    padded_plan = ExperimentPlan(
+        name="padded_role_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role=" Force ", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role=" Force ",
+            start_v=0.0,
+            stop_v=0.4,
+            steps=9,
+            current_compliance_a=0.01,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={" Force ": 1.0, "Return": 1.0},
+            max_abs_current_by_role={" Force ": 0.02, "Return": 0.02},
+        ),
+    )
+    with pytest.raises(PlanValidationError, match="leading or trailing whitespace"):
+        PlanCompiler.compile(padded_plan, default_lab_e5270b_inventory())

@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import queue
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -28,6 +30,7 @@ from pyvar3.exceptions import (
     ResourceBusyError,
     SafetyLatchError,
     ShutdownError,
+    StorageError,
     TransportError,
 )
 from pyvar3.experiment.plan import (
@@ -7113,8 +7116,10 @@ SweepEngine(backend).run(plan, run_root)
     run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
     assert len(run_dirs) == 1
     rec = RunStore.recover(run_dirs[0])
-    assert rec.status_valid is True
-    assert rec.status["state"] == "FAILED"
+    assert rec.status_valid is False
+    assert rec.shutdown_verified is True
+    assert rec.status["state"] == "FINALIZING"
+    assert rec.status["error"] is None
     assert rec.status["shutdown_report"]["confirmed_safe"] is True
     assert len(rec.dataframe) == 5
 
@@ -7689,13 +7694,9 @@ finally:
         rec = RunStore.recover(run_dirs[0])
         assert rec.shutdown_verified is True
         assert rec.status["shutdown_report"]["confirmed_safe"] is True
-        if mode == "double_in_plus_hook":
-            assert rec.status_valid is True
-            assert rec.status["state"] == "FAILED"
-        else:
-            assert rec.status_valid is False
-            assert rec.status["state"] == "FINALIZING"
-            assert rec.status["error"] is None
+        assert rec.status_valid is False
+        assert rec.status["state"] == "FINALIZING"
+        assert rec.status["error"] is None
         assert len(rec.dataframe) == 9
 
 
@@ -8018,13 +8019,9 @@ SweepEngine(backend).run(
             assert rec.shutdown_verified is True
             assert rec.status["shutdown_report"]["confirmed_safe"] is True
             assert len(rec.dataframe) == 9
-            if sig_mode == "double":
-                assert rec.status_valid is True
-                assert rec.status["state"] == "FAILED"
-            else:
-                assert rec.status_valid is False
-                assert rec.status["state"] == "FINALIZING"
-                assert rec.status["error"] is None
+            assert rec.status_valid is False
+            assert rec.status["state"] == "FINALIZING"
+            assert rec.status["error"] is None
 
 
 def test_live_reader_during_healthy_hook_and_observer_never_sees_terminal_failed(
@@ -8177,3 +8174,584 @@ def test_live_reader_during_healthy_hook_and_observer_never_sees_terminal_failed
     assert fin_rec_b.status_valid is True
     assert fin_rec_b.shutdown_verified is True
     assert fin_rec_b.status["state"] == "COMPLETED"
+
+
+def test_worker_sigint_guard_aborts_during_gil_releasing_native_c_callback(tmp_path):
+    """C-level wakeup fd must abort worker even while callback blocks in GIL-releasing C code."""
+    child_code = """
+import hashlib
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    CancellationToken,
+    SafetyLatch,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+mode = sys.argv[1]
+run_root = Path(sys.argv[2])
+latch_dir = Path(sys.argv[3])
+trace_file = Path(sys.argv[4])
+
+t_cal0 = time.monotonic()
+hashlib.pbkdf2_hmac("sha256", b"pyvar3-pw", b"pyvar3-salt", 150_000)
+t_cal = time.monotonic() - t_cal0
+c_iters = max(200_000, int(0.75 / max(t_cal, 1e-4) * 150_000))
+
+if mode == "sig_dfl":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+elif mode == "custom_exit":
+    def _custom_exit(signum, _frame):
+        del signum
+        os._exit(130)
+    signal.signal(signal.SIGINT, _custom_exit)
+elif mode in ("default_int", "bridge"):
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+plan = ExperimentPlan(
+    name=f"c_call_{mode}",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=1.0, steps=11, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+        max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.10,
+)
+tr = MockVisaTransport(emu)
+orig_write = tr.write
+
+def _record_write(cmd):
+    upper = cmd.strip().upper()
+    with trace_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"{time.monotonic():.6f} CMD {upper}\\n")
+    orig_write(cmd)
+
+tr.write = _record_write  # type: ignore[method-assign]
+tag = f"MOCK::CCALL_{mode.upper()}"
+backend = E5270BBackend(
+    tag,
+    safety_latch=SafetyLatch(tag, state_dir=latch_dir),
+    transport_factory=lambda _r, _t: tr,
+)
+
+tok = CancellationToken()
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+def _c_blocking_cb():
+    def _sender():
+        time.sleep(0.08)
+        _deliver_sigint()
+        if mode == "bridge":
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl and not tok.is_cancelled:
+                time.sleep(0.01)
+            _deliver_sigint()
+
+    threading.Thread(target=_sender, daemon=True).start()
+    try:
+        hashlib.pbkdf2_hmac("sha256", b"pyvar3-pw", b"pyvar3-salt", c_iters)
+    finally:
+        with trace_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.monotonic():.6f} CB_DONE\\n")
+
+q = SweepCallbackQueue()
+if mode == "bridge":
+    with SigintCancellationBridge(tok, stream=sys.stderr):
+        try:
+            q.run_on_worker(
+                SweepEngine(backend),
+                plan,
+                run_root,
+                cancel_token=tok,
+                on_xe_in_flight=_c_blocking_cb,
+            )
+        except MeasurementAbortedError:
+            sys.stdout.write("GOT_ABORTED\\n")
+            sys.exit(1)
+elif mode == "default_int":
+    try:
+        q.run_on_worker(
+            SweepEngine(backend),
+            plan,
+            run_root,
+            cancel_token=tok,
+            on_xe_in_flight=_c_blocking_cb,
+        )
+    except KeyboardInterrupt:
+        sys.stdout.write("GOT_KBD_INT\\n")
+        sys.exit(1)
+else:
+    q.run_on_worker(
+        SweepEngine(backend),
+        plan,
+        run_root,
+        cancel_token=tok,
+        on_xe_in_flight=_c_blocking_cb,
+    )
+"""
+    for mode in ("sig_dfl", "custom_exit", "default_int", "bridge"):
+        case_dir = tmp_path / f"ccall_{mode}"
+        run_root = case_dir / "runs"
+        latch_dir = case_dir / "latch"
+        trace_file = case_dir / "trace.txt"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                mode,
+                str(run_root),
+                str(latch_dir),
+                str(trace_file),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if mode == "sig_dfl":
+            if os.name == "nt":
+                assert proc.returncode != 0
+            else:
+                assert proc.returncode == -signal.SIGINT, (
+                    f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                )
+        elif mode == "custom_exit":
+            assert proc.returncode == 130, (
+                f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+        elif mode == "default_int":
+            assert proc.returncode == 1 and "GOT_KBD_INT" in proc.stdout, (
+                f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+        else:
+            assert proc.returncode == 1 and "GOT_ABORTED" in proc.stdout, (
+                f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+
+        trace_lines = trace_file.read_text(encoding="utf-8").splitlines()
+        cmds = [ln.split(" CMD ", 1)[1] for ln in trace_lines if " CMD " in ln]
+        assert "AB" in cmds, f"[{mode}] expected AB command, cmds={cmds}"
+        assert "IN" in cmds and "CL" in cmds
+
+        if os.name != "nt":
+            ab_t = next(float(ln.split()[0]) for ln in trace_lines if " CMD AB" in ln)
+            cb_t = next(float(ln.split()[0]) for ln in trace_lines if " CB_DONE" in ln)
+            assert ab_t < cb_t, f"[{mode}] AB ran at {ab_t} after CB_DONE at {cb_t}"
+
+        tag = f"MOCK::CCALL_{mode.upper()}"
+        assert SafetyLatch(tag, state_dir=latch_dir).snapshot().state == SafetyState.SAFE
+
+        run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(run_dirs) == 1
+        rec = RunStore.recover(run_dirs[0])
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert rec.status["state"] == "ABORTED"
+        assert rec.status["shutdown_report"]["confirmed_safe"] is True
+        assert len(rec.dataframe) < 11
+
+
+def test_nested_sweep_callback_queues_both_abort_on_single_sigint(tmp_path):
+    """One external SIGINT during nested SweepCallbackQueue runs must abort BOTH runs cleanly."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import CancellationToken, SafetyLatch
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+mode = sys.argv[1]
+outer_runs = Path(sys.argv[2])
+inner_runs = Path(sys.argv[3])
+outer_latch_dir = Path(sys.argv[4])
+inner_latch_dir = Path(sys.argv[5])
+outer_trace = Path(sys.argv[6])
+inner_trace = Path(sys.argv[7])
+
+if mode == "sig_dfl":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+elif mode == "custom_exit":
+    def _custom_exit(signum, _frame):
+        del signum
+        os._exit(130)
+    signal.signal(signal.SIGINT, _custom_exit)
+
+def _make_plan(name):
+    return ExperimentPlan(
+        name=name,
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=11, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+emu_outer = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.10,
+)
+tr_outer = MockVisaTransport(emu_outer)
+orig_write_outer = tr_outer.write
+def _w_outer(cmd):
+    with outer_trace.open("a", encoding="utf-8") as fh:
+        fh.write(cmd.strip().upper() + "\\n")
+    orig_write_outer(cmd)
+tr_outer.write = _w_outer  # type: ignore[method-assign]
+backend_outer = E5270BBackend(
+    "MOCK::NESTED_OUTER",
+    safety_latch=SafetyLatch("MOCK::NESTED_OUTER", state_dir=outer_latch_dir),
+    transport_factory=lambda _r, _t: tr_outer,
+)
+
+emu_inner = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.10,
+)
+tr_inner = MockVisaTransport(emu_inner)
+orig_write_inner = tr_inner.write
+def _w_inner(cmd):
+    with inner_trace.open("a", encoding="utf-8") as fh:
+        fh.write(cmd.strip().upper() + "\\n")
+    orig_write_inner(cmd)
+tr_inner.write = _w_inner  # type: ignore[method-assign]
+backend_inner = E5270BBackend(
+    "MOCK::NESTED_INNER",
+    safety_latch=SafetyLatch("MOCK::NESTED_INNER", state_dir=inner_latch_dir),
+    transport_factory=lambda _r, _t: tr_inner,
+)
+
+tok_outer = CancellationToken()
+tok_inner = CancellationToken()
+q_outer = SweepCallbackQueue()
+q_inner = SweepCallbackQueue()
+
+def _inner_cb():
+    def _send_one():
+        time.sleep(0.08)
+        if os.name == "nt":
+            signal.raise_signal(signal.SIGINT)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+    threading.Thread(target=_send_one, daemon=True).start()
+    time.sleep(0.5)
+
+def _outer_cb():
+    try:
+        q_inner.run_on_worker(
+            SweepEngine(backend_inner),
+            _make_plan("nested_inner"),
+            inner_runs,
+            cancel_token=tok_inner,
+            on_xe_in_flight=_inner_cb,
+        )
+    except Exception:
+        pass
+
+q_outer.run_on_worker(
+    SweepEngine(backend_outer),
+    _make_plan("nested_outer"),
+    outer_runs,
+    cancel_token=tok_outer,
+    on_xe_in_flight=_outer_cb,
+)
+"""
+    for mode in ("sig_dfl", "custom_exit"):
+        case_dir = tmp_path / f"nested_{mode}"
+        outer_runs = case_dir / "outer_runs"
+        inner_runs = case_dir / "inner_runs"
+        outer_latch_dir = case_dir / "outer_latch"
+        inner_latch_dir = case_dir / "inner_latch"
+        outer_trace = case_dir / "outer_trace.txt"
+        inner_trace = case_dir / "inner_trace.txt"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                mode,
+                str(outer_runs),
+                str(inner_runs),
+                str(outer_latch_dir),
+                str(inner_latch_dir),
+                str(outer_trace),
+                str(inner_trace),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if mode == "sig_dfl":
+            if os.name == "nt":
+                assert proc.returncode != 0
+            else:
+                assert proc.returncode == -signal.SIGINT, (
+                    f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                )
+        else:
+            assert proc.returncode == 130, (
+                f"[{mode}] rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+
+        assert "AB" in outer_trace.read_text(encoding="utf-8").splitlines()
+        assert "AB" in inner_trace.read_text(encoding="utf-8").splitlines()
+        assert SafetyLatch("MOCK::NESTED_OUTER", state_dir=outer_latch_dir).snapshot().state == (
+            SafetyState.SAFE
+        )
+        assert SafetyLatch("MOCK::NESTED_INNER", state_dir=inner_latch_dir).snapshot().state == (
+            SafetyState.SAFE
+        )
+
+        for label, root in (("outer", outer_runs), ("inner", inner_runs)):
+            run_dirs = [p for p in root.iterdir() if p.is_dir()]
+            assert len(run_dirs) == 1, f"[{mode}/{label}] expected 1 run_dir, got {run_dirs}"
+            rec = RunStore.recover(run_dirs[0])
+            assert rec.status_valid is True
+            assert rec.shutdown_verified is True
+            assert rec.status["state"] == "ABORTED"
+            assert rec.status["shutdown_report"]["confirmed_safe"] is True
+            assert len(rec.dataframe) < 11
+
+
+def test_logging_custom_sigint_during_terminal_disconnect_stays_finalizing_until_completed(
+    tmp_path, capsys
+):
+    """Pending logging-only custom handler stays FINALIZING through observers and replay."""
+    plan = ExperimentPlan(
+        name="logging_sigint_finalizing",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    orig_write = tr.write
+    in_fired = {"done": False}
+
+    def _trig_on_in(cmd):
+        if cmd.strip().upper().startswith("IN") and not in_fired["done"]:
+            in_fired["done"] = True
+            signal.raise_signal(signal.SIGINT)
+        orig_write(cmd)
+
+    tr.write = _trig_on_in  # type: ignore[method-assign]
+    run_root = tmp_path / "runs"
+    backend = E5270BBackend(
+        "MOCK::LOG_HANDLER_FIN",
+        safety_latch=SafetyLatch("MOCK::LOG_HANDLER_FIN", state_dir=tmp_path / "latch"),
+        transport_factory=lambda _r, _t: tr,
+    )
+
+    observed: list[tuple[str, Any, int, dict[str, Any]]] = []
+
+    def _capture_live(label: str) -> None:
+        run_dirs = [p for p in run_root.iterdir() if p.is_dir()]
+        assert len(run_dirs) == 1
+        rec_mid = RunStore.recover(run_dirs[0])
+        capsys.readouterr()
+        rc_mid = cli_main(["recover", str(run_dirs[0])])
+        cli_mid = json.loads(capsys.readouterr().out)
+        observed.append((label, rec_mid, rc_mid, cli_mid))
+
+    def _logging_only_handler(signum, _frame):
+        del signum
+        _capture_live("custom_handler_replay")
+
+    prev_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _logging_only_handler)
+    try:
+        res = SweepEngine(backend).run(
+            plan,
+            run_root,
+            on_chunk=lambda _ch: _capture_live("on_chunk"),
+            on_progress=lambda _c, _tot, _el: _capture_live("on_progress"),
+        )
+    finally:
+        signal.signal(signal.SIGINT, prev_handler)
+
+    assert [lbl for lbl, *_ in observed] == ["on_chunk", "on_progress", "custom_handler_replay"]
+    for label, rec_mid, rc_mid, cli_mid in observed:
+        assert rec_mid.status["state"] == "FINALIZING", label
+        assert rec_mid.status["error"] is None, label
+        assert rec_mid.status_valid is False, label
+        assert rec_mid.shutdown_verified is True, label
+        assert rec_mid.status["shutdown_report"]["confirmed_safe"] is True, label
+        assert len(rec_mid.dataframe) == 9, label
+        assert rc_mid == 2, label
+        assert cli_mid["state"] == "UNVERIFIED", label
+        assert cli_mid["unverified_status_state"] == "FINALIZING", label
+        assert cli_mid["shutdown_verified"] is True, label
+
+    assert res.final_state == "COMPLETED"
+    fin_rec = RunStore.recover(res.run_dir)
+    assert fin_rec.status_valid is True
+    assert fin_rec.shutdown_verified is True
+    assert fin_rec.status["state"] == "COMPLETED"
+    assert len(fin_rec.dataframe) == 9
+
+
+def test_transient_pre_observer_finalizing_failure_still_writes_post_close_failed_status(
+    tmp_path, monkeypatch
+):
+    """One transient FINALIZING replace failure must still write post-close terminal FAILED."""
+    plan = ExperimentPlan(
+        name="transient_finalizing_err",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    run_root = tmp_path / "runs"
+    backend = E5270BBackend(
+        "MOCK::TRANSIENT_FIN",
+        safety_latch=SafetyLatch("MOCK::TRANSIENT_FIN", state_dir=tmp_path / "latch"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+
+    orig_replace = os.replace
+    failed_once = {"done": False}
+
+    def _fail_once_on_finalizing(src, dst):
+        dst_path = Path(dst)
+        if dst_path.name == "status.json" and not failed_once["done"]:
+            try:
+                payload = Path(src).read_text(encoding="utf-8")
+            except OSError:
+                payload = ""
+            if '"FINALIZING"' in payload:
+                failed_once["done"] = True
+                raise OSError("transient status.json replace failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_once_on_finalizing)
+
+    seen_callbacks = {"chunk": 0, "progress": 0}
+    with pytest.raises(StorageError, match="transient status.json replace failure") as exc_info:
+        SweepEngine(backend).run(
+            plan,
+            run_root,
+            on_chunk=lambda _ch: seen_callbacks.__setitem__("chunk", seen_callbacks["chunk"] + 1),
+            on_progress=lambda _c, _t, _e: seen_callbacks.__setitem__(
+                "progress", seen_callbacks["progress"] + 1
+            ),
+        )
+
+    assert failed_once["done"] is True
+    assert seen_callbacks == {"chunk": 1, "progress": 1}
+    assert backend.session.is_open is False
+    assert backend.safety_latch.snapshot().state == SafetyState.SAFE
+
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    sd_rep = getattr(exc_info.value, "shutdown_report", None)
+    assert sd_rep is not None and sd_rep.confirmed_safe is True
+
+    rec = RunStore.recover(run_dir)
+    assert rec.status_valid is True
+    assert rec.shutdown_verified is True
+    assert rec.status["state"] == "FAILED"
+    assert "transient status.json replace failure" in (rec.status.get("error") or "")
+    assert rec.status["shutdown_report"]["confirmed_safe"] is True
+    assert len(rec.dataframe) == 9

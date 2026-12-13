@@ -460,11 +460,14 @@ class SweepCallbackQueue:
                     cleanup_retry_count = 0
                     abort_issued = False
                     try:
-                        with _defer_sigint_during_shutdown() as start_sigint:
-                            worker.start()
-                            worker_started = True
-                        if start_sigint.received:
-                            raise KeyboardInterrupt("SIGINT received while starting VISA worker")
+                        if not worker_sigint_guard.poll_received():
+                            with _defer_sigint_during_shutdown() as start_sigint:
+                                worker.start()
+                                worker_started = True
+                            if start_sigint.received:
+                                raise KeyboardInterrupt(
+                                    "SIGINT received while starting VISA worker"
+                                )
 
                         while not worker_sigint_guard.poll_received():
                             while True:
@@ -911,7 +914,8 @@ class SweepEngine:
             deferred_logs: list[tuple[int, str, tuple[Any, ...]]] = []
             teardown_interrupt: BaseException | None = None
             teardown_sigint_state: _SigintDeferState | None = None
-            pre_finalize_failed = False
+            pre_observer_checkpoint_failed = False
+            post_close_finalize_failed = False
             provisional_checkpoint: tuple[str, str | None, tuple[str, ...]] | None = None
             provisional_final_state = "FAILED"
 
@@ -1028,10 +1032,13 @@ class SweepEngine:
                 ck_close_errors: tuple[str, ...],
                 *,
                 non_terminal: bool = False,
+                pre_observer: bool = False,
             ) -> None:
-                nonlocal primary_exc, pre_finalize_failed
+                nonlocal primary_exc, pre_observer_checkpoint_failed, post_close_finalize_failed
                 nonlocal provisional_checkpoint, provisional_final_state
-                if pre_finalize_failed or shutdown_report is None:
+                if shutdown_report is None or post_close_finalize_failed:
+                    return
+                if pre_observer and pre_observer_checkpoint_failed:
                     return
                 ck_key = (
                     ("FINALIZING", None, ck_close_errors)
@@ -1064,7 +1071,29 @@ class SweepEngine:
                     )
                     if primary_exc is None:
                         primary_exc = fin_exc
-                    pre_finalize_failed = True
+                    elif fin_exc is not primary_exc:
+                        attach_exception_note(
+                            primary_exc,
+                            f"RunStore checkpoint finalization also failed: {fin_exc}",
+                        )
+                    if pre_observer:
+                        pre_observer_checkpoint_failed = True
+                    else:
+                        post_close_finalize_failed = True
+
+            def _has_pending_custom_sigint(active_defer: _SigintDeferState | None) -> bool:
+                if teardown_interrupt is not None:
+                    return False
+                sig_state = teardown_sigint_state
+                if sig_state is None and active_defer is not None and active_defer.poll_received():
+                    sig_state = active_defer
+                if sig_state is None:
+                    return False
+                return (
+                    not sig_state.is_default_handler
+                    and not sig_state.is_native_default
+                    and callable(sig_state.prev_handler)
+                )
 
             def _persist_pre_observer_checkpoint() -> None:
                 nonlocal teardown_sigint_state
@@ -1081,23 +1110,46 @@ class SweepEngine:
                             "FAILED",
                             str(primary_exc) or type(primary_exc).__name__,
                             (),
+                            pre_observer=True,
                         )
                     elif aborted_flag:
-                        _persist_checkpoint("ABORTED", f"Aborted ({abort_mode})", ())
+                        _persist_checkpoint(
+                            "ABORTED",
+                            f"Aborted ({abort_mode})",
+                            (),
+                            pre_observer=True,
+                        )
                     elif not shutdown_report.confirmed_safe:
                         _persist_checkpoint(
                             "FAILED",
                             "; ".join(shutdown_report.errors) or shutdown_report.reason,
                             (),
+                            pre_observer=True,
                         )
                     elif interrupted_now:
-                        _persist_checkpoint(
-                            "FAILED",
-                            "Interrupted during safe shutdown teardown",
-                            (),
-                        )
+                        if _has_pending_custom_sigint(ckpt_sigint):
+                            _persist_checkpoint(
+                                "FINALIZING",
+                                None,
+                                (),
+                                non_terminal=True,
+                                pre_observer=True,
+                            )
+                        else:
+                            _persist_checkpoint(
+                                "FAILED",
+                                "Interrupted during safe shutdown teardown",
+                                (),
+                                pre_observer=True,
+                            )
                     else:
-                        _persist_checkpoint("FINALIZING", None, (), non_terminal=True)
+                        _persist_checkpoint(
+                            "FINALIZING",
+                            None,
+                            (),
+                            non_terminal=True,
+                            pre_observer=True,
+                        )
                 if ckpt_sigint.received and teardown_sigint_state is None:
                     teardown_sigint_state = ckpt_sigint
 
@@ -1677,11 +1729,19 @@ class SweepEngine:
                         close_errors,
                     )
                 elif teardown_interrupted_now:
-                    _persist_checkpoint(
-                        "FAILED",
-                        "Interrupted during safe shutdown teardown",
-                        close_errors,
-                    )
+                    if _has_pending_custom_sigint(teardown_sigint):
+                        _persist_checkpoint(
+                            "FINALIZING",
+                            None,
+                            close_errors,
+                            non_terminal=True,
+                        )
+                    else:
+                        _persist_checkpoint(
+                            "FAILED",
+                            "Interrupted during safe shutdown teardown",
+                            close_errors,
+                        )
                 elif has_user_hook_waits:
                     _persist_checkpoint("FINALIZING", None, close_errors, non_terminal=True)
                 else:
@@ -1754,9 +1814,10 @@ class SweepEngine:
                 and not teardown_sigint_state.is_native_default
             ):
                 _persist_checkpoint(
-                    "FAILED",
-                    "Interrupted during safe shutdown teardown",
+                    "FINALIZING",
+                    None,
                     close_errors,
+                    non_terminal=True,
                 )
                 if primary_exc is None:
                     replayed_sig_done = True
@@ -1794,7 +1855,7 @@ class SweepEngine:
                 req_state = "COMPLETED"
                 err_str = None
 
-            if pre_finalize_failed:
+            if post_close_finalize_failed:
                 final_state = "FAILED"
             elif provisional_checkpoint == (req_state, err_str, close_errors):
                 final_state = provisional_final_state
@@ -1817,6 +1878,11 @@ class SweepEngine:
                     final_state = "FAILED"
                     if primary_exc is None:
                         primary_exc = fin_exc
+                    elif fin_exc is not primary_exc:
+                        attach_exception_note(
+                            primary_exc,
+                            f"RunStore finalization also failed: {fin_exc}",
+                        )
 
             # Outputs are safe, VISA closed, and checkpoint finalized: now flush deferred logs.
             _flush_all_logs()

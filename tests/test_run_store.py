@@ -2552,3 +2552,261 @@ def test_derivative_csv_export_and_reader_preserve_hash_role_names(tmp_path):
     assert list(df_reader.columns) == list(df_comment.columns)
     assert meta["integrity_clean"] is True
     assert meta["state"] == "COMPLETED"
+
+
+def test_run_store_post_replace_status_downgrade_guard_and_terminal_validation(
+    tmp_path, monkeypatch
+):
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.instruments.safety import _fsync_directory
+
+    plan = ExperimentPlan(
+        name="status_guard",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+    valid_sd = ShutdownReport(confirmed_safe=True, reason="ok")
+
+    # 1. finalize() rejects non-terminal "FINALIZING".
+    st1 = RunStore.create_run(tmp_path / "r_nonterm", compiled, inv, plan)
+    with pytest.raises(StorageError, match="Invalid terminal status"):
+        st1.finalize("FINALIZING", shutdown_report=valid_sd)
+
+    # 2. Aborted run with close_errors after checkpoint_shutdown -> "FAILED" (no downgrade).
+    st2 = RunStore.create_run(tmp_path / "r_abort_close_err", compiled, inv, plan)
+    assert (
+        st2.checkpoint_shutdown(shutdown_report=valid_sd, close_errors=("VISA close failed",))
+        == "FAILED"
+    )
+    assert (
+        st2.finalize(
+            "ABORTED",
+            shutdown_report=valid_sd,
+            error="User cancelled",
+            close_errors=("VISA close failed",),
+        )
+        == "FAILED"
+    )
+
+    # 3. Post-replace fsync_dir failure still blocks downgrade; pre-replace failure restores state.
+    import pyvar3.storage.run_store as rs_mod
+
+    st3 = RunStore.create_run(tmp_path / "r_post_replace", compiled, inv, plan)
+    real_fsync = _fsync_directory
+    fail_on_status_sync = {"active": True}
+
+    def _fail_post_replace(directory: Path) -> None:
+        status_file = st3.run_dir / "status.json"
+        if fail_on_status_sync["active"] and directory == st3.run_dir and status_file.exists():
+            # status.json already exists before replace in RunStore.create_run(); fail only after
+            # replace wrote "FAILED" to status.json!
+            if json.loads(st3.status_path.read_text(encoding="utf-8")).get("state") == "FAILED":
+                raise OSError(5, "injected post-replace dir sync failure")
+        real_fsync(directory)
+
+    monkeypatch.setattr(rs_mod, "_fsync_directory", _fail_post_replace)
+    with pytest.raises(StorageError, match="injected post-replace dir sync failure"):
+        st3.checkpoint_shutdown(shutdown_report=valid_sd, close_errors=("close err",))
+    fail_on_status_sync["active"] = False
+    with pytest.raises(StorageError, match="Cannot downgrade"):
+        st3.checkpoint_shutdown(shutdown_report=valid_sd)
+    with pytest.raises(StorageError, match="Cannot finalize COMPLETED"):
+        st3.finalize("COMPLETED", shutdown_report=valid_sd)
+
+    st4 = RunStore.create_run(tmp_path / "r_pre_replace", compiled, inv, plan)
+
+    def _fail_pre_replace(*_args, **_kwargs):
+        raise OSError(5, "injected pre-replace failure")
+
+    monkeypatch.setattr(rs_mod, "_fsync_directory", real_fsync)
+    monkeypatch.setattr(rs_mod.os, "replace", _fail_pre_replace)
+    with pytest.raises(StorageError, match="injected pre-replace failure"):
+        st4.finalize("FAILED", shutdown_report=valid_sd, error="boom")
+    assert st4._provisional_state is None
+    assert st4._finalized is False
+
+
+def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_path):
+    plan = ExperimentPlan(
+        name="forensic_and_ts",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+    schema = compiled.execution_config.expected_schema
+    raw0 = (
+        "000DI+0.000000E+00,  WDv+0.000000E+00,"
+        "000DI+2.000000E-04,  EDv+2.000000E-01\r\n"
+    )
+    parsed0 = parse_sweep_response(raw0, schema)
+    assert parsed0.is_complete is True
+    parsed1_forensic = parse_sweep_response("", schema)
+    from dataclasses import replace as dc_replace
+
+    parsed1_forensic = dc_replace(
+        parsed1_forensic,
+        is_complete=False,
+        incomplete_reason="abort_readback_error",
+        anomalies=("abort readback failed",),
+    )
+
+    from pyvar3.storage.dataframe import build_chunk_dataframe
+
+    store = RunStore.create_run(tmp_path / "r_forensic", compiled, inv, plan)
+    df0 = build_chunk_dataframe(
+        chunk_id=0,
+        curve=compiled.curves[0],
+        compiled=compiled,
+        parsed=parsed0,
+        monotonic_s=1.25,
+        timestamp_utc="2026-01-01T00:00:01+00:00",
+    )
+    df1 = build_chunk_dataframe(
+        chunk_id=1,
+        curve=compiled.curves[1],
+        compiled=compiled,
+        parsed=parsed1_forensic,
+        monotonic_s=2.5,
+        timestamp_utc="2026-01-01T00:00:02+00:00",
+    )
+    store.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={"Return": 0.0},
+            constant_biases={},
+            parsed=parsed0,
+            dataframe=df0,
+            started_utc="2026-01-01T00:00:00+00:00",
+            completed_utc="2026-01-01T00:00:01+00:00",
+            monotonic_s=1.25,
+        )
+    )
+    store.commit_chunk(
+        SweepChunk(
+            chunk_id=1,
+            outer_coords={"Return": 0.1},
+            constant_biases={},
+            parsed=parsed1_forensic,
+            dataframe=df1,
+            started_utc="2026-01-01T00:00:01+00:00",
+            completed_utc="2026-01-01T00:00:02+00:00",
+            monotonic_s=2.5,
+        )
+    )
+    valid_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="aborted",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+    )
+    store.finalize(
+        "ABORTED",
+        shutdown_report=valid_sd,
+        error="aborted",
+    )
+
+    # Normal recovery skips forensic chunk 1 cleanly without spurious CSV/rebuild errors.
+    rec_ok = RunStore.recover(store.run_dir)
+    assert rec_ok.shutdown_verified is True
+    assert rec_ok.integrity_errors == ("Chunk 1 marked incomplete (abort_readback_error)",)
+    assert len(rec_ok.dataframe) == 2
+
+    # Tampered forensic_only flag or invalid type in chunks.jsonl MUST be rejected.
+    import shutil
+
+    tamper_forensic_dir = tmp_path / "r_forensic_tamper"
+    shutil.copytree(store.run_dir, tamper_forensic_dir)
+    jlines = (tamper_forensic_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    rec0_bad = json.loads(jlines[0])
+    rec0_bad["forensic_only"] = True  # invalid while row_count == 2 & is_complete == True
+    (tamper_forensic_dir / "chunks.jsonl").write_text(
+        json.dumps(rec0_bad) + "\n" + jlines[1] + "\n",
+        encoding="utf-8",
+    )
+    rec_for_bad = RunStore.recover(tamper_forensic_dir)
+    assert rec_for_bad.is_clean is False
+
+    tamper_type_dir = tmp_path / "r_forensic_type"
+    shutil.copytree(store.run_dir, tamper_type_dir)
+    jlines2 = (tamper_type_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    rec1_bad = json.loads(jlines2[1])
+    rec1_bad["forensic_only"] = "yes"
+    (tamper_type_dir / "chunks.jsonl").write_text(
+        jlines2[0] + "\n" + json.dumps(rec1_bad) + "\n",
+        encoding="utf-8",
+    )
+    assert RunStore.recover(tamper_type_dir).is_clean is False
+
+    # Tampering timestamp_utc or monotonic_s in data.csv (even with updated csv_sha256)
+    # MUST be flagged against raw/journal truth by RunStore.recover().
+    import hashlib
+
+    def _rewrite_csv_and_hash(target_dir: Path, old: str, new: str) -> None:
+        raw_bytes = (target_dir / "data.csv").read_text(encoding="utf-8").replace(old, new)
+        (target_dir / "data.csv").write_text(raw_bytes, encoding="utf-8")
+        data_slice = "".join(raw_bytes.splitlines(keepends=True)[1:]).encode("utf-8")
+        jlines_cur = (target_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+        r0 = json.loads(jlines_cur[0])
+        r0["csv_sha256"] = hashlib.sha256(data_slice).hexdigest()
+        (target_dir / "chunks.jsonl").write_text(
+            json.dumps(r0) + "\n" + jlines_cur[1] + "\n",
+            encoding="utf-8",
+        )
+
+    ts_tamper_dir = tmp_path / "r_ts_tamper"
+    shutil.copytree(store.run_dir, ts_tamper_dir)
+    _rewrite_csv_and_hash(
+        ts_tamper_dir, "2026-01-01T00:00:01+00:00", "2026-01-01T09:00:00+00:00"
+    )
+    rec_ts_bad = RunStore.recover(ts_tamper_dir)
+    assert rec_ts_bad.is_clean is False
+    assert any("timestamp_utc" in e for e in rec_ts_bad.integrity_errors)
+
+    mono_tamper_dir = tmp_path / "r_mono_tamper"
+    shutil.copytree(store.run_dir, mono_tamper_dir)
+    _rewrite_csv_and_hash(mono_tamper_dir, ",1.25,", ",9.99,")
+    rec_mono_bad = RunStore.recover(mono_tamper_dir)
+    assert rec_mono_bad.is_clean is False
+    assert any("monotonic_s" in e for e in rec_mono_bad.integrity_errors)
+
+    # Deleting data.csv STILL rebuilds chunk 0 cleanly while skipping forensic chunk 1.
+    raw_only_dir = tmp_path / "r_raw_only"
+    shutil.copytree(store.run_dir, raw_only_dir)
+    (raw_only_dir / "data.csv").unlink()
+    rec_raw = RunStore.recover(raw_only_dir)
+    assert len(rec_raw.dataframe) == 2
+    assert not any(
+        "chunk 1" in e.lower() and e != "Chunk 1 marked incomplete (abort_readback_error)"
+        for e in rec_raw.integrity_errors
+    )

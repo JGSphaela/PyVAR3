@@ -1333,9 +1333,16 @@ def test_competing_open_and_alias_resolution_do_not_close_shared_resource_manage
             self.queries.append(command)
             return "Keysight,E5270B,0,B.01.04\r\n"
 
-        def write(self, command: str) -> None:
+        def write(self, command: str) -> int:
             if self.closed or self._rm.closed:
                 raise RuntimeError("Handle invalidated because ResourceManager was closed")
+            self.queries.append(command)
+            return len((command + "\n").encode("ascii"))
+
+        def read(self) -> str:
+            if self.closed or self._rm.closed:
+                raise RuntimeError("Handle invalidated because ResourceManager was closed")
+            return "Keysight,E5270B,0,B.01.04\r\n"
 
         def read_stb(self) -> int:
             if self.closed or self._rm.closed:
@@ -12877,13 +12884,19 @@ emu = FlexInstrumentEmulator(
 )
 
 class _DisplaceAndSignalTransport(MockVisaTransport):
-    def __init__(self, emulator):
+    def __init__(self, emulator, *, displace_on_xe: bool = False):
         super().__init__(emulator)
         self._xe_done = False
+        self._displace_on_xe = displace_on_xe
     def write(self, cmd: str) -> None:
         super().write(cmd)
         if cmd.strip().upper() == "XE" and not self._xe_done:
             self._xe_done = True
+            if self._displace_on_xe:
+                _install_foreign_wakeup_owner()
+                _deliver_sigint()
+                time.sleep(0.05)
+                _deliver_sigint()
 
 backend = E5270BBackend(
     "MOCK::FOREIGN_WAKEUP",
@@ -12894,7 +12907,8 @@ with SigintCancellationBridge(tok, stream=sys.stderr):
     _install_foreign_wakeup_owner()
     assert not _SIGINT_WAKEUP_HUB.c_wakeup_live
 
-    # Nested bridge and worker launch fail closed when wakeup ownership was displaced.
+    # Nested bridge, worker launch, and direct SweepEngine.run() fail closed when wakeup
+    # ownership was displaced.
     nested_failed = False
     try:
         with SigintCancellationBridge(tok, stream=sys.stderr):
@@ -12912,6 +12926,14 @@ with SigintCancellationBridge(tok, stream=sys.stderr):
         worker_failed = True
     assert worker_failed is True
 
+    direct_failed = False
+    try:
+        SweepEngine(backend).run(plan, r"{tmp_path / 'fail_direct'}", cancel_token=tok)
+    except RuntimeError:
+        direct_failed = True
+    assert direct_failed is True
+    assert not backend.session.is_open
+
     # Two genuine SIGINTs via Python fallback still reach STOP_AFTER_CURVE -> ACTIVE_ABORT.
     _deliver_sigint()
     dl1 = time.monotonic() + 2.0
@@ -12924,18 +12946,45 @@ with SigintCancellationBridge(tok, stream=sys.stderr):
         time.sleep(0.01)
     assert tok.mode == CancelMode.ACTIVE_ABORT, tok.mode
 
-    # Running engine observes active abort before completion.
-    aborted = False
-    try:
-        SweepEngine(backend).run(plan, r"{tmp_path / 'aborted_run'}", cancel_token=tok)
-    except MeasurementAbortedError as exc:
-        aborted = True
-        assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
-    assert aborted is True
-
 # Teardown must NOT clobber foreign_fd!
 restored_check = signal.set_wakeup_fd(-1)
 assert restored_check == foreign_fd, (restored_check, foreign_fd)
+if loop is not None:
+    signal.set_wakeup_fd(foreign_fd)
+    loop.close()
+if foreign_r is not None:
+    foreign_r.close()
+if foreign_w is not None:
+    foreign_w.close()
+assert _ACTIVE_BRIDGE_TOKENS == []
+
+# 2b. Healthy launch followed by mid-run wakeup-FD displacement at XE still aborts cleanly
+# via Python SIGINT fallback without clobbering the foreign wakeup FD.
+tok_mid = CancellationToken()
+loop_mid = None
+foreign_r_mid = None
+foreign_w_mid = None
+emu_mid = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    step_delay_sim_s=0.05,
+)
+backend_mid = E5270BBackend(
+    "MOCK::FOREIGN_WAKEUP_MID",
+    transport_factory=lambda _r, _t: _DisplaceAndSignalTransport(emu_mid, displace_on_xe=True),
+)
+with SigintCancellationBridge(tok_mid, stream=sys.stderr):
+    assert _SIGINT_WAKEUP_HUB.c_wakeup_live
+    aborted_mid = False
+    try:
+        SweepEngine(backend_mid).run(plan, r"{tmp_path / 'aborted_mid'}", cancel_token=tok_mid)
+    except MeasurementAbortedError as exc:
+        aborted_mid = True
+        assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
+    assert aborted_mid is True
+
+restored_mid = signal.set_wakeup_fd(-1)
+assert restored_mid == foreign_fd, (restored_mid, foreign_fd)
 if loop is not None:
     signal.set_wakeup_fd(foreign_fd)
     loop.close()
@@ -12962,6 +13011,13 @@ with SigintCancellationBridge(tok2, stream=sys.stderr):
     except RuntimeError:
         worker_failed2 = True
     assert worker_failed2 is True
+    direct_failed2 = False
+    try:
+        SweepEngine(backend).run(plan, r"{tmp_path / 'fail_direct2'}", cancel_token=tok2)
+    except RuntimeError:
+        direct_failed2 = True
+    assert direct_failed2 is True
+    assert not backend.session.is_open
 assert signal.getsignal(signal.SIGINT) is _foreign_sigint_handler
 signal.signal(signal.SIGINT, signal.default_int_handler)
 signal.set_wakeup_fd(-1)
@@ -13121,3 +13177,158 @@ def test_pyvisa_short_write_fails_cm0_and_latches_unknown_output_state(tmp_path)
     assert SafetyLatch("MOCK::SHORT_WRITE", state_dir=tmp_path / "latches").state == (
         SafetyState.UNKNOWN_OUTPUT_STATE
     )
+
+
+def test_session_boundary_close_lease_generation_and_query_short_write(tmp_path):
+    """Covers Findings 1, 2 (teardown fallback), 5 (query write check/delay), and 6 (dir links)."""
+    from pyvar3.instruments import safety as safety_mod
+    from pyvar3.instruments.session import PyVisaTransport
+
+    # 1. Direct backend.close() while energized latches UNKNOWN_OUTPUT_STATE and rotates owner_id.
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch = SafetyLatch("MOCK::CLOSE_UNKNOWN", state_dir=tmp_path / "latch_close")
+    backend = E5270BBackend(
+        "MOCK::CLOSE_UNKNOWN",
+        safety_latch=latch,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend.connect()
+    gen1 = backend.session_generation
+    old_owner = latch._owner_id
+    latch.mark_energized()
+    backend._outputs_may_be_energized = True
+    backend.close()
+    assert latch._owner_id != old_owner
+    assert SafetyLatch("MOCK::CLOSE_UNKNOWN", state_dir=tmp_path / "latch_close").state == (
+        SafetyState.UNKNOWN_OUTPUT_STATE
+    )
+
+    # Verify generation-scoped close never closes a newer session generation, and
+    # SafetyLatch blocks a new run until cleared.
+    with pytest.raises(SafetyLatchError):
+        SweepEngine(backend).run(
+            ExperimentPlan(
+                name="blocked_after_close",
+                instrument_family=InstrumentFamily.E5270B,
+                terminals=(
+                    TerminalMapping(role="Force", slot=4, measure_current=True),
+                    TerminalMapping(role="Return", slot=5, measure_current=True),
+                ),
+                inner_sweep=InnerSweepAxis(
+                    role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+                ),
+                constant_biases=(
+                    ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+                ),
+                protection=ProtectionPolicy(
+                    max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                    max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+                ),
+                acquisition=AcquisitionSettings(output_format=21),
+            ),
+            tmp_path / "blocked_after_close",
+        )
+    latch.acknowledge_recovery("verified off")
+    backend.connect()
+    gen2 = backend.session_generation
+    assert gen2 > gen1
+    assert backend._close_if_generation(gen1) == []
+    assert backend.session.is_open is True
+    assert backend.session_generation == gen2
+
+    # Concurrent SweepEngine run on same backend raises ResourceBusyError.
+    plan = ExperimentPlan(
+        name="lease_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with backend._acquire_run_lease():
+        with pytest.raises(ResourceBusyError, match="already has an active run"):
+            SweepEngine(backend).run(plan, tmp_path / "busy_run")
+    backend.close()
+
+    # 2. PyVisaTransport.query() fails closed on short write and honors query_delay before read().
+    dev = MagicMock()
+    dev.write_termination = "\n"
+    dev.encoding = "ascii"
+    dev.query_delay = 0.02
+    dev.write.return_value = 2  # short write for "*IDN?"
+    t = PyVisaTransport(dev, timeout_ms=1000.0)
+    with pytest.raises(CommunicationLostError, match="Incomplete VISA write"):
+        t.query("*IDN?")
+    dev.read.assert_not_called()
+
+    call_times: list[tuple[str, float]] = []
+    dev.write.side_effect = lambda cmd: (
+        call_times.append(("w", time.monotonic())),
+        len((cmd + "\n").encode("ascii")),
+    )[1]
+    dev.read.side_effect = lambda: (call_times.append(("r", time.monotonic())), "OK\r\n")[1]
+    assert t.query("*IDN?") == "OK\r\n"
+    assert call_times[1][1] - call_times[0][1] >= 0.015
+
+    # 3. _has_unconfirmed_ancestor_dir_sync detects unconfirmed new sibling subdir link.
+    if os.name != "nt":
+        parent = tmp_path / "durable_parent"
+        sub_a = parent / "sub_a"
+        sub_b = parent / "sub_b"
+        safety_mod._mkdir_durable(sub_a)
+        safety_mod._fsync_directory(sub_a)
+        safety_mod._mark_dir_confirmed(sub_a)
+        assert safety_mod._has_unconfirmed_ancestor_dir_sync(sub_a) is False
+        os.mkdir(sub_b)
+        safety_mod._fsync_directory(sub_b)
+        safety_mod._mark_dir_confirmed(sub_b)
+        assert safety_mod._has_unconfirmed_ancestor_dir_sync(sub_b) is True
+        safety_mod._mkdir_durable(sub_b)
+        assert safety_mod._has_unconfirmed_ancestor_dir_sync(sub_b) is False
+
+    # 4. Wakeup hub teardown with closed/invalid foreign FD falls back to -1 cleanly.
+    sub_code = """
+import signal, socket
+from pyvar3.instruments import safety as safety_mod
+
+tok = safety_mod.CancellationToken()
+r_sock, w_sock = socket.socketpair()
+w_sock.setblocking(False)
+w_fd = w_sock.fileno()
+try:
+    with safety_mod.SigintCancellationBridge(tok):
+        signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+        real_swfd = signal.set_wakeup_fd
+        def _bad_restore(fd, *a, **kw):
+            if fd == w_fd:
+                raise ValueError("closed foreign fd")
+            return real_swfd(fd, *a, **kw)
+        signal.set_wakeup_fd = _bad_restore
+    assert safety_mod._SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert safety_mod._SIGINT_WAKEUP_HUB._wakeup_state == "inactive"
+    assert real_swfd(-1) == -1
+finally:
+    r_sock.close()
+    w_sock.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"

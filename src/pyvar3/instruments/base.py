@@ -16,6 +16,7 @@ from pyvar3.exceptions import (
     InstrumentError,
     InstrumentTimeoutError,
     ProtocolError,
+    ResourceBusyError,
     ShutdownError,
     TransportError,
 )
@@ -225,6 +226,26 @@ class SMUInstrumentBackend(ABC):
         self._last_shutdown_interrupted: BaseException | None = None
         self._last_shutdown_sigint_state: _SigintDeferState | None = None
         self._deferred_shutdown_depth: int = 0
+        self._active_run_lock = threading.Lock()
+        self._active_run: bool = False
+
+    @property
+    def session_generation(self) -> int:
+        return self.session.session_generation
+
+    @contextmanager
+    def _acquire_run_lease(self) -> Iterator[None]:
+        with self._active_run_lock:
+            if self._active_run:
+                raise ResourceBusyError(
+                    f"Instrumentation backend for {self.resource!r} already has an active run"
+                )
+            self._active_run = True
+        try:
+            yield
+        finally:
+            with self._active_run_lock:
+                self._active_run = False
 
     @contextmanager
     def _deferred_shutdown_scope(self) -> Iterator[None]:
@@ -290,8 +311,8 @@ class SMUInstrumentBackend(ABC):
     def transport(self) -> VisaTransport:
         return self.session.transport
 
-    def connect(self) -> None:
-        self.session.open()
+    def connect(self, *, sim_asu_slots: frozenset[int] | None = None) -> None:
+        self.session.open(sim_asu_slots=sim_asu_slots)
         try:
             self.safety_latch.bind_canonical_resource(
                 self.session.normalized_resource,
@@ -318,12 +339,51 @@ class SMUInstrumentBackend(ABC):
                     f"Session cleanup raised while unwinding connect(): {close_exc}",
                 )
             raise
-        self._session_unconfirmed_shutdown = None
+        if self.safety_latch.in_memory_state != SafetyState.UNKNOWN_OUTPUT_STATE:
+            self._session_unconfirmed_shutdown = None
         self._last_shutdown_interrupted = None
         self._last_shutdown_sigint_state = None
 
-    def close(self) -> list[str]:
-        return self.session.close()
+    def _close_if_generation(self, expected_generation: int) -> list[str]:
+        with self.session._op_lock:
+            if self.session.session_generation != expected_generation:
+                return []
+            return self.close()
+
+    def close(self, *, expected_generation: int | None = None) -> list[str]:
+        with self.session._op_lock:
+            if (
+                expected_generation is not None
+                and self.session.session_generation != expected_generation
+            ):
+                return []
+            was_open = self.session.is_open
+            latch_was_energized = self.safety_latch.has_in_memory_energized_state()
+            needs_unknown = (
+                self._outputs_may_be_energized
+                or self._session_unconfirmed_shutdown is not None
+                or latch_was_energized
+            )
+            latch_errors: list[str] = []
+            if needs_unknown:
+                try:
+                    self.safety_latch.invalidate_owner_session(
+                        mark_unknown_reason=(
+                            "Instrument session closed while outputs may be energized "
+                            "without verified safe shutdown"
+                        )
+                    )
+                except Exception as exc:
+                    latch_errors.append(f"safety latch close error: {exc}")
+                self._outputs_may_be_energized = False
+                self._acquisition_active = False
+            elif was_open:
+                try:
+                    self.safety_latch.invalidate_owner_session(mark_unknown_reason=None)
+                except Exception as exc:
+                    latch_errors.append(f"safety latch close error: {exc}")
+            session_errors = self.session.close(expected_generation=expected_generation)
+            return latch_errors + session_errors
 
     @abstractmethod
     def discover_inventory(

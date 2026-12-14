@@ -97,7 +97,12 @@ def _base_plan_dict() -> dict:
         ],
         "protection": {
             "max_abs_voltage_by_role": {"Gate": 2.0, "Drain": 2.0, "Source": 0.5, "Bulk": 1.0},
-            "max_abs_current_by_role": {"Gate": 0.01, "Drain": 0.01, "Source": 0.01, "Bulk": 0.01},
+            "max_abs_current_by_role": {
+                "Gate": 0.011,
+                "Drain": 0.011,
+                "Source": 0.011,
+                "Bulk": 0.011,
+            },
             "max_differential_voltage": {"Gate-Source": 2.0, "Drain-Source": 2.0},
             "require_explicit_compliance": True,
             "allow_high_voltage_above_42v": False,
@@ -216,7 +221,7 @@ def test_compiler_checks_full_precision_outer_axis_and_single_axis_with_constant
         ),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0},
-            max_abs_current_by_role={"Gate": 0.01, "Drain": 0.01},
+            max_abs_current_by_role={"Gate": 0.011, "Drain": 0.011},
         ),
         acquisition=AcquisitionSettings(),
     )
@@ -631,7 +636,7 @@ def test_compiled_channel_provenance_and_auto_current_range_defaults():
         constant_biases=(ConstantBias(role="Drain", voltage_v=0.5, current_compliance_a=0.05),),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0},
-            max_abs_current_by_role={"Gate": 0.05, "Drain": 0.05},
+            max_abs_current_by_role={"Gate": 0.055, "Drain": 0.055},
         ),
         acquisition=AcquisitionSettings(adc_mode=2, adc_n=4, auto_zero=True),
     )
@@ -1092,3 +1097,179 @@ def test_outer_axis_materializes_ordered_generator_and_rejects_unordered_collect
         )
         with pytest.raises(PlanValidationError):
             PlanCompiler.compile(bad_plan, inv)
+
+
+def test_compiler_enforces_narrowed_max_power_w_and_opposite_polarity_headroom(tmp_path):
+    from dataclasses import replace
+
+    from pyvar3.instruments.capabilities import (
+        MainframeInventory,
+        SMUModuleType,
+        build_slot_capability,
+    )
+    from pyvar3.sim.dut_models import ResistorDUT
+
+    # 1. Narrowed cap.max_power_w without Pcomp rejects peak_v * icomp > cap.max_power_w.
+    narrow_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Keysight,E5270B,0,B.01.00",
+        raw_unt="E5270B,B.01.00;0,0;0,0;0,0;E5287A,0;E5287A,0;0,0;0,0;0,0",
+        slots={
+            4: replace(
+                build_slot_capability(4, SMUModuleType.E5287A, revision="0"),
+                max_power_w=0.5,
+            ),
+            5: build_slot_capability(5, SMUModuleType.E5287A, revision="0"),
+        },
+        verified_via_discovery=True,
+    )
+    over_power_plan = ExperimentPlan(
+        name="narrow_power_fail",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=10.0, steps=3, current_compliance_a=0.06
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.06),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 10.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.1, "Return": 0.1},
+            max_differential_voltage={"Force-Return": 10.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError, match="max 0.5 W"):
+        PlanCompiler.compile(over_power_plan, narrow_inv)
+
+    within_power_plan = replace(
+        over_power_plan,
+        name="narrow_power_ok",
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=10.0, steps=3, current_compliance_a=0.04
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.04),),
+    )
+    assert PlanCompiler.compile(within_power_plan, narrow_inv).total_curves == 1
+
+    # 2. Opposite-polarity compliance allowance (9018-01855: +2.5% >=100nA, +12% <=10nA).
+    std_inv = default_lab_e5270b_inventory()
+    tight_10ma = ExperimentPlan(
+        name="opp_pol_10ma",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.01, "Return": 0.01025},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError, match="opposite-polarity compliance ceiling"):
+        PlanCompiler.compile(tight_10ma, std_inv)
+    ok_10ma = replace(
+        tight_10ma,
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.01025, "Return": 0.01025},
+        ),
+    )
+    assert PlanCompiler.compile(ok_10ma, std_inv).total_curves == 1
+
+    tight_10na = ExperimentPlan(
+        name="opp_pol_5na",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=3, current_compliance_a=5e-9
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=5e-9),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 6.0e-9, "Return": 6.2e-9},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError, match="opposite-polarity compliance ceiling"):
+        PlanCompiler.compile(tight_10na, std_inv)
+    ok_10na = replace(
+        tight_10na,
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 6.2e-9, "Return": 6.2e-9},
+        ),
+    )
+    assert PlanCompiler.compile(ok_10na, std_inv).total_curves == 1
+
+    # 3. FlexInstrumentEmulator clamps opposite-polarity current at +2.5% headroom.
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    assert emu._effective_polarity_icomp(4, 0.01, 5.0, 0.01) == pytest.approx(0.01)
+    assert emu._effective_polarity_icomp(5, 0.01, 0.0, -0.01) == pytest.approx(0.01025)
+
+    # Full sweep on ResistorDUT: Force=+6 V / Return=0 V (Return has icomp=0.005 A on 0.01 A range
+    # -> opposite-polarity ceiling = 0.00525 A; Force has icomp=0.01 A).
+    # Plus Force icomp=0.005 A / Return icomp=0.01 A (same-polarity clamps at +0.005 A).
+    from pyvar3.storage.run_store import RunStore
+
+    opp_plan = ExperimentPlan(
+        name="emu_opp_pol_clamp",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=6.0, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.005),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 6.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.011, "Return": 0.006},
+            max_differential_voltage={"Force-Return": 6.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    res_opp = SweepEngine(
+        E5270BBackend("MOCK::OPP_POL", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(opp_plan, tmp_path / "opp_pol_run")
+    df_opp = RunStore.recover(res_opp.run_dir).dataframe
+    assert float(df_opp.iloc[-1]["meas_Force_I_A"]) == pytest.approx(0.00525)
+    assert float(df_opp.iloc[-1]["meas_Return_I_A"]) == pytest.approx(-0.00525)
+
+    same_plan = ExperimentPlan(
+        name="emu_same_pol_clamp",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=opp_plan.terminals,
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=6.0, steps=2, current_compliance_a=0.005
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 6.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.006, "Return": 0.011},
+            max_differential_voltage={"Force-Return": 6.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    res_same = SweepEngine(
+        E5270BBackend("MOCK::SAME_POL", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(same_plan, tmp_path / "same_pol_run")
+    df_same = RunStore.recover(res_same.run_dir).dataframe
+    assert float(df_same.iloc[-1]["meas_Force_I_A"]) == pytest.approx(0.005)
+    assert float(df_same.iloc[-1]["meas_Return_I_A"]) == pytest.approx(-0.005)

@@ -111,10 +111,39 @@ class RecoveryReport:
 _VALID_STATUS_STATES = frozenset(
     {"RUNNING", "FINALIZING", "COMPLETED", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
 )
+_TERMINAL_STATUS_STATES = frozenset(
+    {"COMPLETED", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
+)
+_PROVISIONAL_STATES = frozenset(
+    {"FINALIZING", "ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"}
+)
+_PROVISIONAL_SEVERITY: dict[str, int] = {
+    "FINALIZING": 0,
+    "ABORTED": 1,
+    "FAILED": 2,
+    "UNKNOWN_OUTPUT_STATE": 3,
+}
 _FINALIZING_STATUS_ERROR = (
     "status.json state is FINALIZING "
     "(hardware shutdown checkpoint recorded, but run was not finalized)"
 )
+
+
+def _is_forensic_only_record(rec: dict[str, Any]) -> bool:
+    """Return True if a journal record is raw-only forensic evidence with zero CSV rows."""
+    if rec.get("forensic_only") is True:
+        return True
+    return (
+        rec.get("is_complete") is False
+        and rec.get("incomplete_reason") == "abort_readback_error"
+        and rec.get("row_count") == 0
+    )
+
+
+def _csv_col_dtypes(cols: Sequence[str]) -> dict[str, Any]:
+    return {
+        col: str for col in cols if col.startswith("status_") or col == "timestamp_utc"
+    }
 
 
 def _validate_status_metadata(
@@ -716,6 +745,30 @@ def _build_recovery_spec(
         if not isinstance(src_rng_raw, bool) and isinstance(src_rng_raw, int)
         else 0
     )
+    pcomp_raw = inner.get("power_compliance_w")
+    source_pcomp_w: float | None = (
+        float(pcomp_raw)
+        if pcomp_raw is not None
+        and not isinstance(pcomp_raw, bool)
+        and isinstance(pcomp_raw, (int, float))
+        and math.isfinite(float(pcomp_raw))
+        and float(pcomp_raw) > 0.0
+        else None
+    )
+    icomp_raw = inner.get("current_compliance_a")
+    if icomp_raw is None:
+        prot_raw = req_plan.get("protection")
+        if isinstance(prot_raw, dict) and prot_raw.get("require_explicit_compliance") is False:
+            icomp_raw = _DEFAULT_UNSPECIFIED_ICOMP_A
+    source_icomp_a: float | None = (
+        float(icomp_raw)
+        if icomp_raw is not None
+        and not isinstance(icomp_raw, bool)
+        and isinstance(icomp_raw, (int, float))
+        and math.isfinite(float(icomp_raw))
+        and float(icomp_raw) > 0.0
+        else None
+    )
 
     meas_terms = [t for t in terminals if t.measure_current or t.measure_voltage]
     if not meas_terms:
@@ -769,6 +822,8 @@ def _build_recovery_spec(
         source_value_tolerance=None,
         source_range_code=src_rng,
         source_module_type=source_module_type,
+        source_power_compliance_w=source_pcomp_w,
+        source_current_compliance_a=source_icomp_a,
     )
     fallback_curves = _build_fallback_curves(req_plan)
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
@@ -1884,6 +1939,20 @@ def _rebuild_dataframe_from_raw(
     frames: list[pd.DataFrame] = []
     rebuild_errors: list[str] = []
     for rec, raw_file in verified_raw_records:
+        if _is_forensic_only_record(rec):
+            rec_rows = rec.get("row_count")
+            if (
+                rec_rows != 0
+                or rec.get("is_complete") is not False
+                or rec.get("incomplete_reason") != "abort_readback_error"
+            ):
+                cid = int(rec.get("chunk_id", -1))
+                rebuild_errors.append(
+                    f"Forensic-only chunk {cid} has invalid row_count={rec_rows!r}, "
+                    f"is_complete={rec.get('is_complete')!r}, "
+                    f"or incomplete_reason={rec.get('incomplete_reason')!r}"
+                )
+            continue
         df_chunk, chunk_errors = _rebuild_single_chunk_from_raw(rec, raw_file, spec)
         rebuild_errors.extend(chunk_errors)
         if df_chunk is not None:
@@ -2090,6 +2159,34 @@ def _compare_csv_chunk_with_rebuilt_raw(
                 )
                 break
 
+    if "timestamp_utc" not in csv_df.columns:
+        errors.append(f"CSV missing timestamp_utc column for chunk {cid}")
+    else:
+        actual_vals = csv_df["timestamp_utc"].tolist()
+        exp_vals = rebuilt_df["timestamp_utc"].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            exp_s = "" if exp is None else str(exp)
+            act_s = "" if (isinstance(act, float) and math.isnan(act)) or act is None else act
+            if not isinstance(act_s, str) or act_s != exp_s:
+                errors.append(
+                    f"Chunk {cid} CSV timestamp_utc row {row_idx} ({act!r}) disagrees with "
+                    f"verified raw ({exp_s!r})"
+                )
+                break
+
+    if "monotonic_s" not in csv_df.columns:
+        errors.append(f"CSV missing monotonic_s column for chunk {cid}")
+    else:
+        actual_vals = csv_df["monotonic_s"].tolist()
+        exp_vals = rebuilt_df["monotonic_s"].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _nums_close_or_both_nan(act, exp, rel_tol=1e-9, abs_tol=1e-9):
+                errors.append(
+                    f"Chunk {cid} CSV monotonic_s row {row_idx} ({act!r}) disagrees with "
+                    f"verified raw ({exp!r})"
+                )
+                break
+
     for col in set_cols:
         if col not in csv_df.columns:
             errors.append(f"CSV missing {col} column for chunk {cid}")
@@ -2180,6 +2277,8 @@ def _validate_committed_chunks_against_spec(
             sweep_mode=schema.sweep_mode,
             steps=schema.steps,
             source_module_type=schema.source_module_type,
+            power_compliance_w=schema.source_power_compliance_w,
+            current_compliance_a=schema.source_current_compliance_a,
         )
         if unres_reasons:
             errors.append(unres_reasons[0])
@@ -2307,6 +2406,8 @@ def _validate_committed_chunks_against_spec(
                             explicit_tolerance=schema.source_value_tolerance,
                             source_module_type=schema.source_module_type,
                             sweep_peak_v=sweep_peak_v,
+                            power_compliance_w=schema.source_power_compliance_w,
+                            current_compliance_a=schema.source_current_compliance_a,
                         )
                         for v, exp_v in zip(vals, inner_grid)
                     )
@@ -2330,6 +2431,19 @@ def _validate_committed_chunks_against_spec(
                         )
 
         if cid in raw_map:
+            if _is_forensic_only_record(rec):
+                if (
+                    rec_rows != 0
+                    or rec.get("is_complete") is not False
+                    or rec.get("incomplete_reason") != "abort_readback_error"
+                ):
+                    errors.append(
+                        f"Forensic-only chunk {cid} has invalid row_count={rec_rows!r}, "
+                        f"is_complete={rec.get('is_complete')!r}, "
+                        f"or incomplete_reason={rec.get('incomplete_reason')!r}"
+                    )
+                row_offset += rec_rows
+                continue
             rebuilt_df, raw_errs = _rebuild_single_chunk_from_raw(
                 rec,
                 raw_map[cid],
@@ -2425,7 +2539,7 @@ def _parse_csv_chunk_slice(
             "(unauthenticated header and unavailable manifest schema)"
         ]
 
-    status_dtypes: dict[str, Any] = {col: str for col in use_cols if col.startswith("status_")}
+    status_dtypes = _csv_col_dtypes(use_cols)
     slice_text = (use_header_bytes + data_slice).decode("utf-8", errors="replace")
     try:
         chunk_df = pd.read_csv(io.StringIO(slice_text), dtype=status_dtypes)
@@ -2554,6 +2668,9 @@ class RunStore:
                 corrupt_lines += 1
                 continue
             if "is_complete" in rec and not isinstance(rec["is_complete"], bool):
+                corrupt_lines += 1
+                continue
+            if "forensic_only" in rec and not isinstance(rec["forensic_only"], bool):
                 corrupt_lines += 1
                 continue
             committed_ids.add(cid)
@@ -2877,6 +2994,11 @@ class RunStore:
         self._csv_header_written = True
 
         committed_utc = datetime.now(timezone.utc).isoformat()
+        is_forensic_chunk = (
+            not chunk.parsed.is_complete
+            and chunk.parsed.incomplete_reason == "abort_readback_error"
+            and len(df) == 0
+        )
         record = {
             "chunk_id": chunk.chunk_id,
             "outer_coords": dict(chunk.outer_coords),
@@ -2885,6 +3007,7 @@ class RunStore:
             "expected_points": chunk.parsed.schema.expected_points,
             "is_complete": chunk.parsed.is_complete,
             "incomplete_reason": chunk.parsed.incomplete_reason,
+            "forensic_only": is_forensic_chunk,
             "anomalies": list(chunk.parsed.anomalies),
             "raw_file": raw_rel.as_posix(),
             "raw_sha256": raw_sha256,
@@ -2964,21 +3087,21 @@ class RunStore:
         error: str | None,
         allow_completed: bool,
     ) -> str | None:
-        if next_state == "COMPLETED" and not allow_completed:
-            raise StorageError("Provisional checkpoint cannot publish COMPLETED")
+        allowed = _PROVISIONAL_STATES | ({"COMPLETED"} if allow_completed else frozenset())
+        if next_state not in allowed:
+            raise StorageError(f"Invalid RunStore status transition target: {next_state!r}")
         prev = self._provisional_state
-        if prev == "UNKNOWN_OUTPUT_STATE" and next_state != "UNKNOWN_OUTPUT_STATE":
-            raise StorageError(
-                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
-            )
-        if prev == "FAILED" and next_state in ("ABORTED", "FINALIZING", "COMPLETED"):
-            raise StorageError(
-                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
-            )
-        if prev == "ABORTED" and next_state in ("FINALIZING", "COMPLETED"):
-            raise StorageError(
-                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
-            )
+        if next_state == "COMPLETED":
+            if prev in ("ABORTED", "FAILED", "UNKNOWN_OUTPUT_STATE"):
+                raise StorageError(
+                    f"Cannot finalize COMPLETED after provisional state {prev!r}"
+                )
+            return error
+        if prev is not None and prev in _PROVISIONAL_SEVERITY:
+            if _PROVISIONAL_SEVERITY[next_state] < _PROVISIONAL_SEVERITY[prev]:
+                raise StorageError(
+                    f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
+                )
         if error is None and self._provisional_error and next_state in (
             "FAILED",
             "ABORTED",
@@ -2986,6 +3109,130 @@ class RunStore:
         ):
             return self._provisional_error
         return error
+
+    def _probe_status_state_on_disk(self) -> tuple[bool, str | None]:
+        try:
+            raw = self.status_path.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            return False, None
+        if not isinstance(payload, dict):
+            return False, None
+        st = payload.get("state")
+        return True, st if isinstance(st, str) else None
+
+    def _write_guarded_status(
+        self,
+        *,
+        next_state: str,
+        shutdown_report: ShutdownReport,
+        error: str | None,
+        close_errors: Sequence[str],
+        completed_chunks: int,
+        incomplete_chunks: int,
+        last_chunk_id: int | None,
+        as_terminal: bool,
+    ) -> None:
+        """Persist status.json while preventing downgrade if post-replace sync fails."""
+        prev_completed_state = self._completed_commit_state
+        prev_terminal = self._terminal_state
+        prev_provisional = self._provisional_state
+        prev_prov_err = self._provisional_error
+        prev_finalized = self._finalized
+
+        replace_attempted = False
+        replaced_confirmed = False
+
+        def _on_replace_attempted() -> None:
+            nonlocal replace_attempted
+            replace_attempted = True
+            if next_state == "COMPLETED":
+                self._completed_commit_state = "uncertain"
+                self._finalized = True
+            elif as_terminal:
+                self._terminal_state = next_state
+                self._provisional_state = next_state
+                self._provisional_error = error
+                self._finalized = True
+            else:
+                self._provisional_state = next_state
+                self._provisional_error = error
+
+        def _on_replaced() -> None:
+            nonlocal replaced_confirmed
+            replaced_confirmed = True
+            if next_state == "COMPLETED":
+                self._completed_commit_state = "committed"
+                self._finalized = True
+
+        try:
+            self._write_status(
+                state=next_state,
+                shutdown_report=shutdown_report,
+                error=error,
+                close_errors=close_errors,
+                completed_chunks=completed_chunks,
+                incomplete_chunks=incomplete_chunks,
+                last_chunk_id=last_chunk_id,
+                on_replace_attempted=_on_replace_attempted,
+                on_replaced=_on_replaced,
+            )
+        except BaseException:
+            if replace_attempted:
+                if next_state == "COMPLETED":
+                    self._probe_completed_commit_once()
+                elif not replaced_confirmed:
+                    readable, disk_state = self._probe_status_state_on_disk()
+                    if readable and disk_state == next_state:
+                        self._provisional_state = next_state
+                        self._provisional_error = error
+                        if as_terminal:
+                            self._terminal_state = next_state
+                            self._finalized = True
+                    elif readable and disk_state == "COMPLETED":
+                        self._completed_commit_state = "committed"
+                        self._terminal_state = "COMPLETED"
+                        self._provisional_state = "COMPLETED"
+                        self._finalized = True
+                    elif readable and disk_state in (
+                        "UNKNOWN_OUTPUT_STATE",
+                        "FAILED",
+                        "ABORTED",
+                    ):
+                        if disk_state == prev_provisional:
+                            self._completed_commit_state = prev_completed_state
+                            self._terminal_state = prev_terminal
+                            self._provisional_state = prev_provisional
+                            self._provisional_error = prev_prov_err
+                            self._finalized = prev_finalized
+                        else:
+                            self._provisional_state = disk_state
+                            self._provisional_error = error
+                            self._terminal_state = prev_terminal
+                            self._finalized = prev_finalized
+                    elif readable:
+                        self._completed_commit_state = prev_completed_state
+                        self._terminal_state = prev_terminal
+                        self._provisional_state = prev_provisional
+                        self._provisional_error = prev_prov_err
+                        self._finalized = prev_finalized
+            raise
+
+        if next_state == "COMPLETED":
+            self._completed_commit_state = "committed"
+            self._terminal_state = "COMPLETED"
+            self._provisional_state = "COMPLETED"
+            self._provisional_error = error
+            self._finalized = True
+        elif as_terminal:
+            self._terminal_state = next_state
+            self._provisional_state = next_state
+            self._provisional_error = error
+            self._finalized = True
+        else:
+            if self._provisional_state is None or next_state != "FINALIZING":
+                self._provisional_state = next_state
+                self._provisional_error = error
 
     def checkpoint_shutdown(
         self,
@@ -3002,17 +3249,16 @@ class RunStore:
             eff_err = self._validate_monotonic_transition(
                 "UNKNOWN_OUTPUT_STATE", error=err_msg, allow_completed=False
             )
-            self._write_status(
-                state="UNKNOWN_OUTPUT_STATE",
+            self._write_guarded_status(
+                next_state="UNKNOWN_OUTPUT_STATE",
                 shutdown_report=shutdown_report,
                 error=eff_err,
                 close_errors=close_errors,
                 completed_chunks=completed_cnt,
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
+                as_terminal=False,
             )
-            self._provisional_state = "UNKNOWN_OUTPUT_STATE"
-            self._provisional_error = eff_err
             return "UNKNOWN_OUTPUT_STATE"
         if close_errors:
             close_msg = (
@@ -3022,30 +3268,28 @@ class RunStore:
             eff_err = self._validate_monotonic_transition(
                 "FAILED", error=close_msg, allow_completed=False
             )
-            self._write_status(
-                state="FAILED",
+            self._write_guarded_status(
+                next_state="FAILED",
                 shutdown_report=shutdown_report,
                 error=eff_err,
                 close_errors=close_errors,
                 completed_chunks=completed_cnt,
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
+                as_terminal=False,
             )
-            self._provisional_state = "FAILED"
-            self._provisional_error = eff_err
             return "FAILED"
         self._validate_monotonic_transition("FINALIZING", error=None, allow_completed=False)
-        self._write_status(
-            state="FINALIZING",
+        self._write_guarded_status(
+            next_state="FINALIZING",
             shutdown_report=shutdown_report,
             error=None,
             close_errors=(),
             completed_chunks=completed_cnt,
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
+            as_terminal=False,
         )
-        if self._provisional_state is None:
-            self._provisional_state = "FINALIZING"
         return "FINALIZING"
 
     def checkpoint_provisional_status(
@@ -3058,8 +3302,10 @@ class RunStore:
     ) -> str:
         """Persist or enrich a provisional non-COMPLETED teardown status without sealing."""
         self._check_status_mutable("checkpoint provisional status")
-        if requested_state == "COMPLETED":
-            raise StorageError("Provisional checkpoint cannot request COMPLETED")
+        if requested_state not in _PROVISIONAL_STATES:
+            raise StorageError(
+                f"Invalid provisional status requested: {requested_state!r}"
+            )
         audit = self._audit_journal()
         completed_cnt, incomplete_cnt, last_cid = self._best_effort_counts_from_audit(audit)
         if audit.unreadable_error is None:
@@ -3084,17 +3330,16 @@ class RunStore:
         eff_err = self._validate_monotonic_transition(
             next_state, error=error, allow_completed=False
         )
-        self._write_status(
-            state=next_state,
+        self._write_guarded_status(
+            next_state=next_state,
             shutdown_report=shutdown_report,
             error=eff_err,
             close_errors=close_errors,
             completed_chunks=completed_cnt,
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
+            as_terminal=False,
         )
-        self._provisional_state = next_state
-        self._provisional_error = eff_err
         return next_state
 
     def seal_provisional(self) -> str:
@@ -3393,9 +3638,7 @@ class RunStore:
                     f"Cannot finalize COMPLETED: failed parsing data.csv header: {hdr_err}"
                 )
             header_cols = parsed_hdr
-            status_dtypes: dict[str, Any] = {
-                col: str for col in header_cols if col.startswith("status_")
-            }
+            status_dtypes = _csv_col_dtypes(header_cols)
             prefix_text = b"".join(raw_csv_records[: 1 + total_expected_rows]).decode(
                 "utf-8", errors="replace"
             )
@@ -3456,6 +3699,8 @@ class RunStore:
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
         self._check_status_mutable("finalize")
+        if requested_state not in _TERMINAL_STATUS_STATES:
+            raise StorageError(f"Invalid terminal status requested: {requested_state!r}")
         is_successful_completion = (
             requested_state == "COMPLETED"
             and shutdown_report.confirmed_safe
@@ -3519,7 +3764,7 @@ class RunStore:
 
         if not shutdown_report.confirmed_safe:
             final_state = "UNKNOWN_OUTPUT_STATE"
-        elif requested_state == "FAILED":
+        elif requested_state == "FAILED" or close_errors or self._provisional_state == "FAILED":
             final_state = "FAILED"
         elif (
             out_incomplete > 0
@@ -3527,7 +3772,7 @@ class RunStore:
             or requested_state == "ABORTED"
         ):
             final_state = "ABORTED"
-        elif error is not None or close_errors:
+        elif error is not None:
             final_state = "FAILED"
         elif requested_state == "COMPLETED":
             final_state = "COMPLETED"
@@ -3552,48 +3797,16 @@ class RunStore:
                 close_errors=close_errors,
             )
 
-        replace_attempted = False
-
-        def _mark_replace_attempted() -> None:
-            nonlocal replace_attempted
-            replace_attempted = True
-            if final_state == "COMPLETED":
-                self._completed_commit_state = "uncertain"
-                self._finalized = True
-
-        def _mark_completed_replaced() -> None:
-            if final_state == "COMPLETED":
-                self._completed_commit_state = "committed"
-                self._finalized = True
-
-        try:
-            self._write_status(
-                state=final_state,
-                shutdown_report=shutdown_report,
-                error=effective_error,
-                close_errors=close_errors,
-                completed_chunks=out_completed,
-                incomplete_chunks=out_incomplete,
-                last_chunk_id=out_last_cid,
-                on_replace_attempted=(
-                    _mark_replace_attempted if final_state == "COMPLETED" else None
-                ),
-                on_replaced=(_mark_completed_replaced if final_state == "COMPLETED" else None),
-            )
-        except BaseException:
-            if (
-                final_state == "COMPLETED"
-                and self._completed_commit_state == "uncertain"
-                and replace_attempted
-            ):
-                self._probe_completed_commit_once()
-            raise
-        if final_state == "COMPLETED":
-            self._completed_commit_state = "committed"
-        self._terminal_state = final_state
-        self._provisional_state = final_state
-        self._provisional_error = effective_error
-        self._finalized = True
+        self._write_guarded_status(
+            next_state=final_state,
+            shutdown_report=shutdown_report,
+            error=effective_error,
+            close_errors=close_errors,
+            completed_chunks=out_completed,
+            incomplete_chunks=out_incomplete,
+            last_chunk_id=out_last_cid,
+            as_terminal=True,
+        )
         return final_state
 
     @staticmethod
@@ -3736,6 +3949,11 @@ class RunStore:
                         f"Invalid is_complete in JSONL line {idx + 1}: {rec['is_complete']!r}"
                     )
                     continue
+                if "forensic_only" in rec and not isinstance(rec["forensic_only"], bool):
+                    integrity_errors.append(
+                        f"Invalid forensic_only in JSONL line {idx + 1}: {rec['forensic_only']!r}"
+                    )
+                    continue
                 is_complete = bool(rec.get("is_complete", False))
 
                 seen_ids.add(cid)
@@ -3861,9 +4079,7 @@ class RunStore:
                 else:
                     header_cols = parsed_hdr
                     header_parse_ok = True
-            status_dtypes: dict[str, Any] = {
-                col: str for col in header_cols if col.startswith("status_")
-            }
+            status_dtypes = _csv_col_dtypes(header_cols)
             actual_data_lines = max(0, len(raw_csv_records) - 1)
             if actual_data_lines != expected_csv_rows:
                 integrity_errors.append(
@@ -4154,6 +4370,16 @@ class RunStore:
                 cid = int(rec["chunk_id"])
                 rec_rows = int(rec.get("row_count", 0))
                 if cid not in valid_domain_cids:
+                    continue
+                if _is_forensic_only_record(rec):
+                    if (
+                        rec_rows != 0
+                        or rec.get("is_complete") is not False
+                        or rec.get("incomplete_reason") != "abort_readback_error"
+                    ):
+                        integrity_errors.append(
+                            f"Forensic-only chunk {cid} has invalid row_count/is_complete/reason"
+                        )
                     continue
                 if (
                     rec_rows == 0

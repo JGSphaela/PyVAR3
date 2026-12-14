@@ -95,7 +95,9 @@ def test_pyvisa_transport_maps_timeout_and_conn_lost():
     with pytest.raises(InstrumentTimeoutError):
         t.write("XE")
 
-    mock_dev.query.side_effect = pyvisa.VisaIOError(pyvisa.constants.VI_ERROR_CONN_LOST)
+    mock_dev.write.side_effect = None
+    mock_dev.write.return_value = 6
+    mock_dev.read.side_effect = pyvisa.VisaIOError(pyvisa.constants.VI_ERROR_CONN_LOST)
     with pytest.raises(CommunicationLostError):
         t.query("*IDN?")
 
@@ -171,21 +173,25 @@ def test_pyvisa_transport_read_raw_and_sweep_crlf_preservation():
     mock_dev = MagicMock()
     mock_dev.write_termination = "\n"
     mock_dev.encoding = "ascii"
-    mock_dev.write.side_effect = lambda cmd: len((cmd + "\n").encode("ascii"))
-    wire_bytes = b"000DI+1.000000E-04,  EDv+0.000000E+00\r\n"
-    mock_dev.read_raw.return_value = wire_bytes
-    # Simulate PyVISA read() stripping \r\n when read_termination="\n".
-    mock_dev.read.return_value = wire_bytes.decode("ascii").rstrip("\r\n")
+    mock_dev.query_delay = 0.0
+    last_tx: list[str] = []
 
-    def _query(cmd: str) -> str:
-        c = cmd.strip().upper()
+    def _write(cmd: str) -> int:
+        last_tx.append(cmd.strip().upper())
+        return len((cmd + "\n").encode("ascii"))
+
+    def _read() -> str:
+        c = last_tx[-1] if last_tx else ""
         if c.startswith("ERR?"):
             return "0,0,0,0\r\n"
         if c == "NUB?":
             return "2\r\n"
         return "\r\n"
 
-    mock_dev.query.side_effect = _query
+    mock_dev.write.side_effect = _write
+    wire_bytes = b"000DI+1.000000E-04,  EDv+0.000000E+00\r\n"
+    mock_dev.read_raw.return_value = wire_bytes
+    mock_dev.read.side_effect = _read
     mock_dev.read_stb.return_value = 16
 
     t = PyVisaTransport(mock_dev, timeout_ms=2500.0)
@@ -210,7 +216,7 @@ def test_pyvisa_transport_read_raw_and_sweep_crlf_preservation():
         assert outcome.parsed.raw_text == wire_bytes.decode("ascii")
         assert outcome.parsed.raw_text.endswith("\r\n")
         assert mock_dev.read_raw.call_count == 2
-        mock_dev.read.assert_not_called()
+        assert all(cmd.startswith(("ERR?", "NUB?")) for cmd in last_tx if cmd.endswith("?"))
     finally:
         backend.safety_latch.clear_provisional_marker()
         backend.close()

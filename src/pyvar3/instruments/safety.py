@@ -745,11 +745,18 @@ class _SigintWakeupHub:
                         if foreign_fd is not None:
                             try:
                                 signal.set_wakeup_fd(foreign_fd, warn_on_full_buffer=False)
+                                restored = True
                             except (ValueError, OSError):
-                                pass
-                        self._registered_wakeup_fd = None
-                        self._wakeup_state = "inactive"
-                        restored = True
+                                try:
+                                    signal.set_wakeup_fd(-1)
+                                    restored = True
+                                except (ValueError, OSError):
+                                    restored = False
+                        else:
+                            restored = True
+                        if restored:
+                            self._registered_wakeup_fd = None
+                            self._wakeup_state = "inactive"
                 if self._w_sock is not None:
                     try:
                         self._w_sock.send(b"\x00")
@@ -1042,6 +1049,29 @@ def _is_token_covered_by_bridge(token: CancellationToken | None) -> bool:
         return False
     with _ACTIVE_BRIDGE_TOKENS_LOCK:
         return any(t is token for _bridge, t in _ACTIVE_BRIDGE_TOKENS)
+
+
+def assert_bridge_cancellation_healthy(token: CancellationToken | None) -> None:
+    """Fail closed if a bridged CancellationToken lost SIGINT handler ownership."""
+    if token is None:
+        return
+    with _ACTIVE_BRIDGE_TOKENS_LOCK:
+        covering = [bridge for bridge, t in _ACTIVE_BRIDGE_TOKENS if t is token]
+    if not covering:
+        return
+    cur_handler = signal.getsignal(signal.SIGINT)
+    if not getattr(cur_handler, "_pyvar3_sigint_bridge", False):
+        raise RuntimeError(
+            "Inherited SigintCancellationBridge lacks active SIGINT handler ownership"
+        )
+    if not _SIGINT_WAKEUP_HUB.c_wakeup_live or any(
+        not getattr(bridge, "_armed", False)
+        or getattr(bridge, "_reader_failed_reason", None) is not None
+        for bridge in covering
+    ):
+        raise RuntimeError(
+            "Inherited SigintCancellationBridge lacks healthy C-level SIGINT wakeup"
+        )
 
 
 class _WorkerSigintGuard:
@@ -2051,6 +2081,7 @@ def _fsync_directory(directory: Path) -> None:
 
 _CONFIRMED_DURABLE_DIRS_LOCK = threading.Lock()
 _CONFIRMED_DURABLE_DIRS: set[tuple[str, int, int]] = set()
+_CONFIRMED_DURABLE_LINKS: set[tuple[tuple[str, int, int], tuple[str, int, int]]] = set()
 _INACCESSIBLE_ANCESTOR_DIRS: set[tuple[str, int, int]] = set()
 
 
@@ -2076,12 +2107,33 @@ def _invalidate_dir_confirmed(directory: Path) -> None:
             _CONFIRMED_DURABLE_DIRS.discard(entry)
 
 
+def _invalidate_dir_link_confirmed(parent: Path, child: Path | None = None) -> None:
+    p_key = _dir_sync_key(parent)
+    c_key = _dir_sync_key(child) if child is not None else None
+    with _CONFIRMED_DURABLE_DIRS_LOCK:
+        for link in [
+            lk
+            for lk in _CONFIRMED_DURABLE_LINKS
+            if lk[0][0] == p_key and (c_key is None or lk[1][0] == c_key)
+        ]:
+            _CONFIRMED_DURABLE_LINKS.discard(link)
+
+
 def _mark_dir_confirmed(directory: Path) -> None:
     ident = _dir_identity(directory)
     if ident is None:
         return
     with _CONFIRMED_DURABLE_DIRS_LOCK:
         _CONFIRMED_DURABLE_DIRS.add(ident)
+
+
+def _mark_dir_link_confirmed(parent: Path, child: Path) -> None:
+    p_ident = _dir_identity(parent)
+    c_ident = _dir_identity(child)
+    if p_ident is None or c_ident is None:
+        return
+    with _CONFIRMED_DURABLE_DIRS_LOCK:
+        _CONFIRMED_DURABLE_LINKS.add((p_ident, c_ident))
 
 
 def _has_unconfirmed_ancestor_dir_sync(directory: Path) -> bool:
@@ -2091,16 +2143,26 @@ def _has_unconfirmed_ancestor_dir_sync(directory: Path) -> bool:
     if not cur.is_absolute():
         cur = Path(os.path.abspath(str(cur)))
     with _CONFIRMED_DURABLE_DIRS_LOCK:
-        confirmed = _CONFIRMED_DURABLE_DIRS
+        confirmed_dirs = _CONFIRMED_DURABLE_DIRS
+        confirmed_links = _CONFIRMED_DURABLE_LINKS
         inaccessible = _INACCESSIBLE_ANCESTOR_DIRS
+        cur_ident = _dir_identity(cur)
+        if cur_ident is None or (
+            cur_ident not in confirmed_dirs and cur_ident not in inaccessible
+        ):
+            return True
+        child = cur
         while True:
-            ident = _dir_identity(cur)
-            if ident is None or (ident not in confirmed and ident not in inaccessible):
-                return True
-            parent = cur.parent
-            if parent == cur:
+            parent = child.parent
+            if parent == child:
                 return False
-            cur = parent
+            p_ident = _dir_identity(parent)
+            c_ident = _dir_identity(child)
+            if p_ident is None or c_ident is None:
+                return True
+            if (p_ident, c_ident) not in confirmed_links and p_ident not in inaccessible:
+                return True
+            child = parent
 
 
 def _mkdir_durable(
@@ -2109,7 +2171,7 @@ def _mkdir_durable(
     exist_ok: bool = True,
     fsync_dir: Callable[[Path], None] | None = None,
 ) -> None:
-    """Create a directory and fsync unconfirmed ancestor directories top-down."""
+    """Create a directory and fsync unconfirmed parent->child directory links top-down."""
     sync = _fsync_directory if fsync_dir is None else fsync_dir
     target = Path(directory)
     abs_target = target if target.is_absolute() else Path(os.path.abspath(str(target)))
@@ -2129,6 +2191,7 @@ def _mkdir_durable(
                 parent = created.parent
                 if parent != created:
                     _invalidate_dir_confirmed(parent)
+                    _invalidate_dir_link_confirmed(parent, created)
         raise
 
     required_parents: set[str] = set()
@@ -2136,6 +2199,7 @@ def _mkdir_durable(
         parent = created.parent
         if parent != created:
             _invalidate_dir_confirmed(parent)
+            _invalidate_dir_link_confirmed(parent, created)
             required_parents.add(_dir_sync_key(parent))
 
     if os.name == "nt" and fsync_dir is None:
@@ -2144,26 +2208,47 @@ def _mkdir_durable(
     top_sync_dir = abs_target.parent if abs_target.parent != abs_target else abs_target
     required_parents.add(_dir_sync_key(top_sync_dir))
 
-    ancestors: list[Path] = []
-    cur = top_sync_dir
+    chain: list[Path] = []
+    cur = abs_target
     while True:
-        ancestors.append(cur)
+        chain.append(cur)
         parent = cur.parent
         if parent == cur:
             break
         cur = parent
+    chain.reverse()
 
-    seen_keys: set[str] = set()
-    for anc in reversed(ancestors):
-        key = _dir_sync_key(anc)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        ident = _dir_identity(anc)
+    if len(chain) == 1:
+        root_dir = chain[0]
+        r_ident = _dir_identity(root_dir)
         with _CONFIRMED_DURABLE_DIRS_LOCK:
-            already_confirmed = ident is not None and (
-                ident in _CONFIRMED_DURABLE_DIRS
-                or (key not in required_parents and ident in _INACCESSIBLE_ANCESTOR_DIRS)
+            confirmed = r_ident is not None and r_ident in _CONFIRMED_DURABLE_DIRS
+        if not confirmed:
+            sync(root_dir)
+            _mark_dir_confirmed(root_dir)
+        return
+
+    seen_links: set[tuple[str, str]] = set()
+    for anc, child in zip(chain[:-1], chain[1:]):
+        p_key = _dir_sync_key(anc)
+        c_key = _dir_sync_key(child)
+        link_key = (p_key, c_key)
+        if link_key in seen_links:
+            continue
+        seen_links.add(link_key)
+        p_ident = _dir_identity(anc)
+        c_ident = _dir_identity(child)
+        with _CONFIRMED_DURABLE_DIRS_LOCK:
+            already_confirmed = (
+                p_ident is not None
+                and c_ident is not None
+                and (
+                    (p_ident, c_ident) in _CONFIRMED_DURABLE_LINKS
+                    or (
+                        p_key not in required_parents
+                        and p_ident in _INACCESSIBLE_ANCESTOR_DIRS
+                    )
+                )
             )
         if already_confirmed:
             continue
@@ -2172,14 +2257,14 @@ def _mkdir_durable(
         except OSError as exc:
             if (
                 exc.errno in (errno.EACCES, errno.EPERM)
-                and key not in required_parents
-                and ident is not None
+                and p_key not in required_parents
+                and p_ident is not None
             ):
                 with _CONFIRMED_DURABLE_DIRS_LOCK:
-                    _INACCESSIBLE_ANCESTOR_DIRS.add(ident)
+                    _INACCESSIBLE_ANCESTOR_DIRS.add(p_ident)
                 continue
             raise
-        _mark_dir_confirmed(anc)
+        _mark_dir_link_confirmed(anc, child)
 
 
 class SafetyLatch:
@@ -2655,6 +2740,19 @@ class SafetyLatch:
             return self._state
 
     @property
+    def in_memory_state(self) -> SafetyState:
+        with self._lock:
+            return self._state
+
+    def has_in_memory_energized_state(self) -> bool:
+        with self._lock:
+            return (
+                self._state == SafetyState.ENERGIZED
+                or self._energized_marker_durable
+                or self._has_unconfirmed_energized_marker
+            )
+
+    @property
     def last_report(self) -> ShutdownReport | None:
         with self._lock:
             self._sync_from_disk_locked()
@@ -2766,6 +2864,39 @@ class SafetyLatch:
             self._state = SafetyState.SAFE
             self._fault_reason = None
             self._sync_from_disk_locked()
+
+    def invalidate_owner_session(self, *, mark_unknown_reason: str | None = None) -> None:
+        """Retire current owner_id authority and latch UNKNOWN if outputs may be energized."""
+        with self._lock:
+            self._owner_id = uuid.uuid4().hex
+            was_energized = (
+                self._state == SafetyState.ENERGIZED
+                or self._energized_marker_durable
+                or self._has_unconfirmed_energized_marker
+            )
+            if mark_unknown_reason is None and not was_energized:
+                self._energized_marker_durable = False
+                self._energized_marker_stat = None
+                self._has_unconfirmed_energized_marker = False
+                return
+            reason = (
+                mark_unknown_reason
+                or self._fault_reason
+                or (
+                    "Instrument session closed while outputs may be energized "
+                    "without verified safe shutdown"
+                )
+            )
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+            self._has_unconfirmed_energized_marker = False
+            self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            self._fault_reason = reason
+            self._unpersisted_fault_reason = reason
+            ts = datetime.now(timezone.utc).isoformat()
+            self._audit_log.append(f"SESSION_CLOSED_UNVERIFIED ({reason}) @ {ts}")
+            self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+            self._unpersisted_fault_reason = None
 
     def record_shutdown(
         self,

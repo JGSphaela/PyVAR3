@@ -129,6 +129,44 @@ VOLTAGE_RESOLUTIONS_BY_MODULE: dict[SMUModuleType, tuple[tuple[float, float], ..
 }
 
 
+def opposite_polarity_compliance_allowance_a(covering_range_a: float) -> float:
+    """Return opposite-polarity compliance allowance (A) per Keysight 9018-01855 pp. 6-9–6-10."""
+    if (
+        isinstance(covering_range_a, bool)
+        or not isinstance(covering_range_a, (int, float))
+        or not math.isfinite(float(covering_range_a))
+        or float(covering_range_a) <= 0.0
+    ):
+        raise ValueError(f"covering_range_a must be finite > 0, got {covering_range_a!r}")
+    rng = float(covering_range_a)
+    # 1 pA .. 10 nA ranges -> +12% of range; 100 nA .. 1 A ranges -> +2.5% of range.
+    pct = 0.12 if rng <= 10e-9 * (1.0 + 1e-12) else 0.025
+    return pct * rng
+
+
+def worst_case_compliance_current_a(
+    abs_current_a: float,
+    *,
+    min_range_a: float = 1e-12,
+) -> float:
+    """Return worst-case opposite-polarity compliance ceiling (A) across standard I ranges."""
+    if (
+        isinstance(abs_current_a, bool)
+        or not isinstance(abs_current_a, (int, float))
+        or not math.isfinite(float(abs_current_a))
+        or float(abs_current_a) <= 0.0
+    ):
+        raise ValueError(f"abs_current_a must be finite > 0, got {abs_current_a!r}")
+    req = float(abs_current_a)
+    for fs in sorted(CURRENT_RANGE_FULLSCALE_A.values()):
+        if fs < min_range_a * (1.0 - 1e-12):
+            continue
+        if req <= fs * (1.0 + 1e-12):
+            return req + opposite_polarity_compliance_allowance_a(fs)
+    max_fs = max(CURRENT_RANGE_FULLSCALE_A.values())
+    return req + opposite_polarity_compliance_allowance_a(max_fs)
+
+
 def voltage_resolutions_for_module(
     module_type: SMUModuleType | str | None,
 ) -> tuple[tuple[float, float], ...] | None:
@@ -299,18 +337,60 @@ class SMUSlotCapability:
         if self.module_type in (SMUModuleType.E5280B, SMUModuleType.B1510A):
             eff_v = max(float(abs_voltage_v), float(output_range_v or 0.0))
             if eff_v <= 20.0:
-                return 1.0
-            if eff_v <= 40.0:
-                return 0.5
-            if eff_v <= 100.0:
-                return 0.125
-            return 0.05
-        # E5281B, E5287A, B1517A, B1511B (Table 4-6 actual voltage axis)
-        if abs_voltage_v <= 20.0:
-            return 0.1
-        if abs_voltage_v <= 40.0:
-            return 0.05
-        return 0.02
+                hw_limit = 1.0
+            elif eff_v <= 40.0:
+                hw_limit = 0.5
+            elif eff_v <= 100.0:
+                hw_limit = 0.125
+            else:
+                hw_limit = 0.05
+        else:
+            # E5281B, E5287A, B1517A, B1511B (Table 4-6 actual voltage axis)
+            if abs_voltage_v <= 20.0:
+                hw_limit = 0.1
+            elif abs_voltage_v <= 40.0:
+                hw_limit = 0.05
+            else:
+                hw_limit = 0.02
+        source_caps = [
+            CURRENT_RANGE_FULLSCALE_A[c]
+            for c in self.valid_i_source_ranges
+            if c > 0 and c in CURRENT_RANGE_FULLSCALE_A
+        ]
+        capped = min(hw_limit, max(source_caps)) if source_caps else hw_limit
+        if float(abs_voltage_v) > 0.0:
+            capped = min(capped, float(self.max_power_w) / float(abs_voltage_v))
+        return capped
+
+    def covering_current_range_a(self, abs_current_a: float) -> float:
+        """Return lowest supported source current range full-scale covering ``abs_current_a``."""
+        if (
+            isinstance(abs_current_a, bool)
+            or not isinstance(abs_current_a, (int, float))
+            or not math.isfinite(float(abs_current_a))
+            or float(abs_current_a) <= 0.0
+        ):
+            raise ValueError(f"abs_current_a must be finite > 0, got {abs_current_a!r}")
+        req = float(abs_current_a)
+        candidates = sorted(
+            CURRENT_RANGE_FULLSCALE_A[code]
+            for code in self.valid_i_source_ranges
+            if code > 0 and code in CURRENT_RANGE_FULLSCALE_A
+        )
+        if not candidates:
+            raise ValueError(
+                f"Slot {self.slot} ({self.module_type.value}) has no positive current source ranges"
+            )
+        for fs in candidates:
+            if req <= fs * (1.0 + 1e-12):
+                return fs
+        return candidates[-1]
+
+    def opposite_polarity_compliance_a(self, abs_current_a: float) -> float:
+        """Return worst-case opposite-polarity compliance magnitude (A) for this slot."""
+        req = float(abs_current_a)
+        cov = self.covering_current_range_a(req)
+        return req + opposite_polarity_compliance_allowance_a(cov)
 
     def voltage_resolution_v(
         self,
@@ -1173,9 +1253,21 @@ def default_lab_e5270b_inventory(
     )
 
 
-def default_b1500_inventory(*, verified_via_discovery: bool = False) -> MainframeInventory:
+def default_b1500_inventory(
+    *,
+    asu_slots: frozenset[int] = frozenset(),
+    verified_via_discovery: bool = False,
+) -> MainframeInventory:
     """Default 4-HRSMU inventory for B1500 simulation and dry-run validation."""
-    slots = {s: build_slot_capability(s, SMUModuleType.B1517A, revision="0") for s in (1, 2, 3, 4)}
+    slots = {
+        s: build_slot_capability(
+            s,
+            SMUModuleType.B1517A,
+            revision="0",
+            has_verified_asu=(s in asu_slots),
+        )
+        for s in (1, 2, 3, 4)
+    }
     inv = MainframeInventory(
         family=InstrumentFamily.B1500,
         model="B1500A",

@@ -72,10 +72,10 @@
       "Source": 0.5
     },
     "max_abs_current_by_role": {
-      "Drain": 0.01,
-      "Gate": 0.01,
-      "Bulk": 0.01,
-      "Source": 0.01
+      "Drain": 0.011,
+      "Gate": 0.011,
+      "Bulk": 0.011,
+      "Source": 0.011
     },
     "max_differential_voltage": {
       "Gate-Source": 2.0,

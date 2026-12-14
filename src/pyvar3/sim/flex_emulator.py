@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from pyvar3.exceptions import InstrumentTimeoutError
 from pyvar3.instruments.capabilities import (
+    ASU_ELIGIBLE_MODULE_TYPES,
     CURRENT_RANGE_FULLSCALE_A,
     VOLTAGE_RANGE_FULLSCALE_V,
     ADCType,
@@ -24,8 +25,13 @@ from pyvar3.instruments.capabilities import (
     default_b1500_inventory,
     default_lab_e5270b_inventory,
     max_sweep_steps_for_family,
+    worst_case_compliance_current_a,
 )
-from pyvar3.instruments.flex_parser import SLOT_TO_CHANNEL_CHAR, StatusFlag
+from pyvar3.instruments.flex_parser import (
+    SLOT_TO_CHANNEL_CHAR,
+    StatusFlag,
+    source_dac_resolution_v,
+)
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, ResistorDUT
 
 if TYPE_CHECKING:
@@ -771,15 +777,50 @@ class FlexInstrumentEmulator:
             )
             self._sweep_thread.start()
 
+    def _effective_polarity_icomp(
+        self,
+        slot: int,
+        configured_icomp: float,
+        v_forced: float,
+        i_raw: float,
+    ) -> float:
+        if i_raw == 0.0:
+            return configured_icomp
+        # Keysight 9018-01855 pp. 6-9–6-10: 0 V defaults to positive polarity; opposite
+        # polarity increases the active compliance limit by 2.5%–12% of the covering range.
+        same_polarity_positive = v_forced >= 0.0
+        is_opposite = (i_raw < 0.0) if same_polarity_positive else (i_raw > 0.0)
+        if not is_opposite:
+            return configured_icomp
+        cap = self.inventory.slots.get(slot)
+        if cap is not None:
+            return cap.opposite_polarity_compliance_a(configured_icomp)
+        return worst_case_compliance_current_a(configured_icomp)
+
     def _run_sweep_loop(self, clear_gen: int) -> None:
         assert self.sweep is not None
         cfg = self.sweep
         grid = self._compute_sweep_grid(cfg)
+        sweep_cap = self.inventory.slots.get(cfg.channel)
+        sweep_mod = sweep_cap.module_type if sweep_cap is not None else None
+        peak_v = max(abs(cfg.start_v), abs(cfg.stop_v))
         tokens: list[str] = []
         t_step = 0.0
         step_delay = self._effective_step_delay_s()
 
         for idx, v_sweep in enumerate(grid):
+            dac_res_v = source_dac_resolution_v(
+                v_sweep,
+                source_range_code=cfg.v_range,
+                source_module_type=sweep_mod,
+                sweep_peak_v=peak_v,
+                power_compliance_w=cfg.pcomp_w,
+                current_compliance_a=cfg.icomp_a,
+            )
+            v_actual = round(v_sweep / dac_res_v) * dac_res_v
+            if abs(v_actual) <= 1e-18:
+                v_actual = 0.0
+
             if self._abort_event.is_set():
                 # AB stops sweep and returns sweep channel to start value (no dummy fill).
                 with self._lock:
@@ -812,7 +853,7 @@ class FlexInstrumentEmulator:
             with self._lock:
                 if clear_gen != self._clear_generation:
                     return
-                self.forced_voltages[cfg.channel] = v_sweep
+                self.forced_voltages[cfg.channel] = v_actual
                 voltages = dict(self.forced_voltages)
                 raw_currents = self.dut.evaluate(voltages, temperature_k=self.temperature_k)
 
@@ -842,20 +883,27 @@ class FlexInstrumentEmulator:
             series_resistor_pair: tuple[int, int] | None = None
             if candidate_pair is not None:
                 slot_a, slot_b = candidate_pair
-                icomp_a = (
+                cfg_icomp_a = (
                     cfg.icomp_a if slot_a == cfg.channel else self.forced_icomp.get(slot_a, 100e-6)
                 )
-                icomp_b = (
+                cfg_icomp_b = (
                     cfg.icomp_a if slot_b == cfg.channel else self.forced_icomp.get(slot_b, 100e-6)
                 )
                 i_raw_a = raw_currents.get(slot_a, 0.0)
-                i_lim = min(icomp_a, icomp_b)
+                i_raw_b = raw_currents.get(slot_b, 0.0)
+                eff_icomp_a = self._effective_polarity_icomp(
+                    slot_a, cfg_icomp_a, voltages.get(slot_a, 0.0), i_raw_a
+                )
+                eff_icomp_b = self._effective_polarity_icomp(
+                    slot_b, cfg_icomp_b, voltages.get(slot_b, 0.0), i_raw_b
+                )
+                i_lim = min(eff_icomp_a, eff_icomp_b)
                 if abs(i_raw_a) >= i_lim and i_raw_a != 0.0:
                     i_c = math.copysign(i_lim, i_raw_a)
                     clamped[slot_a] = i_c
                     clamped[slot_b] = -i_c
-                    ch_comp_hit[slot_a] = icomp_a <= icomp_b + 1e-18
-                    ch_comp_hit[slot_b] = icomp_b <= icomp_a + 1e-18
+                    ch_comp_hit[slot_a] = eff_icomp_a <= eff_icomp_b + 1e-18
+                    ch_comp_hit[slot_b] = eff_icomp_b <= eff_icomp_a + 1e-18
                     series_resistor_pair = (slot_a, slot_b)
 
             for ch in self.enabled_channels:
@@ -866,8 +914,11 @@ class FlexInstrumentEmulator:
                     icomp = self.forced_icomp.get(ch, 100e-6)
                     if ch == cfg.channel:
                         icomp = cfg.icomp_a
-                    hit = abs(i_raw) >= icomp
-                    i_meas = math.copysign(icomp, i_raw) if hit and i_raw != 0.0 else i_raw
+                    eff_icomp = self._effective_polarity_icomp(
+                        ch, icomp, voltages.get(ch, 0.0), i_raw
+                    )
+                    hit = abs(i_raw) >= eff_icomp
+                    i_meas = math.copysign(eff_icomp, i_raw) if hit and i_raw != 0.0 else i_raw
                     clamped[ch] = i_meas
                     ch_comp_hit[ch] = hit
 
@@ -884,7 +935,7 @@ class FlexInstrumentEmulator:
             any_overrange = any(ch_overrange.values())
             pcomp_hit = False
             if cfg.pcomp_w is not None:
-                power = abs(v_sweep * clamped.get(cfg.channel, 0.0))
+                power = abs(v_actual * clamped.get(cfg.channel, 0.0))
                 if power > cfg.pcomp_w:
                     pcomp_hit = True
 
@@ -924,7 +975,7 @@ class FlexInstrumentEmulator:
                 )
 
             if self.fmt_mode == 1:
-                tokens.append(self._encode_source_token(cfg.channel, v_sweep, is_last=is_last))
+                tokens.append(self._encode_source_token(cfg.channel, v_actual, is_last=is_last))
 
             if auto_aborted:
                 with self._lock:
@@ -946,34 +997,64 @@ class FlexInstrumentEmulator:
             self.set_ready = True
 
 
-def create_sim_transport(resource: str, **kwargs: object) -> MockVisaTransport:
+def create_sim_transport(
+    resource: str,
+    *,
+    asu_slots: frozenset[int] = frozenset(),
+    **kwargs: object,
+) -> MockVisaTransport:
     """Create a MockVisaTransport for ``sim://...`` URIs."""
     from pyvar3.sim.transport import MockVisaTransport
 
     norm = resource.strip().lower()
+    asu_set = frozenset(asu_slots)
+    sim_kwargs = dict(kwargs)
+    explicit_inv = sim_kwargs.get("inventory")
+    if explicit_inv is None and asu_set:
+        base_inv = (
+            default_b1500_inventory(verified_via_discovery=True)
+            if norm == "sim://b1500"
+            else default_lab_e5270b_inventory(verified_via_discovery=True)
+        )
+        for s in sorted(asu_set):
+            cap = base_inv.slots.get(s)
+            if cap is None:
+                raise ValueError(
+                    f"ASU cannot be attached to empty or missing simulator slot {s}"
+                )
+            if cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
+                raise ValueError(
+                    f"ASU cannot be attached to {cap.module_type.value} in slot {s}"
+                )
+        sim_kwargs["inventory"] = (
+            default_b1500_inventory(asu_slots=asu_set, verified_via_discovery=True)
+            if norm == "sim://b1500"
+            else default_lab_e5270b_inventory(asu_slots=asu_set, verified_via_discovery=True)
+        )
+
     if norm in ("sim://e5270b", "sim://e5270b-nmos"):
         emu = FlexInstrumentEmulator(
             family=InstrumentFamily.E5270B,
             dut=MosfetDUT(gate_slot=4, drain_slot=1, source_slot=2, bulk_slot=3, polarity="nmos"),
-            **kwargs,  # type: ignore[arg-type]
+            **sim_kwargs,  # type: ignore[arg-type]
         )
     elif norm == "sim://e5270b-pmos":
         emu = FlexInstrumentEmulator(
             family=InstrumentFamily.E5270B,
             dut=MosfetDUT(gate_slot=4, drain_slot=1, source_slot=2, bulk_slot=3, polarity="pmos"),
-            **kwargs,  # type: ignore[arg-type]
+            **sim_kwargs,  # type: ignore[arg-type]
         )
     elif norm == "sim://e5270b-resistor":
         emu = FlexInstrumentEmulator(
             family=InstrumentFamily.E5270B,
             dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
-            **kwargs,  # type: ignore[arg-type]
+            **sim_kwargs,  # type: ignore[arg-type]
         )
     elif norm == "sim://b1500":
         emu = FlexInstrumentEmulator(
             family=InstrumentFamily.B1500,
             dut=MosfetDUT(gate_slot=2, drain_slot=1, source_slot=3, bulk_slot=4, polarity="nmos"),
-            **kwargs,  # type: ignore[arg-type]
+            **sim_kwargs,  # type: ignore[arg-type]
         )
     else:
         raise ValueError(f"Unknown simulator URI: {resource!r}")

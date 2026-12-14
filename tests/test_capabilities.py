@@ -193,7 +193,7 @@ def test_b1511b_asu_requires_explicit_verification_and_unlocks_pa_ranges():
         constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
-            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+            max_abs_current_by_role={"Force": 1.1e-3, "Return": 1.1e-3},
         ),
         acquisition=AcquisitionSettings(output_format=21),
     )
@@ -278,7 +278,7 @@ def test_inventory_rejects_duplicate_aliases_inner_slot_mismatch_and_invalid_asu
         constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
-            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+            max_abs_current_by_role={"Force": 1.1e-3, "Return": 1.1e-3},
         ),
         acquisition=AcquisitionSettings(output_format=21),
     )
@@ -389,7 +389,7 @@ def test_manual_fallback_and_direct_inventory_reject_unverified_asu_with_stale_r
         constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
-            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+            max_abs_current_by_role={"Force": 1.1e-3, "Return": 1.1e-3},
         ),
         acquisition=AcquisitionSettings(output_format=21),
     )
@@ -604,3 +604,32 @@ def test_narrowed_manual_slots_and_json_inventory_preserve_limits_before_enable(
     # Valid within narrowed limits succeeds cleanly.
     ok_compiled = PlanCompiler.compile(_plan(stop_v=5.0, pcomp_w=0.25), roundtrip_inv)
     assert ok_compiled.total_curves == 1
+
+
+def test_max_icomp_and_opposite_polarity_compliance_honors_narrowed_power_and_ranges():
+    from dataclasses import replace
+
+    from pyvar3.instruments.capabilities import (
+        opposite_polarity_compliance_allowance_a,
+        worst_case_compliance_current_a,
+    )
+
+    assert opposite_polarity_compliance_allowance_a(1e-9) == pytest.approx(0.12e-9)
+    assert opposite_polarity_compliance_allowance_a(10e-9) == pytest.approx(1.2e-9)
+    assert opposite_polarity_compliance_allowance_a(100e-9) == pytest.approx(2.5e-9)
+    assert opposite_polarity_compliance_allowance_a(0.01) == pytest.approx(0.00025)
+    assert worst_case_compliance_current_a(0.01) == pytest.approx(0.01025)
+    assert worst_case_compliance_current_a(5e-9) == pytest.approx(6.2e-9)
+
+    base = build_slot_capability(4, SMUModuleType.E5287A, revision="0")
+    assert base.covering_current_range_a(0.01) == pytest.approx(0.01)
+    assert base.opposite_polarity_compliance_a(0.01) == pytest.approx(0.01025)
+    assert base.opposite_polarity_compliance_a(5e-9) == pytest.approx(6.2e-9)
+    assert base.max_icomp_for_voltage(10.0) == pytest.approx(0.1)
+
+    narrow_p = replace(base, max_power_w=0.5)
+    assert narrow_p.max_icomp_for_voltage(10.0) == pytest.approx(0.05)
+
+    narrow_i = replace(base, valid_i_source_ranges=frozenset({0, 11, 17, -11, -17}))
+    assert narrow_i.max_icomp_for_voltage(0.0) == pytest.approx(0.001)
+    assert narrow_i.max_icomp_for_voltage(5.0) == pytest.approx(0.001)

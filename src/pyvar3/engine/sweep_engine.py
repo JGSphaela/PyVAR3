@@ -37,6 +37,7 @@ from pyvar3.instruments.safety import (
     _defer_sigint_during_shutdown,
     _SigintDeferState,
     _WorkerSigintGuard,
+    assert_bridge_cancellation_healthy,
     attach_exception_note,
 )
 from pyvar3.storage.dataframe import build_chunk_dataframe
@@ -941,26 +942,57 @@ class SweepEngine:
         electrical abort or shutdown. Thread-affine clients (SQLite, UI event loops) should use
         :class:`SweepCallbackQueue` to marshal notifications to their owning thread.
         """
+        with self.backend._acquire_run_lease():
+            return self._run_with_lease(
+                plan,
+                out_dir,
+                inventory=inventory,
+                manual_slots=manual_slots,
+                asu_slots=asu_slots,
+                cancel_token=cancel_token,
+                on_chunk=on_chunk,
+                on_progress=on_progress,
+                on_xe_in_flight=on_xe_in_flight,
+                reset_instrument=reset_instrument,
+            )
+
+    def _run_with_lease(
+        self,
+        plan: ExperimentPlan,
+        out_dir: str | Path,
+        *,
+        inventory: MainframeInventory | None = None,
+        manual_slots: dict[int, SMUSlotCapability] | None = None,
+        asu_slots: frozenset[int] = frozenset(),
+        cancel_token: CancellationToken | None = None,
+        on_chunk: Callable[[SweepChunk], None] | None = None,
+        on_progress: Callable[[int, int, float], None] | None = None,
+        on_xe_in_flight: Callable[[], None] | None = None,
+        reset_instrument: bool = True,
+    ) -> RunResult:
         self.backend.safety_latch.assert_can_energize()
         token = cancel_token or CancellationToken()
+        assert_bridge_cancellation_healthy(token)
 
-        self.backend.connect()
+        for s in asu_slots:
+            if isinstance(s, bool) or not isinstance(s, int):
+                raise ValueError(f"ASU slot id must be an integer, got {s!r}")
+        merged_asu = frozenset(asu_slots)
+        if inventory is not None:
+            validate_inventory_slots(inventory)
+            merged_asu = merged_asu | frozenset(
+                s for s, cap in inventory.slots.items() if cap.has_verified_asu
+            )
+
+        self.backend.connect(sim_asu_slots=merged_asu)
+        run_session_gen = self.backend.session_generation
+        run_session_closed = False
         outer_exc: BaseException | None = None
         completed_run_dir: Path | None = None
         completed_shutdown_report: ShutdownReport | None = None
         try:
             # Re-verify latch AFTER connect() resolves any VISA alias to its canonical resource.
             self.backend.safety_latch.assert_can_energize()
-
-            for s in asu_slots:
-                if isinstance(s, bool) or not isinstance(s, int):
-                    raise ValueError(f"ASU slot id must be an integer, got {s!r}")
-            merged_asu = frozenset(asu_slots)
-            if inventory is not None:
-                validate_inventory_slots(inventory)
-                merged_asu = merged_asu | frozenset(
-                    s for s, cap in inventory.slots.items() if cap.has_verified_asu
-                )
 
             # ALWAYS perform read-only identity & slot verification before compiling/energizing,
             # even when an explicit --inventory expectation file is supplied.
@@ -1762,11 +1794,16 @@ class SweepEngine:
                         )
 
                 try:
-                    close_errors = tuple(self.backend.close())
+                    close_errors = tuple(
+                        self.backend._close_if_generation(run_session_gen)
+                    )
                 except KeyboardInterrupt as ki:
                     if teardown_interrupt is None:
                         teardown_interrupt = ki
-                    close_errors = tuple(self.backend.close())
+                    close_errors = tuple(
+                        self.backend._close_if_generation(run_session_gen)
+                    )
+                run_session_closed = True
 
                 # Outputs are safe and VISA is closed: flush RunStore worker and commit
                 # status.json STILL under deferred SIGINT before joining user callbacks/hooks.
@@ -2335,8 +2372,13 @@ class SweepEngine:
         finally:
             emergency_sd_err: Exception | None = None
             emergency_sd_interrupted: BaseException | None = None
+            same_session = (
+                not run_session_closed
+                and self.backend.session.is_open
+                and self.backend.session_generation == run_session_gen
+            )
             with _defer_sigint_during_shutdown() as final_sigint:
-                if self.backend.session.is_open and (
+                if same_session and (
                     self.backend.outputs_may_be_energized
                     or self.backend.session_unconfirmed_shutdown is not None
                 ):
@@ -2356,7 +2398,13 @@ class SweepEngine:
                             )
                     except Exception as sd_exc:
                         emergency_sd_err = sd_exc
-                remaining_close_errors = tuple(self.backend.close())
+                if self.backend.session_generation == run_session_gen:
+                    remaining_close_errors = tuple(
+                        self.backend._close_if_generation(run_session_gen)
+                    )
+                    run_session_closed = True
+                else:
+                    remaining_close_errors = ()
             emergency_interrupted = final_sigint.received or (
                 emergency_sd_interrupted is not None
             )

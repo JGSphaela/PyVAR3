@@ -847,3 +847,115 @@ def test_auto_source_grid_uses_full_sweep_module_range_e5281b_and_e5280b(tmp_pat
             ).run(plan_e5280, tmp_path / f"e5280_r{src_rng}")
         assert exc_hp.value.mode == "unverifiable_source_grid_resolution"
         assert RunStore.recover(exc_hp.value.run_dir).is_clean is False
+
+
+def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mismatch(
+    tmp_path,
+):
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import (
+        InstrumentFamily,
+        SMUModuleType,
+        default_lab_e5270b_inventory,
+    )
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.instruments.flex_parser import (
+        pcomp_dynamic_range_active,
+        source_dac_resolution_v,
+    )
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    assert pcomp_dynamic_range_active(power_compliance_w=1.0) is True
+    assert pcomp_dynamic_range_active(power_compliance_w=None) is False
+    # WV with Pcomp switches dynamically >= 20 V (1 mV resolution even on range=11 or 0.1 V).
+    assert source_dac_resolution_v(
+        0.1,
+        source_range_code=11,
+        source_module_type=SMUModuleType.E5287A,
+        power_compliance_w=1.0,
+        current_compliance_a=0.05,
+    ) == pytest.approx(1e-3)
+    assert source_dac_resolution_v(
+        50.0,
+        source_range_code=0,
+        source_module_type=SMUModuleType.E5287A,
+        power_compliance_w=1.0,
+        current_compliance_a=0.05,
+    ) == pytest.approx(5e-3)
+
+    inv = default_lab_e5270b_inventory()
+    plan_pcomp_fine = ExperimentPlan(
+        name="pcomp_500uv_unverifiable",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.1000,
+            stop_v=0.1005,
+            steps=2,
+            source_range_code=11,
+            current_compliance_a=0.05,
+            power_compliance_w=1.0,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.05),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.1, "Return": 0.1},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    comp = PlanCompiler.compile(plan_pcomp_fine, inv)
+    assert any("cannot be distinguished" in w for w in comp.warnings)
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    with pytest.raises(MeasurementAbortedError) as exc_pc:
+        SweepEngine(
+            E5270BBackend(
+                "MOCK::PCOMP_UNVERIFIABLE",
+                transport_factory=lambda _r, _t: MockVisaTransport(emu),
+            )
+        ).run(plan_pcomp_fine, tmp_path / "pcomp_unv")
+    assert exc_pc.value.mode == "unverifiable_source_grid_resolution"
+    assert RunStore.recover(exc_pc.value.run_dir).is_clean is False
+
+    # Verifiable 250 mV grid with corrupted flat source readback still reports source_grid_mismatch.
+    verifiable_schema = ExpectedSweepSchema(
+        fmt=21,
+        fmt_mode=1,
+        measured_channels=(4,),
+        measured_types={4: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=3,
+        expected_source_values=(0.0, 0.25, 0.5),
+        source_range_code=11,
+        source_module_type=SMUModuleType.E5287A,
+    )
+    parsed_flat = parse_sweep_response(
+        "000DI+0.000000E+00,  WDv+0.000000E+00,"
+        "000DI+0.000000E+00,  WDv+0.000000E+00,"
+        "000DI+0.000000E+00,  EDv+0.000000E+00\r\n",
+        verifiable_schema,
+    )
+    assert parsed_flat.is_complete is False
+    assert parsed_flat.incomplete_reason == "source_grid_mismatch"

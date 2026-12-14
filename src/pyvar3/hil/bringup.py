@@ -34,7 +34,11 @@ from pyvar3.experiment.plan import (
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
-from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+from pyvar3.instruments.capabilities import (
+    InstrumentFamily,
+    SweepMode,
+    worst_case_compliance_current_a,
+)
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.flex_parser import (
     StatusFlag,
@@ -90,7 +94,7 @@ def run_read_only_probe(
     backend = _make_backend(
         resource, family, timeouts=timeouts, transport_factory=transport_factory
     )
-    backend.connect()
+    backend.connect(sim_asu_slots=asu_slots)
     probe_exc: BaseException | None = None
     try:
         try:
@@ -212,8 +216,16 @@ def _resistor_plan(
 ) -> ExperimentPlan:
     v_limit = max(abs(start_v), abs(stop_v)) if max_abs_v is None else max_abs_v
     ret_icomp = icomp_a if return_icomp_a is None else return_icomp_a
-    f_i_limit = icomp_a if max_abs_i is None else max_abs_i
-    r_i_limit = ret_icomp if max_abs_i is None else max(max_abs_i, ret_icomp)
+    f_i_limit = (
+        worst_case_compliance_current_a(icomp_a, min_range_a=1e-12)
+        if max_abs_i is None
+        else max_abs_i
+    )
+    r_i_limit = (
+        worst_case_compliance_current_a(ret_icomp, min_range_a=1e-12)
+        if max_abs_i is None
+        else max(max_abs_i, worst_case_compliance_current_a(ret_icomp, min_range_a=1e-12))
+    )
     return ExperimentPlan(
         name=f"hil_resistor_fmt{output_format}",
         instrument_family=family,
@@ -329,7 +341,6 @@ def run_resistor_hil(
             icomp_a=icomp_a,
             output_format=fmt,
             max_abs_v=max_v,
-            max_abs_i=icomp_a,
         )
         abort_mode: str | None = None
         try:
@@ -567,7 +578,6 @@ def run_resistor_hil(
         output_format=formats[0],
         auto_abort=False,
         max_abs_v=max_v,
-        max_abs_i=tight_icomp,
     )
     comp_abort_mode: str | None = None
     comp_close_errors: tuple[str, ...] = ()
@@ -800,7 +810,6 @@ def run_resistor_hil(
         output_format=formats[0],
         step_delay_s=0.02,
         max_abs_v=max_v,
-        max_abs_i=icomp_a,
     )
     token = CancellationToken()
     xe_observed_in_flight = False
@@ -1345,7 +1354,6 @@ def run_capture_golden(
                     sweep_mode=mode,
                     auto_abort=auto_abort,
                     max_abs_v=max_v,
-                    max_abs_i=icomp,
                 )
                 aborted = False
                 instrument_errors: tuple[int, ...] = ()

@@ -555,7 +555,7 @@ def test_fmt5_15_25_line_read_times_out_and_counted_visa_read_succeeds(tmp_path)
             ),
             protection=ProtectionPolicy(
                 max_abs_voltage_by_role={"Force": 0.5, "Return": 0.5},
-                max_abs_current_by_role={"Force": 0.01, "Return": 0.01},
+                max_abs_current_by_role={"Force": 0.011, "Return": 0.011},
                 max_differential_voltage={"Force-Return": 0.5},
             ),
             acquisition=AcquisitionSettings(output_format=fmt),
@@ -607,7 +607,7 @@ def test_delayed_ab_salvages_partial_points_and_clears_buffer(tmp_path, fmt):
         constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
         protection=ProtectionPolicy(
             max_abs_voltage_by_role={"Force": 0.5, "Return": 0.5},
-            max_abs_current_by_role={"Force": 0.01, "Return": 0.01},
+            max_abs_current_by_role={"Force": 0.011, "Return": 0.011},
             max_differential_voltage={"Force-Return": 0.5},
         ),
         acquisition=AcquisitionSettings(output_format=fmt),
@@ -2294,3 +2294,111 @@ def test_resistor_hil_requires_local_force_compliance_not_other_only(tmp_path):
     assert f11_chk["local_force_compliance_points"] == 0
     assert f11_chk["clamped_points_verified"] == 0
     assert f11_chk["passed"] is False
+
+
+def test_sim_uri_asu_slots_propagation_and_pcomp_dynamic_range_e2e(tmp_path):
+    from pyvar3.instruments.b1500 import B1500Backend
+    from pyvar3.sim.flex_emulator import create_sim_transport
+
+    # 1. Invalid ASU slots on sim:// URIs fail cleanly.
+    with pytest.raises(ValueError, match="cannot be attached"):
+        create_sim_transport("sim://e5270b", asu_slots=frozenset({1}))
+    with pytest.raises(ValueError, match="empty or missing"):
+        create_sim_transport("sim://b1500", asu_slots=frozenset({8}))
+
+    # 2. run_read_only_probe and SweepEngine propagate asu_slots to sim://e5270b and sim://b1500.
+    probe_path = tmp_path / "sim_probe.json"
+    run_read_only_probe(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        asu_slots=frozenset({4}),
+        out_path=probe_path,
+    )
+    probe_disk = json.loads(probe_path.read_text(encoding="utf-8"))
+    assert probe_disk["inventory"]["slots"]["4"]["has_verified_asu"] is True
+
+    e5270b_1pa = ExperimentPlan(
+        name="sim_e5270b_1pa",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True, current_range_code=-8),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-6
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1.1e-3, "Return": 1.1e-3},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    res_asu = SweepEngine(E5270BBackend("sim://e5270b")).run(
+        e5270b_1pa, tmp_path / "sim_asu_run", asu_slots=frozenset({4})
+    )
+    assert res_asu.final_state == "COMPLETED"
+    assert RunStore.recover(res_asu.run_dir).is_clean is True
+
+    # 3. WV with Pcomp completes and recovers cleanly under >= 20 V dynamic DAC resolution.
+    pcomp_plan = ExperimentPlan(
+        name="pcomp_e2e",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=25.0,
+            steps=6,
+            current_compliance_a=0.05,
+            power_compliance_w=1.0,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.05),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 30.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.06, "Return": 0.06},
+            max_differential_voltage={"Force-Return": 30.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    res_pc = SweepEngine(E5270BBackend("sim://e5270b-resistor")).run(
+        pcomp_plan, tmp_path / "pcomp_run"
+    )
+    assert res_pc.final_state == "COMPLETED"
+    assert RunStore.recover(res_pc.run_dir).is_clean is True
+
+    b1500_1pa = ExperimentPlan(
+        name="sim_b1500_1pa",
+        instrument_family=InstrumentFamily.B1500,
+        terminals=(
+            TerminalMapping(role="Gate", slot=2, measure_current=True),
+            TerminalMapping(role="Drain", slot=1, measure_current=True, current_range_code=8),
+            TerminalMapping(role="Source", slot=3, measure_current=False),
+            TerminalMapping(role="Bulk", slot=4, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate", start_v=0.0, stop_v=0.4, steps=3, current_compliance_a=1e-3
+        ),
+        constant_biases=(
+            ConstantBias(role="Drain", voltage_v=0.1, current_compliance_a=1e-3),
+            ConstantBias(role="Source", voltage_v=0.0, current_compliance_a=1e-3),
+            ConstantBias(role="Bulk", voltage_v=0.0, current_compliance_a=1e-3),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 1.0, "Drain": 1.0, "Source": 1.0, "Bulk": 1.0},
+            max_abs_current_by_role={
+                "Gate": 1.1e-3,
+                "Drain": 1.1e-3,
+                "Source": 1.1e-3,
+                "Bulk": 1.1e-3,
+            },
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    res_b = SweepEngine(B1500Backend("sim://b1500")).run(
+        b1500_1pa, tmp_path / "sim_b1500_asu", asu_slots=frozenset({1})
+    )
+    assert res_b.final_state == "COMPLETED"

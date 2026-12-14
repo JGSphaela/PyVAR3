@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,10 +302,16 @@ class PyVisaTransport:
             raise self._map_visa_error(exc, f"read_bytes({count})") from exc
 
     def query(self, command: str) -> str:
-        try:
-            return str(self._device.query(command))
-        except pyvisa.VisaIOError as exc:
-            raise self._map_visa_error(exc, f"query({command!r})") from exc
+        self.write(command)
+        query_delay = getattr(self._device, "query_delay", 0.0)
+        if (
+            not isinstance(query_delay, bool)
+            and isinstance(query_delay, (int, float))
+            and math.isfinite(float(query_delay))
+            and float(query_delay) > 0.0
+        ):
+            time.sleep(float(query_delay))
+        return self.read()
 
     def read_stb(self) -> int:
         try:
@@ -340,6 +347,7 @@ class VisaSessionOwner:
         transport_factory: Callable[[str, TimeoutPolicy], VisaTransport] | None = None,
         resource_manager: pyvisa.ResourceManager | None = None,
         lock_dir: str | Path | None = None,
+        sim_asu_slots: frozenset[int] = frozenset(),
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
@@ -351,10 +359,17 @@ class VisaSessionOwner:
         self._transport_factory = transport_factory
         self._external_rm = resource_manager
         self._lock_dir = lock_dir
+        self._sim_asu_slots: frozenset[int] = frozenset(sim_asu_slots)
         self._transport: VisaTransport | None = None
+        self._generation: int = 0
         self._held_registry_keys: list[str] = []
         self._process_locks: list[CrossProcessResourceLock] = []
         self._op_lock = threading.RLock()
+
+    @property
+    def session_generation(self) -> int:
+        with self._op_lock:
+            return self._generation
 
     @property
     def is_open(self) -> bool:
@@ -396,7 +411,7 @@ class VisaSessionOwner:
         merged.discard(self.normalized_resource)
         self.aliases = frozenset(merged)
 
-    def open(self) -> VisaTransport:
+    def open(self, *, sim_asu_slots: frozenset[int] | None = None) -> VisaTransport:
         with self._op_lock:
             if self._transport is not None:
                 raise ResourceBusyError(f"Session for {self.resource!r} is already open")
@@ -427,10 +442,18 @@ class VisaSessionOwner:
                             logger.exception("Error closing transport for %s", self.resource)
                         raise
                     self._transport = transport
+                    self._generation += 1
                     return transport
 
                 if self.normalized_resource.startswith("sim://"):
-                    transport = create_sim_transport(self.normalized_resource)
+                    eff_asu = (
+                        self._sim_asu_slots
+                        if sim_asu_slots is None
+                        else frozenset(sim_asu_slots)
+                    )
+                    transport = create_sim_transport(
+                        self.normalized_resource, asu_slots=eff_asu
+                    )
                     try:
                         transport.timeout_ms = self.timeouts.command_s * 1000.0
                     except BaseException:
@@ -440,6 +463,7 @@ class VisaSessionOwner:
                             logger.exception("Error closing transport for %s", self.resource)
                         raise
                     self._transport = transport
+                    self._generation += 1
                     return transport
 
                 if rm is None:
@@ -506,6 +530,7 @@ class VisaSessionOwner:
                     self._transport = PyVisaTransport(
                         raw_res, timeout_ms=self.timeouts.command_s * 1000.0
                     )
+                    self._generation += 1
                     return self._transport
                 except BaseException:
                     if self._transport is None:
@@ -525,9 +550,11 @@ class VisaSessionOwner:
             raise ValueError(f"Deadline must be finite > 0 s, got {seconds!r}")
         self.transport.timeout_ms = seconds * 1000.0
 
-    def close(self) -> list[str]:
+    def close(self, *, expected_generation: int | None = None) -> list[str]:
         """Close per-resource transport handle and always release ownership locks."""
         with self._op_lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return []
             errors: list[str] = []
             transport = self._transport
             self._transport = None

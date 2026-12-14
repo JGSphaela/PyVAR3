@@ -824,15 +824,33 @@ class PlanCompiler:
                 else:
                     effective_icomp = float(effective_icomp)
                     effective_icomp_by_role[role] = effective_icomp
+                    if not pcomp_valid and pcomp is None:
+                        available_power_w = peak_v * effective_icomp
+                        if available_power_w > cap.max_power_w + 1e-12:
+                            safety_errors.append(
+                                f"{role}: available power {available_power_w:.6g} W "
+                                f"({peak_v:g} V * {effective_icomp:g} A){src_note} exceeds "
+                                f"{cap.module_type.value} max {cap.max_power_w:g} W"
+                            )
                     if role not in pol.max_abs_current_by_role:
                         safety_errors.append(
                             f"Protection policy missing max_abs_current_by_role for {role!r}"
                         )
-                    elif role in valid_max_i and effective_icomp > valid_max_i[role]:
-                        safety_errors.append(
-                            f"{role}: compliance {effective_icomp} A{src_note} exceeds protection "
-                            f"limit {valid_max_i[role]} A"
-                        )
+                    elif role in valid_max_i:
+                        cov_range_a = cap.covering_current_range_a(effective_icomp)
+                        opp_pol_i = cap.opposite_polarity_compliance_a(effective_icomp)
+                        if effective_icomp > valid_max_i[role]:
+                            safety_errors.append(
+                                f"{role}: compliance {effective_icomp} A{src_note} exceeds "
+                                f"protection limit {valid_max_i[role]} A"
+                            )
+                        elif opp_pol_i > valid_max_i[role] + 1e-15:
+                            safety_errors.append(
+                                f"{role}: opposite-polarity compliance ceiling {opp_pol_i:g} A "
+                                f"(programmed {effective_icomp:g} A{src_note} on "
+                                f"{cov_range_a:g} A range, Keysight 9018-01855) exceeds "
+                                f"protection limit {valid_max_i[role]} A"
+                            )
                     try:
                         if pcomp_valid:
                             # E5260-90010 p. 4-148: setting Pcomp allows module max Icomp
@@ -861,7 +879,7 @@ class PlanCompiler:
                                 )
                                 else f"at {peak_v} V"
                             )
-                        if effective_icomp > hw_max_i:
+                        if effective_icomp > hw_max_i + 1e-15:
                             safety_errors.append(
                                 f"{role}: compliance {effective_icomp} A{src_note} exceeds "
                                 f"{cap.module_type.value} max {hw_max_i} A {limit_desc}"
@@ -979,6 +997,8 @@ class PlanCompiler:
             sweep_mode=inner.mode,
             steps=inner.steps,
             source_module_type=inner_cap.module_type,
+            power_compliance_w=inner.power_compliance_w,
+            current_compliance_a=inner_icomp,
         )
         if unres_grid:
             warnings.extend(unres_grid[:3])
@@ -1001,6 +1021,8 @@ class PlanCompiler:
             source_value_tolerance=None,
             source_range_code=inner.source_range_code,
             source_module_type=inner_cap.module_type,
+            source_power_compliance_w=inner.power_compliance_w,
+            source_current_compliance_a=inner_icomp,
         )
 
         exec_cfg = SweepExecutionConfig(

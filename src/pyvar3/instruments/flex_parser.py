@@ -191,6 +191,19 @@ class ParsedToken:
         return describe_status_flags(self.status_flags, status_code=self.status_code)
 
 
+def pcomp_dynamic_range_active(
+    *,
+    source_range_code: int = 0,
+    source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
+) -> bool:
+    """Return True when WV power compliance activates dynamic >=20 V step ranging."""
+    del source_range_code, source_module_type, sweep_peak_v, current_compliance_a
+    return power_compliance_w is not None
+
+
 def source_dac_resolution_v(
     abs_voltage_v: float,
     *,
@@ -198,6 +211,8 @@ def source_dac_resolution_v(
     source_module_type: SMUModuleType | str | None = None,
     sweep_peak_v: float | None = None,
     conservative_unknown_auto: bool = False,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
 ) -> float:
     """Return Keysight Table 4-6 DAC setting resolution (V) for the physical sweep range."""
     range_floor_v = (
@@ -205,11 +220,27 @@ def source_dac_resolution_v(
         if source_range_code != 0
         else 0.0
     )
-    ref_v = abs(float(sweep_peak_v)) if sweep_peak_v is not None else abs(float(abs_voltage_v))
-    eff_fs = max(ref_v, range_floor_v)
+    if pcomp_dynamic_range_active(
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=sweep_peak_v,
+        power_compliance_w=power_compliance_w,
+        current_compliance_a=current_compliance_a,
+    ):
+        # Keysight 9018-05181 WV pp. 4-147–4-148: uses lowest range (>= 20 V) covering step value.
+        eff_fs = max(abs(float(abs_voltage_v)), 20.0, range_floor_v)
+    else:
+        ref_v = abs(float(sweep_peak_v)) if sweep_peak_v is not None else abs(float(abs_voltage_v))
+        eff_fs = max(ref_v, range_floor_v)
     table = voltage_resolutions_for_module(source_module_type)
     if table is None:
-        if abs(source_range_code) in (5, 50):
+        if abs(source_range_code) in (5, 50) and not pcomp_dynamic_range_active(
+            source_range_code=source_range_code,
+            source_module_type=source_module_type,
+            sweep_peak_v=sweep_peak_v,
+            power_compliance_w=power_compliance_w,
+            current_compliance_a=current_compliance_a,
+        ):
             table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5281B]
         elif source_range_code == 0 and conservative_unknown_auto:
             table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5280B]
@@ -237,6 +268,8 @@ def default_source_grid_tolerance_v(
     source_range_code: int = 0,
     fmt: int = 21,
     source_module_type: SMUModuleType | str | None = None,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
 ) -> float:
     """Return physical source-coordinate tolerance from DAC quantization + FMT precision."""
     max_abs_v = max((abs(float(v)) for v in expected_values), default=0.0)
@@ -245,6 +278,8 @@ def default_source_grid_tolerance_v(
         source_range_code=source_range_code,
         source_module_type=source_module_type,
         sweep_peak_v=max_abs_v,
+        power_compliance_w=power_compliance_w,
+        current_compliance_a=current_compliance_a,
     )
     half_ulp = fmt_voltage_half_ulp_v(max_abs_v, fmt=fmt)
     return 0.5 * dac_res_v + half_ulp
@@ -259,6 +294,8 @@ def source_value_matches_expected_point(
     explicit_tolerance: float | None = None,
     source_module_type: SMUModuleType | str | None = None,
     sweep_peak_v: float | None = None,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
 ) -> bool:
     """Check whether returned source coordinate ``actual_v`` matches ``expected_v``."""
     if explicit_tolerance is not None:
@@ -270,6 +307,8 @@ def source_value_matches_expected_point(
         source_range_code=source_range_code,
         source_module_type=source_module_type,
         sweep_peak_v=sweep_peak_v,
+        power_compliance_w=power_compliance_w,
+        current_compliance_a=current_compliance_a,
     )
     ulp_v = fmt_voltage_half_ulp_v(exp_f, fmt=fmt)
     pt_tol = 0.5 * res_v + ulp_v + 1e-12
@@ -288,6 +327,8 @@ def check_source_grid_distinguishable(
     sweep_mode: SweepMode = SweepMode.LINEAR_SINGLE,
     steps: int | None = None,
     source_module_type: SMUModuleType | str | None = None,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
 ) -> list[str]:
     """Return reasons if adjacent commanded sweep steps collapse under DAC/FMT quantization."""
     n_pts = len(expected_values)
@@ -300,13 +341,6 @@ def check_source_grid_distinguishable(
     )
     prec = 5 if fmt in (1, 5) else 6
     sweep_peak_v = max((abs(float(v)) for v in expected_values), default=0.0)
-    sweep_res_v = source_dac_resolution_v(
-        sweep_peak_v,
-        source_range_code=source_range_code,
-        source_module_type=source_module_type,
-        sweep_peak_v=sweep_peak_v,
-        conservative_unknown_auto=True,
-    )
     issues: list[str] = []
     for idx in range(n_pts - 1):
         if sweep_mode.is_double and idx == leg_steps - 1:
@@ -316,8 +350,26 @@ def check_source_grid_distinguishable(
         d_exp = v1 - v0
         if abs(d_exp) <= 1e-12:
             continue
-        q0 = round(v0 / sweep_res_v) * sweep_res_v
-        q1 = round(v1 / sweep_res_v) * sweep_res_v
+        res0 = source_dac_resolution_v(
+            v0,
+            source_range_code=source_range_code,
+            source_module_type=source_module_type,
+            sweep_peak_v=sweep_peak_v,
+            conservative_unknown_auto=True,
+            power_compliance_w=power_compliance_w,
+            current_compliance_a=current_compliance_a,
+        )
+        res1 = source_dac_resolution_v(
+            v1,
+            source_range_code=source_range_code,
+            source_module_type=source_module_type,
+            sweep_peak_v=sweep_peak_v,
+            conservative_unknown_auto=True,
+            power_compliance_w=power_compliance_w,
+            current_compliance_a=current_compliance_a,
+        )
+        q0 = round(v0 / res0) * res0
+        q1 = round(v1 / res1) * res1
         f0 = float(f"{q0:+.{prec}E}")
         f1 = float(f"{q1:+.{prec}E}")
         if d_exp > 0.0:
@@ -330,9 +382,10 @@ def check_source_grid_distinguishable(
                 if isinstance(source_module_type, SMUModuleType)
                 else (str(source_module_type) if source_module_type is not None else "unknown")
             )
+            step_res = max(res0, res1)
             issues.append(
                 f"Sweep steps {idx}->{idx + 1} ({v0:g} V -> {v1:g} V) cannot be distinguished "
-                f"under DAC resolution ({sweep_res_v:g} V, "
+                f"under DAC resolution ({step_res:g} V, "
                 f"range={source_range_code}, module={mod_label}) and FMT {fmt} precision"
             )
     return issues
@@ -355,6 +408,8 @@ class ExpectedSweepSchema:
     source_value_tolerance: float | None = None
     source_range_code: int = 0
     source_module_type: SMUModuleType | None = None
+    source_power_compliance_w: float | None = None
+    source_current_compliance_a: float | None = None
 
     def __post_init__(self) -> None:
         if self.fmt not in (1, 5, 11, 15, 21, 25):
@@ -410,6 +465,28 @@ class ExpectedSweepSchema:
                 "source_module_type",
                 SMUModuleType(str(self.source_module_type)),
             )
+        if self.source_power_compliance_w is not None:
+            if (
+                isinstance(self.source_power_compliance_w, bool)
+                or not isinstance(self.source_power_compliance_w, (int, float))
+                or not math.isfinite(float(self.source_power_compliance_w))
+                or float(self.source_power_compliance_w) <= 0.0
+            ):
+                raise ValueError(
+                    f"source_power_compliance_w must be finite > 0, "
+                    f"got {self.source_power_compliance_w!r}"
+                )
+        if self.source_current_compliance_a is not None:
+            if (
+                isinstance(self.source_current_compliance_a, bool)
+                or not isinstance(self.source_current_compliance_a, (int, float))
+                or not math.isfinite(float(self.source_current_compliance_a))
+                or float(self.source_current_compliance_a) <= 0.0
+            ):
+                raise ValueError(
+                    f"source_current_compliance_a must be finite > 0, "
+                    f"got {self.source_current_compliance_a!r}"
+                )
 
     @property
     def expected_points(self) -> int:
@@ -655,6 +732,8 @@ def parse_sweep_response(
             sweep_mode=schema.sweep_mode,
             steps=schema.steps,
             source_module_type=schema.source_module_type,
+            power_compliance_w=schema.source_power_compliance_w,
+            current_compliance_a=schema.source_current_compliance_a,
         )
         if unverifiable_reasons:
             unverifiable_grid_resolution = True
@@ -874,12 +953,16 @@ def parse_sweep_response(
                     explicit_tolerance=schema.source_value_tolerance,
                     source_module_type=schema.source_module_type,
                     sweep_peak_v=sweep_peak_v,
+                    power_compliance_w=schema.source_power_compliance_w,
+                    current_compliance_a=schema.source_current_compliance_a,
                 ):
                     dac_res = source_dac_resolution_v(
                         exp_val,
                         source_range_code=schema.source_range_code,
                         source_module_type=schema.source_module_type,
                         sweep_peak_v=sweep_peak_v,
+                        power_compliance_w=schema.source_power_compliance_w,
+                        current_compliance_a=schema.source_current_compliance_a,
                     )
                     pt_tol_desc = (
                         f"tol={schema.source_value_tolerance:g}"
@@ -982,10 +1065,10 @@ def parse_sweep_response(
     elif schema.fmt_mode == 1 and not final_marker_seen:
         incomplete_reason = "missing_final_marker"
         anomalies.append("Sweep ended without final 'E' source boundary marker")
-    elif source_grid_mismatch_seen:
-        incomplete_reason = "source_grid_mismatch"
     elif unverifiable_grid_resolution:
         incomplete_reason = "unverifiable_source_grid_resolution"
+    elif source_grid_mismatch_seen:
+        incomplete_reason = "source_grid_mismatch"
     elif anomalies:
         incomplete_reason = "protocol_anomaly"
     elif not all(p.is_complete for p in points):

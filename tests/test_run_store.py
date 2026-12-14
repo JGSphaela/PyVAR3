@@ -1797,22 +1797,15 @@ def test_double_interrupt_during_completed_commit_never_demotes_and_guards_repea
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
     )
+    captured_chunks: list = []
     res_clean = SweepEngine(
         E5270BBackend("MOCK::REFINALIZE", transport_factory=lambda _r, _t: MockVisaTransport(emu2))
-    ).run(plan, tmp_path / "clean_sdk")
+    ).run(plan, tmp_path / "clean_sdk", on_chunk=captured_chunks.append)
+    assert res_clean.completed_chunks == 1 and len(captured_chunks) == 1
     store_clean = RunStore.create_run(
         tmp_path / "sdk_direct", compiled, default_lab_e5270b_inventory(), plan
     )
-    # Copy chunk 0 from clean run to exercise full committed + uncertain transitions directly.
-    store_clean._committed_ids = {0}
-    store_clean._completed_chunks = 1
-    store_clean._incomplete_chunks = 0
-    store_clean._last_chunk_id = 0
-    (store_clean.raw_dir / "chunk_000000.txt").write_bytes(
-        (res_clean.run_dir / "raw" / "chunk_000000.txt").read_bytes()
-    )
-    store_clean.data_csv_path.write_bytes((res_clean.run_dir / "data.csv").read_bytes())
-    store_clean.chunks_path.write_bytes((res_clean.run_dir / "chunks.jsonl").read_bytes())
+    store_clean.commit_chunk(captured_chunks[0])
     ok_sd = ShutdownReport(
         confirmed_safe=True,
         reason="verified",
@@ -1942,3 +1935,157 @@ def test_successful_finalization_fails_on_missing_or_torn_journal_while_failed_r
         disk_st = json.loads(store.status_path.read_text(encoding="utf-8"))
         assert disk_st["state"] == "FAILED"
         assert disk_st["completed_chunks"] == exp_fail_cnt
+
+
+def test_successful_finalization_rejects_digest_tamper_and_payload_truncation(tmp_path):
+    """Finalizing COMPLETED rejects 1-byte journal digest or payload corruption (exit 2)."""
+    import unittest.mock as mock
+
+    from pyvar3.cli import main as cli_main
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="digest_tamper_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    plan_file = tmp_path / "tamper_plan.json"
+    plan_file.write_bytes(json.dumps(plan.to_dict(), indent=2).encode("utf-8"))
+
+    orig_finalize = RunStore.finalize
+
+    def _tamper_hook(tamper_mode: str):
+        done = {"ran": False}
+
+        def _hook(self, req_state, **kwargs):
+            if not done["ran"] and req_state == "COMPLETED":
+                done["ran"] = True
+                if tamper_mode == "row_count":
+                    rec = json.loads(self.chunks_path.read_bytes().splitlines()[0].decode("utf-8"))
+                    rec["row_count"] = int(rec["row_count"]) + 1
+                    self.chunks_path.write_bytes(
+                        (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+                    )
+                elif tamper_mode == "raw_sha_in_journal":
+                    rec = json.loads(self.chunks_path.read_bytes().splitlines()[0].decode("utf-8"))
+                    old_sha = str(rec["raw_sha256"])
+                    flipped = ("1" if old_sha[0] == "0" else "0") + old_sha[1:]
+                    rec["raw_sha256"] = flipped
+                    self.chunks_path.write_bytes(
+                        (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+                    )
+                elif tamper_mode == "raw_truncated":
+                    raw_p = self.raw_dir / "chunk_000000.txt"
+                    raw_p.write_bytes(raw_p.read_bytes()[:-1])
+                elif tamper_mode == "csv_truncated":
+                    self.data_csv_path.write_bytes(self.data_csv_path.read_bytes()[:-1])
+                elif tamper_mode == "csv_trailing":
+                    self.data_csv_path.write_bytes(self.data_csv_path.read_bytes() + b"\n")
+                elif tamper_mode == "manifest_tampered":
+                    self.manifest_path.write_bytes(self.manifest_path.read_bytes() + b" ")
+            return orig_finalize(self, req_state, **kwargs)
+
+        return _hook
+
+    for mode in (
+        "row_count",
+        "raw_sha_in_journal",
+        "raw_truncated",
+        "csv_truncated",
+        "csv_trailing",
+        "manifest_tampered",
+    ):
+        out_dir = tmp_path / f"tamper_{mode}"
+        with mock.patch.object(RunStore, "finalize", _tamper_hook(mode)):
+            rc = cli_main(
+                [
+                    "run",
+                    str(plan_file),
+                    "--resource",
+                    "sim://e5270b-resistor",
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+        assert rc == 2, f"{mode}: expected exit 2, got {rc}"
+        run_dir = next(p for p in out_dir.iterdir() if p.is_dir())
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        assert st["state"] == "FAILED", f"{mode}: {st}"
+        assert st["shutdown_report"]["confirmed_safe"] is True
+        rec = RunStore.recover(run_dir)
+        assert rec.is_clean is False
+        if mode == "manifest_tampered":
+            assert rec.manifest_valid is False
+        else:
+            assert rec.shutdown_verified is True
+
+
+def test_run_store_create_run_fsyncs_owning_parent_directories_on_posix(tmp_path, monkeypatch):
+    """RunStore.create_run syncs owning parents for fresh out_root, run_dir, and raw_dir."""
+    import errno
+    import os
+
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.storage import run_store as run_store_mod
+
+    if os.name == "nt":
+        pytest.skip("Directory fsync test applies on POSIX hosts")
+
+    plan = ExperimentPlan(
+        name="fsync_create_run",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+
+    synced: list[Path] = []
+    real_fsync_dir = run_store_mod._fsync_directory
+
+    def _spy(directory: Path) -> None:
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(run_store_mod, "_fsync_directory", _spy)
+    fresh_parent = tmp_path / "fresh_parent"
+    out_root = fresh_parent / "runs"
+    store = RunStore.create_run(out_root, compiled, inv, plan)
+
+    assert synced[:4] == [tmp_path, fresh_parent, out_root, store.run_dir]
+
+    # Inject EIO on syncing out_root when creating run_dir -> StorageError before run writes.
+    fail_parent = tmp_path / "fail_root"
+    fail_out_root = fail_parent / "runs"
+
+    def _fail_on_out_root(directory: Path) -> None:
+        if directory == fail_out_root:
+            raise OSError(errno.EIO, "injected out_root parent fsync failure")
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(run_store_mod, "_fsync_directory", _fail_on_out_root)
+    with pytest.raises(StorageError, match="Failed creating run directory"):
+        RunStore.create_run(fail_out_root, compiled, inv, plan)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -404,13 +405,63 @@ class ConstantBias:
 
 
 def _canonical_differential_pair(pair_key: str) -> tuple[str, str] | None:
-    for sep in ("-", "/"):
-        if sep in pair_key:
-            left, right = (p.strip() for p in pair_key.split(sep, 1))
-            if left and right:
-                a, b = sorted((left, right))
-                return (a, b)
+    sep_positions = [idx for idx, ch in enumerate(pair_key) if ch in ("-", "/")]
+    if len(sep_positions) != 1:
+        return None
+    idx = sep_positions[0]
+    left = pair_key[:idx].strip()
+    right = pair_key[idx + 1 :].strip()
+    if left and right:
+        a, b = sorted((left, right))
+        return (a, b)
     return None
+
+
+def resolve_differential_key(
+    pair_key: str,
+    declared_roles: Collection[str],
+) -> tuple[str, str]:
+    """Resolve a differential limit key against declared terminal roles unambiguously."""
+    roles = set(declared_roles)
+    any_nonempty_split = False
+    self_pairs: set[str] = set()
+    distinct_pairs: dict[tuple[str, str], tuple[str, str]] = {}
+
+    for idx, ch in enumerate(pair_key):
+        if ch not in ("-", "/"):
+            continue
+        left = pair_key[:idx].strip()
+        right = pair_key[idx + 1 :].strip()
+        if not left or not right:
+            continue
+        any_nonempty_split = True
+        if left in roles and right in roles:
+            if left == right:
+                self_pairs.add(left)
+            else:
+                canon = (left, right) if left < right else (right, left)
+                distinct_pairs.setdefault(canon, (left, right))
+
+    if len(distinct_pairs) > 1 or (len(distinct_pairs) == 1 and self_pairs):
+        matches = sorted(f"{a}-{b}" for a, b in distinct_pairs.values())
+        for sp in sorted(self_pairs):
+            matches.append(f"{sp}-{sp}")
+        raise ValueError(
+            f"Differential voltage limit key {pair_key!r} is ambiguous across declared "
+            f"terminal pairs ({', '.join(matches)}); use distinct non-ambiguous role names"
+        )
+    if len(distinct_pairs) == 1:
+        return next(iter(distinct_pairs.values()))
+    if self_pairs:
+        raise ValueError(
+            f"Differential voltage limit key {pair_key!r} must reference two distinct "
+            "terminal roles"
+        )
+    if not any_nonempty_split:
+        raise ValueError(
+            f"Differential voltage limit key {pair_key!r} must use 'RoleA-RoleB' format"
+        )
+    raise ValueError(f"Differential limit {pair_key!r} references undeclared terminal role")
 
 
 @dataclass(frozen=True)
@@ -653,6 +704,24 @@ class ExperimentPlan:
         if "protection" not in d:
             raise PlanValidationError(["plan missing required field 'protection'"])
         protection = ProtectionPolicy.from_dict(d["protection"])
+
+        declared_roles = [t.role.strip() for t in terminals if t.role.strip()]
+        seen_diff_pairs: dict[tuple[str, str], str] = {}
+        for diff_key in protection.max_differential_voltage:
+            try:
+                ra, rb = resolve_differential_key(diff_key, declared_roles)
+            except ValueError as exc:
+                raise PlanValidationError([str(exc)]) from exc
+            canon_pair = (ra, rb) if ra < rb else (rb, ra)
+            if canon_pair in seen_diff_pairs:
+                raise PlanValidationError(
+                    [
+                        f"protection.max_differential_voltage has duplicate differential pair "
+                        f"{canon_pair[0]!r}-{canon_pair[1]!r} "
+                        f"({seen_diff_pairs[canon_pair]!r} vs {diff_key!r})"
+                    ]
+                )
+            seen_diff_pairs[canon_pair] = diff_key
 
         acq_raw = d.get("acquisition", {})
         acquisition = AcquisitionSettings.from_dict(acq_raw)

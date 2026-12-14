@@ -224,3 +224,116 @@ def test_parse_unt_inventory_preserves_known_empty_and_unsupported_slots():
         parse_unt_inventory(raw_unt, mode=1, asu_slots=frozenset({4}), expected_slots=10)
     with pytest.raises(ValueError, match="Unrecognized SMU model 'B1520A' in slot 4"):
         parse_unt_response(raw_unt, mode=1, expected_slots=10)
+
+
+def test_inventory_rejects_duplicate_aliases_inner_slot_mismatch_and_invalid_asu_merge(
+    tmp_path,
+):
+    """Inventory loading and SweepEngine refuse duplicate/mismatched slots before ASU merge."""
+    import json
+
+    from pyvar3.cli import _load_inventory
+    from pyvar3.cli import main as cli_main
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    base_inv = default_lab_e5270b_inventory(asu_slots=frozenset()).to_dict()
+
+    # 1. Duplicate literal JSON keys in inventory file rejected by _load_inventory and CLI.
+    dup_inv_path = tmp_path / "dup_slot_inv.json"
+    txt = json.dumps(base_inv, indent=2)
+    old_slot4 = json.dumps(base_inv["slots"]["4"], indent=2)
+    forged_slot4 = dict(base_inv["slots"]["4"], has_verified_asu=True)
+    new_slot4 = json.dumps(forged_slot4, indent=2)
+    indented_old = '\n    "4": ' + old_slot4.replace("\n", "\n    ")
+    indented_new = ',\n    "4": ' + new_slot4.replace("\n", "\n    ")
+    assert indented_old in txt
+    txt = txt.replace(indented_old, indented_old + indented_new, 1)
+    dup_inv_path.write_bytes(txt.encode("utf-8"))
+
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        _load_inventory(str(dup_inv_path), "sim-e5270b")
+
+    plan_1pa = ExperimentPlan(
+        name="slot_1pa_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True, current_range_code=-8),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-6
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    plan_path = tmp_path / "plan_1pa.json"
+    plan_path.write_bytes(json.dumps(plan_1pa.to_dict(), indent=2).encode("utf-8"))
+    assert cli_main(["validate", str(plan_path), "--inventory", str(dup_inv_path)]) == 1
+
+    # 2. Numeric aliases ("04", " 4 ", "+4") and duplicate numeric keys rejected.
+    for bad_alias in ("04", " 4 ", "+4", True):
+        bad_d = default_lab_e5270b_inventory().to_dict()
+        bad_d["slots"][bad_alias] = bad_d["slots"].pop("4")
+        with pytest.raises(ValueError, match="slot"):
+            MainframeInventory.from_dict(bad_d)
+
+    alias_dup_d = default_lab_e5270b_inventory().to_dict()
+    alias_dup_d["slots"][4] = dict(alias_dup_d["slots"]["4"], has_verified_asu=True)
+    with pytest.raises(ValueError, match="Duplicate inventory slot 4"):
+        MainframeInventory.from_dict(alias_dup_d)
+
+    # 3. Inconsistent inner "slot" field in JSON rejected before ASU elevation.
+    mismatch_inner_d = default_lab_e5270b_inventory().to_dict()
+    mismatch_inner_d["slots"]["4"] = {
+        "slot": 5,
+        "module_type": "E5287A",
+        "revision": "0",
+        "has_verified_asu": True,
+    }
+    with pytest.raises(ValueError, match="inconsistent inner slot"):
+        MainframeInventory.from_dict(mismatch_inner_d)
+
+    # 4. In-memory MainframeInventory with mismatched slot key vs SMUSlotCapability.slot
+    # is rejected by SweepEngine.run BEFORE merging has_verified_asu into discover_inventory.
+    bad_mem_inv = default_lab_e5270b_inventory()
+    bad_slots = dict(bad_mem_inv.slots)
+    bad_slots[4] = build_slot_capability(5, SMUModuleType.E5287A, has_verified_asu=True)
+    forged_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model=bad_mem_inv.model,
+        firmware=bad_mem_inv.firmware,
+        raw_idn=bad_mem_inv.raw_idn,
+        raw_unt=bad_mem_inv.raw_unt,
+        slots=bad_slots,
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    discover_called = {"flag": False}
+
+    class _SpyBackend(E5270BBackend):
+        def discover_inventory(self, **kwargs):
+            discover_called["flag"] = True
+            return super().discover_inventory(**kwargs)
+
+    backend = _SpyBackend("MOCK::BAD_INV", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    with pytest.raises(ValueError, match="does not match capability slot"):
+        SweepEngine(backend).run(plan_1pa, tmp_path / "bad_inv_run", inventory=forged_inv)
+    assert discover_called["flag"] is False

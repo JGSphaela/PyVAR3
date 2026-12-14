@@ -22,7 +22,11 @@ from pyvar3.exceptions import (
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.instruments.base import SMUInstrumentBackend
-from pyvar3.instruments.capabilities import MainframeInventory, SMUSlotCapability
+from pyvar3.instruments.capabilities import (
+    MainframeInventory,
+    SMUSlotCapability,
+    validate_inventory_slots,
+)
 from pyvar3.instruments.safety import (
     CancellationToken,
     CancelMode,
@@ -738,6 +742,47 @@ class SweepCallbackQueue:
         except BaseException as early_exc:
             with self._run_lock:
                 self._active_run = False
+            if run_result is not None and isinstance(early_exc, KeyboardInterrupt):
+                attach_exception_note(
+                    early_exc,
+                    f"Measurement run finished in {run_result.run_dir} "
+                    "with confirmed safe shutdown",
+                )
+                _attach_teardown_evidence(
+                    early_exc,
+                    run_dir=run_result.run_dir,
+                    shutdown_report=run_result.shutdown_report,
+                    close_errors=run_result.close_errors,
+                )
+            elif done_box[0] is not None and isinstance(early_exc, KeyboardInterrupt):
+                w_res, w_exc = done_box[0]
+                w_run_dir = (
+                    getattr(w_exc, "run_dir", None)
+                    if w_exc is not None
+                    else (getattr(w_res, "run_dir", None) if w_res is not None else None)
+                )
+                w_sd_rep = (
+                    getattr(w_exc, "shutdown_report", None)
+                    if w_exc is not None
+                    else (
+                        getattr(w_res, "shutdown_report", None)
+                        if w_res is not None
+                        else None
+                    )
+                )
+                if w_sd_rep is None and engine.backend.session_unconfirmed_shutdown is not None:
+                    w_sd_rep = engine.backend.session_unconfirmed_shutdown
+                w_close_raw = (
+                    getattr(w_exc, "close_errors", ())
+                    if w_exc is not None
+                    else (getattr(w_res, "close_errors", ()) if w_res is not None else ())
+                )
+                _attach_teardown_evidence(
+                    early_exc,
+                    run_dir=w_run_dir,
+                    shutdown_report=w_sd_rep,
+                    close_errors=tuple(w_close_raw) if w_close_raw else (),
+                )
             raise early_exc
 
         if worker_sigint_guard.received:
@@ -867,8 +912,12 @@ class SweepEngine:
             # Re-verify latch AFTER connect() resolves any VISA alias to its canonical resource.
             self.backend.safety_latch.assert_can_energize()
 
+            for s in asu_slots:
+                if isinstance(s, bool) or not isinstance(s, int):
+                    raise ValueError(f"ASU slot id must be an integer, got {s!r}")
             merged_asu = frozenset(asu_slots)
             if inventory is not None:
+                validate_inventory_slots(inventory)
                 merged_asu = merged_asu | frozenset(
                     s for s, cap in inventory.slots.items() if cap.has_verified_asu
                 )

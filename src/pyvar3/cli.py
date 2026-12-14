@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError, PyVARError
@@ -38,25 +38,44 @@ from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
 
 
-def _load_plan(path: str) -> ExperimentPlan:
-    def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise PlanValidationError([f"Duplicate JSON key {k!r} in plan {path}"])
-            out[k] = v
-        return out
+def _reject_duplicate_json_keys(
+    pairs: list[tuple[str, Any]],
+    *,
+    exc_factory: Callable[[str], Exception],
+    source_desc: str,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise exc_factory(f"Duplicate JSON key {k!r} in {source_desc}")
+        out[k] = v
+    return out
 
+
+def _load_plan(path: str) -> ExperimentPlan:
     raw = json.loads(
         Path(path).read_text(encoding="utf-8"),
-        object_pairs_hook=_reject_duplicate_json_keys,
+        object_pairs_hook=lambda pairs: _reject_duplicate_json_keys(
+            pairs,
+            exc_factory=lambda msg: PlanValidationError([msg]),
+            source_desc=f"plan {path}",
+        ),
     )
     return ExperimentPlan.from_dict(raw)
 
 
 def _load_inventory(path: str | None, backend_key: str) -> MainframeInventory:
     if path:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(
+            Path(path).read_text(encoding="utf-8"),
+            object_pairs_hook=lambda pairs: _reject_duplicate_json_keys(
+                pairs,
+                exc_factory=ValueError,
+                source_desc=f"inventory {path}",
+            ),
+        )
+        if not isinstance(raw, dict):
+            raise ValueError(f"Inventory JSON must be an object, got {type(raw).__name__}")
         # Accept either direct inventory.json or probe output containing "inventory".
         if "inventory" in raw and isinstance(raw["inventory"], dict):
             raw = raw["inventory"]

@@ -44,6 +44,7 @@ from pyvar3.instruments.flex_parser import (
 from pyvar3.instruments.safety import (
     CancellationToken,
     _fsync_directory,
+    _mkdir_durable,
     attach_exception_note,
     default_state_root,
 )
@@ -1308,7 +1309,7 @@ def run_capture_golden(
 
     with _golden_destination_lock(dest_abs):
         _validate_golden_destination_locked(dest_abs, out_dir)
-        dest_abs.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(dest_abs.parent, exist_ok=True, fsync_dir=_fsync_directory)
         stage_dir = Path(
             tempfile.mkdtemp(prefix=f".{dest_abs.name}.staging-", dir=dest_abs.parent)
         )

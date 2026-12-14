@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from pyvar3.exceptions import PlanValidationError, SafetyViolationError
-from pyvar3.experiment.plan import EXPERIMENT_SCHEMA_VERSION, ExperimentPlan
+from pyvar3.experiment.plan import (
+    EXPERIMENT_SCHEMA_VERSION,
+    ExperimentPlan,
+    resolve_differential_key,
+)
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.base import BiasCommandSpec, ChannelSetupSpec, SweepExecutionConfig
 from pyvar3.instruments.capabilities import (
@@ -235,17 +239,6 @@ class CompiledExperimentPlan:
         }
 
 
-def _parse_differential_key(pair_key: str) -> tuple[str, str]:
-    for sep in ("-", "/"):
-        if sep in pair_key:
-            left, right = [p.strip() for p in pair_key.split(sep, 1)]
-            if left and right:
-                return left, right
-    raise ValueError(
-        f"Differential voltage limit key {pair_key!r} must use 'RoleA-RoleB' format"
-    )
-
-
 class PlanCompiler:
     """Validates an ExperimentPlan against hardware inventory and electrical safety rules."""
 
@@ -330,6 +323,21 @@ class PlanCompiler:
                     f"inventory slots {sorted(inventory.slots)}"
                 )
                 continue
+            if not isinstance(term.measure_current, bool):
+                errors.append(
+                    f"Terminal {term.role!r} measure_current must be a bool, "
+                    f"got {term.measure_current!r}"
+                )
+            if not isinstance(term.measure_voltage, bool):
+                errors.append(
+                    f"Terminal {term.role!r} measure_voltage must be a bool, "
+                    f"got {term.measure_voltage!r}"
+                )
+            if not isinstance(term.filter_enabled, bool):
+                errors.append(
+                    f"Terminal {term.role!r} filter_enabled must be a bool, "
+                    f"got {term.filter_enabled!r}"
+                )
             if term.measure_current and term.measure_voltage:
                 errors.append(
                     f"Terminal {term.role!r} cannot select both measure_current and "
@@ -436,12 +444,20 @@ class PlanCompiler:
         acq = plan.acquisition
         default_fmt = 21 if inventory.family == InstrumentFamily.E5270B else 11
         fmt = default_fmt if acq.output_format is None else acq.output_format
-        if fmt not in (1, 5, 11, 15, 21, 25):
-            errors.append(f"Unsupported ASCII output_format {fmt} (expected 1,5,11,15,21,25)")
-        if acq.post_sweep_state not in (1, 2):
+        if isinstance(fmt, bool) or not isinstance(fmt, int) or fmt not in (1, 5, 11, 15, 21, 25):
+            errors.append(f"Unsupported ASCII output_format {fmt!r} (expected 1,5,11,15,21,25)")
+        if isinstance(acq.post_sweep_state, bool) or acq.post_sweep_state not in (1, 2):
             errors.append(
-                f"acquisition.post_sweep_state must be 1 or 2, got {acq.post_sweep_state}"
+                f"acquisition.post_sweep_state must be 1 or 2, got {acq.post_sweep_state!r}"
             )
+        if isinstance(acq.adc_mode, bool) or not isinstance(acq.adc_mode, int):
+            errors.append(f"acquisition.adc_mode must be an int, got {acq.adc_mode!r}")
+        if isinstance(acq.adc_n, bool) or not isinstance(acq.adc_n, int):
+            errors.append(f"acquisition.adc_n must be an int, got {acq.adc_n!r}")
+        for bname in ("auto_zero", "auto_abort_on_compliance", "timestamps_enabled"):
+            bval = getattr(acq, bname)
+            if not isinstance(bval, bool):
+                errors.append(f"acquisition.{bname} must be a bool, got {bval!r}")
         time_limits: tuple[tuple[str, float], ...] = (
             ("hold_s", 655.35),
             ("delay_s", 65.535),
@@ -519,6 +535,8 @@ class PlanCompiler:
                 return None
             return fval
 
+        resolved_diff_pairs: dict[str, tuple[str, str]] = {}
+
         def _validate_policy_map_keys(
             raw_map: Any,
             *,
@@ -551,7 +569,7 @@ class PlanCompiler:
                     continue
                 if check_diff_pairs:
                     try:
-                        ra, rb = _parse_differential_key(raw_key)
+                        ra, rb = resolve_differential_key(raw_key, role_to_term)
                     except ValueError as exc:
                         errors.append(str(exc))
                         continue
@@ -564,6 +582,7 @@ class PlanCompiler:
                         )
                         continue
                     seen_pair[pair] = raw_key
+                    resolved_diff_pairs[raw_key] = (ra, rb)
                 validated[raw_key] = raw_val
             return validated
 
@@ -758,14 +777,9 @@ class PlanCompiler:
 
         for pair_key in checked_diff_map:
             max_diff = valid_max_diff.get(pair_key)
-            if max_diff is None:
+            if max_diff is None or pair_key not in resolved_diff_pairs:
                 continue
-            role_a, role_b = _parse_differential_key(pair_key)
-            if role_a not in role_to_term or role_b not in role_to_term:
-                errors.append(
-                    f"Differential limit {pair_key!r} references undeclared terminal role"
-                )
-                continue
+            role_a, role_b = resolved_diff_pairs[pair_key]
 
             # Evaluate worst-case difference across all active + 0V transition combinations.
             def _candidates(r: str) -> tuple[float, ...]:

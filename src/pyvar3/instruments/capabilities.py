@@ -764,6 +764,55 @@ def parse_unt_response(
     return parsed.control_info, parsed.supported_slots
 
 
+def _parse_canonical_slot_key(key: Any) -> int:
+    if isinstance(key, bool):
+        raise ValueError(f"Inventory slot key must be an integer slot id, got {key!r}")
+    if isinstance(key, int):
+        return key
+    if isinstance(key, str):
+        if key != key.strip() or not key.isascii() or not key.isdigit() or str(int(key)) != key:
+            raise ValueError(f"Inventory slot key must be a canonical slot id, got {key!r}")
+        return int(key)
+    raise ValueError(f"Inventory slot key must be a canonical slot id, got {key!r}")
+
+
+def validate_inventory_slots(inventory: MainframeInventory) -> None:
+    """Validate an in-memory MainframeInventory before trusting slot ASU/range capabilities."""
+    if not isinstance(inventory, MainframeInventory):
+        raise ValueError(f"Expected MainframeInventory, got {type(inventory).__name__}")
+    if not isinstance(inventory.slots, dict):
+        raise ValueError("Inventory 'slots' must be a mapping")
+    max_slots = expected_slots_for_mainframe(inventory.family, inventory.model)
+    compatible = FAMILY_COMPATIBLE_MODULE_TYPES[inventory.family]
+    for slot_key, cap in sorted(inventory.slots.items()):
+        if isinstance(slot_key, bool) or not isinstance(slot_key, int):
+            raise ValueError(f"Inventory slot key must be an integer, got {slot_key!r}")
+        if not (1 <= slot_key <= max_slots):
+            raise ValueError(
+                f"Inventory slot {slot_key} is outside {inventory.family.value} "
+                f"({inventory.model or 'default'}) frame range 1..{max_slots}"
+            )
+        if not isinstance(cap, SMUSlotCapability):
+            raise ValueError(
+                f"Inventory slot {slot_key} must be SMUSlotCapability, got {type(cap).__name__}"
+            )
+        if isinstance(cap.slot, bool) or cap.slot != slot_key:
+            raise ValueError(
+                f"Inventory slot key {slot_key} does not match capability slot {cap.slot!r}"
+            )
+        if cap.module_type not in compatible:
+            raise ValueError(
+                f"Inventory module {cap.module_type.value} in slot {slot_key} is incompatible "
+                f"with {inventory.family.value}"
+            )
+        _strict_bool(cap.has_verified_asu, field_name=f"slots[{slot_key}].has_verified_asu")
+        if cap.has_verified_asu and cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
+            raise ValueError(
+                f"ASU cannot be attached to {cap.module_type.value} in slot {slot_key}"
+            )
+    validate_slot_footprints(inventory.slots, family=inventory.family, max_slots=max_slots)
+
+
 @dataclass(frozen=True)
 class MainframeInventory:
     """Verified or manually confirmed hardware inventory for one analyzer mainframe."""
@@ -818,15 +867,31 @@ class MainframeInventory:
         max_slots = expected_slots_for_mainframe(family, model)
         compatible = FAMILY_COMPATIBLE_MODULE_TYPES[family]
         slots: dict[int, SMUSlotCapability] = {}
+        seen_slot_keys: dict[int, Any] = {}
         for key, item in raw_slots.items():
             if not isinstance(item, dict):
                 raise ValueError(f"Inventory slot {key!r} must be an object")
-            slot_num = int(key)
+            slot_num = _parse_canonical_slot_key(key)
+            if slot_num in seen_slot_keys:
+                raise ValueError(
+                    f"Duplicate inventory slot {slot_num} ({seen_slot_keys[slot_num]!r} vs {key!r})"
+                )
+            seen_slot_keys[slot_num] = key
             if not (1 <= slot_num <= max_slots):
                 raise ValueError(
                     f"Inventory slot {slot_num} is outside {family.value} ({model}) "
                     f"frame range 1..{max_slots}"
                 )
+            if "slot" in item:
+                inner_slot = item["slot"]
+                if (
+                    isinstance(inner_slot, bool)
+                    or not isinstance(inner_slot, int)
+                    or inner_slot != slot_num
+                ):
+                    raise ValueError(
+                        f"Inventory slot {key!r} has inconsistent inner slot id {inner_slot!r}"
+                    )
             mod_type = SMUModuleType(item["module_type"])
             if mod_type not in compatible:
                 raise ValueError(
@@ -837,6 +902,10 @@ class MainframeInventory:
                 item.get("has_verified_asu", False),
                 field_name=f"slots[{key!r}].has_verified_asu",
             )
+            if has_asu and mod_type not in ASU_ELIGIBLE_MODULE_TYPES:
+                raise ValueError(
+                    f"ASU cannot be attached to {mod_type.value} in slot {slot_num}"
+                )
             slots[slot_num] = build_slot_capability(
                 slot_num,
                 mod_type,

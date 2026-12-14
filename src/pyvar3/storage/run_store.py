@@ -58,7 +58,7 @@ from pyvar3.instruments.flex_parser import (
     parse_sweep_response,
     source_value_matches_expected_point,
 )
-from pyvar3.instruments.safety import ShutdownReport, _fsync_directory
+from pyvar3.instruments.safety import ShutdownReport, _fsync_directory, _mkdir_durable
 from pyvar3.storage.dataframe import build_chunk_dataframe_from_spec
 
 
@@ -449,6 +449,20 @@ _UNSET = object()
 
 
 @dataclass(frozen=True)
+class _CommittedChunkExpectation:
+    """In-memory per-chunk digest expectations recorded by commit_chunk()."""
+
+    chunk_id: int
+    line_sha256: str
+    raw_rel: str
+    raw_sha256: str
+    csv_sha256: str
+    csv_byte_len: int
+    row_count: int
+    is_complete: bool
+
+
+@dataclass(frozen=True)
 class _JournalAudit:
     """Non-mutating snapshot of chunks.jsonl integrity and record counts."""
 
@@ -460,6 +474,8 @@ class _JournalAudit:
     completed: int
     incomplete: int
     last_cid: int | None
+    records: tuple[dict[str, Any], ...] = ()
+    line_sha256s: tuple[str, ...] = ()
 
 
 def _detect_working_dir_git_commit() -> str | None:
@@ -2056,6 +2072,7 @@ class RunStore:
         self.raw_dir = run_dir / "raw"
 
         self._committed_ids: set[int] = set()
+        self._committed_records: list[_CommittedChunkExpectation] = []
         self._completed_chunks: int = 0
         self._incomplete_chunks: int = 0
         self._last_chunk_id: int | None = None
@@ -2107,6 +2124,8 @@ class RunStore:
             )
 
         committed_ids: set[int] = set()
+        records_list: list[dict[str, Any]] = []
+        line_sha_list: list[str] = []
         completed = 0
         incomplete = 0
         corrupt_lines = 0
@@ -2148,6 +2167,8 @@ class RunStore:
                 corrupt_lines += 1
                 continue
             committed_ids.add(cid)
+            records_list.append(rec)
+            line_sha_list.append(hashlib.sha256(raw_line).hexdigest())
             last_cid = cid
             if rec.get("is_complete") is True:
                 completed += 1
@@ -2163,6 +2184,8 @@ class RunStore:
             completed=completed,
             incomplete=incomplete,
             last_cid=last_cid,
+            records=tuple(records_list),
+            line_sha256s=tuple(line_sha_list),
         )
 
     def _best_effort_counts_from_audit(
@@ -2186,7 +2209,10 @@ class RunStore:
         requested_plan: ExperimentPlan,
     ) -> RunStore:
         root = Path(out_root)
-        root.mkdir(parents=True, exist_ok=True)
+        try:
+            _mkdir_durable(root, exist_ok=True, fsync_dir=_fsync_directory)
+        except OSError as exc:
+            raise StorageError(f"Failed creating run output root {root}: {exc}") from exc
         slug = _sanitize_slug(requested_plan.name)
         now = datetime.now(timezone.utc)
         stamp = now.strftime("%Y%m%d_%H%M%SZ")
@@ -2196,16 +2222,25 @@ class RunStore:
             short_id = uuid.uuid4().hex[:8]
             candidate = root / f"{stamp}_{short_id}_{slug}"
             try:
-                candidate.mkdir(parents=True, exist_ok=False)
+                _mkdir_durable(candidate, exist_ok=False, fsync_dir=_fsync_directory)
                 run_dir = candidate
                 break
             except FileExistsError:
                 continue
+            except OSError as exc:
+                raise StorageError(
+                    f"Failed creating run directory {candidate}: {exc}"
+                ) from exc
         if run_dir is None:
             raise StorageError(f"Unable to allocate unique run directory under {root}")
 
         store = cls(run_dir, expected_chunks=compiled.total_curves)
-        store.raw_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _mkdir_durable(store.raw_dir, exist_ok=True, fsync_dir=_fsync_directory)
+        except OSError as exc:
+            raise StorageError(
+                f"Failed creating raw chunk directory {store.raw_dir}: {exc}"
+            ) from exc
 
         manifest = {
             "schema_version": 2,
@@ -2309,7 +2344,9 @@ class RunStore:
             lineterminator="\n",
         )
         csv_text = csv_buf.getvalue()
-        csv_sha256 = hashlib.sha256(csv_text.encode("utf-8")).hexdigest()
+        csv_bytes = csv_text.encode("utf-8")
+        csv_sha256 = hashlib.sha256(csv_bytes).hexdigest()
+        csv_byte_len = len(csv_bytes)
 
         try:
             with open(self.data_csv_path, "a", encoding="utf-8", newline="") as cf:
@@ -2340,7 +2377,19 @@ class RunStore:
             "committed_utc": committed_utc,
             "monotonic_s": chunk.monotonic_s,
         }
-        record_line = json.dumps(record, ensure_ascii=False) + "\n"
+        record_body = json.dumps(record, ensure_ascii=False)
+        record_line = record_body + "\n"
+        line_sha256 = hashlib.sha256(record_body.encode("utf-8")).hexdigest()
+        expectation = _CommittedChunkExpectation(
+            chunk_id=chunk.chunk_id,
+            line_sha256=line_sha256,
+            raw_rel=raw_rel.as_posix(),
+            raw_sha256=raw_sha256,
+            csv_sha256=csv_sha256,
+            csv_byte_len=csv_byte_len,
+            row_count=len(df),
+            is_complete=chunk.parsed.is_complete,
+        )
 
         try:
             with open(self.chunks_path, "a", encoding="utf-8", newline="") as jf:
@@ -2348,6 +2397,7 @@ class RunStore:
                 jf.flush()
                 os.fsync(jf.fileno())
             self._committed_ids.add(chunk.chunk_id)
+            self._committed_records.append(expectation)
             self._last_chunk_id = chunk.chunk_id
             if chunk.parsed.is_complete:
                 self._completed_chunks += 1
@@ -2358,6 +2408,9 @@ class RunStore:
             audit = self._audit_journal()
             if audit.unreadable_error is None:
                 self._committed_ids = set(audit.committed_ids)
+                self._committed_records = [
+                    r for r in self._committed_records if r.chunk_id in audit.committed_ids
+                ]
                 self._completed_chunks = audit.completed
                 self._incomplete_chunks = audit.incomplete
                 self._last_chunk_id = audit.last_cid
@@ -2467,6 +2520,150 @@ class RunStore:
         self._finalized = False
         return "not_committed"
 
+    def _verify_completion_evidence(self, audit: _JournalAudit) -> None:
+        """Verify manifest, journal digests, and raw/CSV payloads match committed state."""
+        if self._manifest_sha256 is not None:
+            if not self.manifest_path.is_file():
+                raise StorageError("Cannot finalize COMPLETED: manifest.json is missing")
+            try:
+                actual_msha = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed reading manifest.json: {exc}"
+                ) from exc
+            if actual_msha != self._manifest_sha256:
+                raise StorageError(
+                    "Cannot finalize COMPLETED: manifest.json SHA-256 mismatch "
+                    f"(expected {self._manifest_sha256}, got {actual_msha})"
+                )
+
+        rdir_resolved = self.run_dir.resolve()
+        if self._committed_records:
+            if len(audit.records) != len(self._committed_records):
+                raise StorageError(
+                    "Cannot finalize COMPLETED: chunks.jsonl record count disagrees with "
+                    f"committed state ({len(audit.records)} != {len(self._committed_records)})"
+                )
+            for rec, line_sha, exp in zip(
+                audit.records, audit.line_sha256s, self._committed_records
+            ):
+                if rec.get("chunk_id") != exp.chunk_id or line_sha != exp.line_sha256:
+                    raise StorageError(
+                        "Cannot finalize COMPLETED: chunks.jsonl digest mismatch for "
+                        f"chunk {exp.chunk_id}"
+                    )
+                raw_file = self.run_dir / exp.raw_rel
+                try:
+                    raw_resolved = raw_file.resolve()
+                    if rdir_resolved not in raw_resolved.parents or not raw_file.is_file():
+                        raise StorageError(
+                            f"Cannot finalize COMPLETED: missing raw chunk file {exp.raw_rel}"
+                        )
+                    actual_raw_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                except StorageError:
+                    raise
+                except OSError as exc:
+                    raise StorageError(
+                        f"Cannot finalize COMPLETED: failed reading {exp.raw_rel}: {exc}"
+                    ) from exc
+                if actual_raw_sha != exp.raw_sha256:
+                    raise StorageError(
+                        f"Cannot finalize COMPLETED: raw SHA-256 mismatch for chunk {exp.chunk_id}"
+                    )
+
+            if not self.data_csv_path.is_file():
+                raise StorageError("Cannot finalize COMPLETED: data.csv is missing")
+            try:
+                with open(self.data_csv_path, "rb") as cf:
+                    for exp in self._committed_records:
+                        chunk_bytes = cf.read(exp.csv_byte_len)
+                        if len(chunk_bytes) != exp.csv_byte_len:
+                            raise StorageError(
+                                "Cannot finalize COMPLETED: data.csv truncated at chunk "
+                                f"{exp.chunk_id}"
+                            )
+                        actual_csv_sha = hashlib.sha256(chunk_bytes).hexdigest()
+                        if actual_csv_sha != exp.csv_sha256:
+                            raise StorageError(
+                                "Cannot finalize COMPLETED: data.csv SHA-256 mismatch at chunk "
+                                f"{exp.chunk_id}"
+                            )
+                    if cf.read(1):
+                        raise StorageError(
+                            "Cannot finalize COMPLETED: data.csv has unexpected trailing bytes"
+                        )
+            except StorageError:
+                raise
+            except OSError as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed reading data.csv: {exc}"
+                ) from exc
+            return
+
+        if not audit.records:
+            return
+
+        total_expected_rows = 0
+        for rec in audit.records:
+            cid = int(rec["chunk_id"])
+            raw_rel = str(rec["raw_file"])
+            raw_sha = rec.get("raw_sha256")
+            csv_sha = rec.get("csv_sha256")
+            if not isinstance(raw_sha, str) or not raw_sha:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: missing raw_sha256 for chunk {cid}"
+                )
+            if not isinstance(csv_sha, str) or not csv_sha:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: missing csv_sha256 for chunk {cid}"
+                )
+            raw_file = self.run_dir / raw_rel
+            try:
+                raw_resolved = raw_file.resolve()
+                if rdir_resolved not in raw_resolved.parents or not raw_file.is_file():
+                    raise StorageError(
+                        f"Cannot finalize COMPLETED: missing raw chunk file {raw_rel}"
+                    )
+                actual_raw_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+            except StorageError:
+                raise
+            except OSError as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed reading {raw_rel}: {exc}"
+                ) from exc
+            if actual_raw_sha != raw_sha:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: raw SHA-256 mismatch for chunk {cid}"
+                )
+            total_expected_rows += int(rec.get("row_count", 0))
+
+        if total_expected_rows > 0:
+            if not self.data_csv_path.is_file():
+                raise StorageError("Cannot finalize COMPLETED: data.csv is missing")
+            try:
+                csv_bytes = self.data_csv_path.read_bytes()
+            except OSError as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed reading data.csv: {exc}"
+                ) from exc
+            csv_records = _split_csv_record_bytes(csv_bytes)
+            if len(csv_records) != 1 + total_expected_rows:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: data.csv record count ({len(csv_records) - 1}) "
+                    f"!= committed row total ({total_expected_rows})"
+                )
+            cursor = 0
+            for idx, rec in enumerate(audit.records):
+                cid = int(rec["chunk_id"])
+                need_lines = int(rec.get("row_count", 0)) + (1 if idx == 0 else 0)
+                chunk_slice = csv_records[cursor : cursor + need_lines]
+                cursor += need_lines
+                actual_csv_sha = hashlib.sha256(b"".join(chunk_slice)).hexdigest()
+                if actual_csv_sha != rec["csv_sha256"]:
+                    raise StorageError(
+                        f"Cannot finalize COMPLETED: data.csv SHA-256 mismatch at chunk {cid}"
+                    )
+
     def finalize(
         self,
         requested_state: str,
@@ -2514,6 +2711,7 @@ class RunStore:
                     f"({self._completed_chunks} complete, {self._incomplete_chunks} incomplete, "
                     f"{len(self._committed_ids)} ids)"
                 )
+            self._verify_completion_evidence(audit)
             out_completed = audit.completed
             out_incomplete = audit.incomplete
             out_last_cid = audit.last_cid

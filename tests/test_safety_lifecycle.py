@@ -1708,15 +1708,30 @@ def test_safety_latch_fsyncs_parent_directory_on_posix(monkeypatch, tmp_path):
         real_fsync_dir(directory)
 
     monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync_dir)
-    latch_dir = tmp_path / "latches"
+    fresh_parent = tmp_path / "fresh_parent"
+    latch_dir = fresh_parent / "latches"
     latch = SafetyLatch("MOCK::FSYNC_DIR", state_dir=latch_dir)
     latch.mark_energized()
-    assert latch_dir in fsynced_dirs
+    assert fsynced_dirs[:3] == [tmp_path, fresh_parent, latch_dir]
 
     fsynced_dirs.clear()
     latch.clear_provisional_marker()
     assert latch_dir in fsynced_dirs
 
+    # Failing parent-dir sync during fresh latch directory creation fails before energizing.
+    failing_root = tmp_path / "fail_parent_sync" / "latches"
+
+    def _fail_parent_sync(directory: Path) -> None:
+        if directory == tmp_path / "fail_parent_sync":
+            raise OSError(errno.EIO, "injected parent dir sync failure")
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _fail_parent_sync)
+    latch_fail = SafetyLatch("MOCK::FSYNC_FAIL", state_dir=failing_root)
+    with pytest.raises(safety_mod.SafetyLatchError):
+        latch_fail.mark_energized()
+
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync_dir)
     fsynced_dirs.clear()
     latch.mark_energized()
     latch.record_shutdown(
@@ -11623,8 +11638,8 @@ _assert_clean()
     assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
 
 
-def test_default_worker_guard_exit_preserves_sub_id_on_pre_defer_interrupt_and_cleans_on_retry():
-    """Pre-deferral KI in default _WorkerSigintGuard.__exit__ retains _sub_id for retry."""
+def test_default_worker_guard_exit_completes_cleanup_on_single_pre_defer_interrupt():
+    """Pre-deferral KI in _WorkerSigintGuard.__exit__ still cleans up on one call."""
     child_code = """
 import signal
 import threading
@@ -11655,15 +11670,14 @@ try:
     got_ki = False
     try:
         guard.__exit__(None, None, None)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
         got_ki = True
+        assert "injected pre-deferral interrupt" in str(exc)
     assert got_ki is True
-    assert guard._sub_id is not None
-    assert _SIGINT_WAKEUP_HUB._refcount == 1
+    assert state["raised"] is True
 finally:
     safety_mod._defer_sigint_during_shutdown = orig_defer
 
-guard.__exit__(None, None, None)
 assert guard.active is False and guard._sub_id is None
 assert _SIGINT_WAKEUP_HUB._refcount == 0
 assert _SIGINT_WAKEUP_HUB._subscribers == []
@@ -11672,6 +11686,122 @@ assert not any(
     t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
     for t in threading.enumerate()
 )
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_public_run_on_worker_cleans_up_guard_on_single_pre_deferral_sigint(tmp_path):
+    """One public run_on_worker call releases guard + FD on pre-deferral Ctrl-C."""
+    child_code = f"""
+import signal
+import threading
+
+import pyvar3.instruments.safety as safety_mod
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import _SIGINT_WAKEUP_HUB
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+plan = ExperimentPlan(
+    name="public_pre_defer_ki",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert _SIGINT_WAKEUP_HUB._wakeup_state == "inactive"
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+
+worker_finished = {{"done": False}}
+orig_run = SweepEngine.run
+def _tracked_run(self, *args, **kwargs):
+    try:
+        return orig_run(self, *args, **kwargs)
+    finally:
+        worker_finished["done"] = True
+SweepEngine.run = _tracked_run
+
+orig_defer = safety_mod._defer_sigint_during_shutdown
+state = {{"raised": False}}
+def _ki_on_guard_exit(*args, **kwargs):
+    if worker_finished["done"] and not state["raised"] and _SIGINT_WAKEUP_HUB._refcount == 1:
+        state["raised"] = True
+        raise KeyboardInterrupt("Ctrl-C immediately before guard exit deferral")
+    return orig_defer(*args, **kwargs)
+
+safety_mod._defer_sigint_during_shutdown = _ki_on_guard_exit
+emu1 = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+backend1 = E5270BBackend(
+    "MOCK::PUB_KI_1", transport_factory=lambda _r, _t: MockVisaTransport(emu1)
+)
+try:
+    caught = None
+    try:
+        SweepCallbackQueue().run_on_worker(SweepEngine(backend1), plan, r"{tmp_path / 'run1'}")
+    except KeyboardInterrupt as exc:
+        caught = exc
+    assert caught is not None
+    assert state["raised"] is True
+    assert "guard exit deferral" in str(caught)
+    assert getattr(caught, "run_dir", None) is not None
+finally:
+    safety_mod._defer_sigint_during_shutdown = orig_defer
+
+_assert_clean()
+
+emu2 = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+backend2 = E5270BBackend(
+    "MOCK::PUB_KI_2", transport_factory=lambda _r, _t: MockVisaTransport(emu2)
+)
+res2 = SweepCallbackQueue().run_on_worker(SweepEngine(backend2), plan, r"{tmp_path / 'run2'}")
+assert res2.completed_chunks == 1
+_assert_clean()
 """
     proc = subprocess.run(
         [sys.executable, "-c", child_code],
@@ -11924,6 +12054,332 @@ finally:
     assert signal.set_wakeup_fd(-1) == pre_w_fd
     signal.signal(signal.SIGINT, prev_h)
     _close_prev()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_dead_sigint_reader_aborts_active_run_and_fails_closed_before_launch(tmp_path):
+    """Dead wakeup watcher aborts active runs safely and blocks new worker/bridge launches."""
+    child_code = f"""
+import os
+import signal
+import sys
+import threading
+import time
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    CancellationToken,
+    SafetyLatch,
+    SafetyState,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+plan = ExperimentPlan(
+    name="dead_reader_test",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+    ),
+    outer_axes=(
+        OuterVoltageAxis(role="Return", values_v=(0.0, 0.1, 0.2), current_compliance_a=0.01),
+    ),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert _SIGINT_WAKEUP_HUB._wakeup_state == "inactive"
+    assert _SIGINT_WAKEUP_HUB._watcher_failed is False
+    assert _ACTIVE_BRIDGE_TOKENS == []
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+
+def _kill_hub_reader_with_eio():
+    if os.name == "nt":
+        rs = _SIGINT_WAKEUP_HUB._r_sock
+        assert rs is not None
+        rs.close()
+    else:
+        rfd = _SIGINT_WAKEUP_HUB._r_fd
+        assert rfd is not None
+        os.close(rfd)
+        _SIGINT_WAKEUP_HUB._r_fd = None
+
+def _wait_reader_dead():
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl:
+        if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
+            return
+        time.sleep(0.005)
+    raise AssertionError("Watcher thread did not fail closed in time")
+
+# (a) Inject read failure while outer bridge + worker are active -> aborts + refuses relaunch.
+tok_a = CancellationToken()
+emu_a = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+latch_a = SafetyLatch("MOCK::DEAD_READER_A", state_dir=r"{tmp_path / 'latch_a'}")
+backend_a = E5270BBackend(
+    "MOCK::DEAD_READER_A",
+    safety_latch=latch_a,
+    transport_factory=lambda _r, _t: MockVisaTransport(emu_a),
+)
+
+killed_a = {{"done": False}}
+worker_calls = {{"count": 0}}
+orig_run = SweepEngine.run
+def _spy_run(self, *args, **kwargs):
+    worker_calls["count"] += 1
+    return orig_run(self, *args, **kwargs)
+SweepEngine.run = _spy_run
+
+def _on_chunk_a(_ch):
+    if not killed_a["done"]:
+        killed_a["done"] = True
+        _kill_hub_reader_with_eio()
+    time.sleep(0.05)
+
+try:
+    with SigintCancellationBridge(tok_a, stream=sys.stderr):
+        got_abort = False
+        try:
+            SweepCallbackQueue().run_on_worker(
+                SweepEngine(backend_a),
+                plan,
+                r"{tmp_path / 'run_a'}",
+                cancel_token=tok_a,
+                on_chunk=_on_chunk_a,
+            )
+        except MeasurementAbortedError as exc:
+            got_abort = True
+            assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
+        assert got_abort is True
+        assert killed_a["done"] is True
+        assert latch_a.state == SafetyState.SAFE
+
+        _wait_reader_dead()
+        assert tok_a.is_active_abort is True
+
+        # Launching another worker under the dead outer bridge must fail BEFORE SweepEngine.run.
+        before_calls = worker_calls["count"]
+        failed_relaunch = False
+        try:
+            SweepCallbackQueue().run_on_worker(
+                SweepEngine(backend_a),
+                plan,
+                r"{tmp_path / 'run_a2'}",
+                cancel_token=tok_a,
+            )
+        except RuntimeError:
+            failed_relaunch = True
+        assert failed_relaunch is True
+        assert worker_calls["count"] == before_calls
+
+        # Delegating a nested bridge under the dead bridge also fails closed.
+        failed_del = False
+        try:
+            with SigintCancellationBridge(tok_a, stream=sys.stderr):
+                pass
+        except RuntimeError:
+            failed_del = True
+        assert failed_del is True
+finally:
+    SweepEngine.run = orig_run
+
+_assert_clean()
+
+# (b) Direct _WorkerSigintGuard (no outer bridge) aborts active run when reader fails.
+killed_b = {{"done": False}}
+emu_b = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+latch_b = SafetyLatch("MOCK::DEAD_READER_B", state_dir=r"{tmp_path / 'latch_b'}")
+backend_b = E5270BBackend(
+    "MOCK::DEAD_READER_B",
+    safety_latch=latch_b,
+    transport_factory=lambda _r, _t: MockVisaTransport(emu_b),
+)
+def _on_chunk_b(_ch):
+    if not killed_b["done"]:
+        killed_b["done"] = True
+        _kill_hub_reader_with_eio()
+    time.sleep(0.05)
+
+got_abort_b = False
+try:
+    SweepCallbackQueue().run_on_worker(
+        SweepEngine(backend_b),
+        plan,
+        r"{tmp_path / 'run_b'}",
+        on_chunk=_on_chunk_b,
+    )
+except MeasurementAbortedError as exc:
+    got_abort_b = True
+    assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
+assert got_abort_b is True
+assert killed_b["done"] is True
+assert latch_b.state == SafetyState.SAFE
+
+_assert_clean()
+
+# (c) Fresh healthy run recovers after dead-reader run completes teardown.
+emu_c = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+backend_c = E5270BBackend(
+    "MOCK::HEALTHY_C",
+    transport_factory=lambda _r, _t: MockVisaTransport(emu_c),
+)
+res_c = SweepCallbackQueue().run_on_worker(
+    SweepEngine(backend_c), plan, r"{tmp_path / 'run_c'}"
+)
+assert res_c.completed_chunks == 3
+_assert_clean()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_wakeup_fd_restore_atomic_state_never_drops_sigint():
+    """Single _wakeup_state transitions restoring->inactive with no drop window."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+observed_transitions = []
+orig_sw = signal.set_wakeup_fd
+
+def _spy_sw_and_send(fd, *args, **kwargs):
+    if fd == -1:
+        observed_transitions.append(
+            (
+                _SIGINT_WAKEUP_HUB._wakeup_state,
+                _SIGINT_WAKEUP_HUB._restoring_wakeup_fd,
+                _SIGINT_WAKEUP_HUB._c_wakeup_live,
+            )
+        )
+    res = orig_sw(fd, *args, **kwargs)
+    if fd == -1 and len(observed_transitions) == 1:
+        assert _SIGINT_WAKEUP_HUB._wakeup_state == "restoring"
+        _deliver_sigint()
+    return res
+
+tok1 = CancellationToken()
+got_ki1 = False
+signal.set_wakeup_fd = _spy_sw_and_send
+try:
+    try:
+        with SigintCancellationBridge(tok1, stream=sys.stderr):
+            pass
+    except KeyboardInterrupt:
+        got_ki1 = True
+finally:
+    signal.set_wakeup_fd = orig_sw
+
+assert observed_transitions == [("restoring", True, False)], observed_transitions
+assert got_ki1 is True
+assert tok1.mode == CancelMode.NONE
+
+# Also test SIGINT immediately after _teardown_hub_locked finishes (hub_state == "inactive").
+orig_teardown = _SIGINT_WAKEUP_HUB._teardown_hub_locked
+fired_post = {"done": False}
+def _sig_right_after_teardown(*args, **kwargs):
+    res = orig_teardown(*args, **kwargs)
+    if not fired_post["done"]:
+        fired_post["done"] = True
+        assert _SIGINT_WAKEUP_HUB._wakeup_state == "inactive"
+        assert _SIGINT_WAKEUP_HUB._restoring_wakeup_fd is False
+        assert _SIGINT_WAKEUP_HUB._c_wakeup_live is False
+        _deliver_sigint()
+    return res
+
+tok2 = CancellationToken()
+got_ki2 = False
+_SIGINT_WAKEUP_HUB._teardown_hub_locked = _sig_right_after_teardown
+try:
+    try:
+        with SigintCancellationBridge(tok2, stream=sys.stderr):
+            pass
+    except KeyboardInterrupt:
+        got_ki2 = True
+finally:
+    _SIGINT_WAKEUP_HUB._teardown_hub_locked = orig_teardown
+
+assert fired_post["done"] is True
+assert got_ki2 is True
+assert tok2.mode == CancelMode.NONE
+assert signal.set_wakeup_fd(-1) == -1
+assert _ACTIVE_BRIDGE_TOKENS == []
+assert not any(
+    t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+    for t in threading.enumerate()
+)
 """
     proc = subprocess.run(
         [sys.executable, "-c", child_code],

@@ -768,3 +768,149 @@ def test_protection_maps_reject_duplicate_normalized_keys_and_json_duplicates(tm
     with pytest.raises(PlanValidationError, match="Duplicate JSON key"):
         _load_plan(str(dup_json))
     assert cli_main(["validate", str(dup_json)]) == 2
+
+
+def test_differential_keys_reject_ambiguous_separator_roles_and_require_strict_bools():
+    """Separator-bearing roles require unique resolution; SDK acq bools are validated."""
+    import copy
+
+    from pyvar3.exceptions import SafetyViolationError
+
+    # 1. Roles {"A", "B-C", "A-B", "C"} -> "A-B-C" is ambiguous, while "C-A-B" is unique.
+    ambig_dict = _base_plan_dict()
+    ambig_dict["terminals"] = [
+        {"role": "A", "slot": 4, "measure_current": True},
+        {"role": "B-C", "slot": 5, "measure_current": True},
+        {"role": "A-B", "slot": 6, "measure_current": False},
+        {"role": "C", "slot": 7, "measure_current": False},
+    ]
+    ambig_dict["inner_sweep"] = {
+        "role": "A",
+        "start_v": 0.0,
+        "stop_v": 0.5,
+        "steps": 5,
+        "current_compliance_a": 0.01,
+    }
+    ambig_dict["outer_axes"] = []
+    ambig_dict["constant_biases"] = [
+        {"role": "B-C", "voltage_v": 0.0, "current_compliance_a": 0.01},
+        {"role": "A-B", "voltage_v": 2.0, "current_compliance_a": 0.01},
+        {"role": "C", "voltage_v": 0.0, "current_compliance_a": 0.01},
+    ]
+    ambig_dict["protection"] = {
+        "max_abs_voltage_by_role": {"A": 5.0, "B-C": 5.0, "A-B": 5.0, "C": 5.0},
+        "max_abs_current_by_role": {"A": 0.02, "B-C": 0.02, "A-B": 0.02, "C": 0.02},
+        "max_differential_voltage": {"A-B-C": 1.0},
+    }
+    with pytest.raises(PlanValidationError, match="ambiguous"):
+        ExperimentPlan.from_dict(ambig_dict)
+
+    ambig_sdk = ExperimentPlan(
+        name="ambig_sdk",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="A", slot=4, measure_current=True),
+            TerminalMapping(role="B-C", slot=5, measure_current=True),
+            TerminalMapping(role="A-B", slot=6, measure_current=False),
+            TerminalMapping(role="C", slot=7, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="A", start_v=0.0, stop_v=0.5, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="B-C", voltage_v=0.0, current_compliance_a=0.01),
+            ConstantBias(role="A-B", voltage_v=2.0, current_compliance_a=0.01),
+            ConstantBias(role="C", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"A": 5.0, "B-C": 5.0, "A-B": 5.0, "C": 5.0},
+            max_abs_current_by_role={"A": 0.02, "B-C": 0.02, "A-B": 0.02, "C": 0.02},
+            max_differential_voltage={"A-B-C": 1.0},
+        ),
+    )
+    with pytest.raises(PlanValidationError, match="ambiguous"):
+        PlanCompiler.compile(ambig_sdk, default_lab_e5270b_inventory())
+
+    # Unique reversed key "C-A-B" resolves to ("C", "A-B") and rejects 2V > 1V stress.
+    uniq_dict = copy.deepcopy(ambig_dict)
+    uniq_dict["protection"]["max_differential_voltage"] = {"C-A-B": 1.0}
+    uniq_plan = ExperimentPlan.from_dict(uniq_dict)
+    with pytest.raises(SafetyViolationError, match=r"\|V\(C\) - V\(A-B\)\|"):
+        PlanCompiler.compile(uniq_plan, default_lab_e5270b_inventory())
+
+    # Role containing separator ("Gate-1" vs "Source") works in both orientations and rejects dup.
+    sep_role_base = _base_plan_dict()
+    sep_role_base["terminals"] = [
+        {"role": "Gate-1", "slot": 4, "measure_current": True},
+        {"role": "Source", "slot": 5, "measure_current": True},
+    ]
+    sep_role_base["inner_sweep"] = {
+        "role": "Gate-1",
+        "start_v": 0.0,
+        "stop_v": 1.5,
+        "steps": 5,
+        "current_compliance_a": 0.01,
+    }
+    sep_role_base["outer_axes"] = []
+    sep_role_base["constant_biases"] = [
+        {"role": "Source", "voltage_v": 0.0, "current_compliance_a": 0.01},
+    ]
+    sep_role_base["protection"] = {
+        "max_abs_voltage_by_role": {"Gate-1": 5.0, "Source": 5.0},
+        "max_abs_current_by_role": {"Gate-1": 0.02, "Source": 0.02},
+        "max_differential_voltage": {"Gate-1-Source": 1.0},
+    }
+    with pytest.raises(SafetyViolationError, match="Gate-1"):
+        PlanCompiler.compile(
+            ExperimentPlan.from_dict(sep_role_base), default_lab_e5270b_inventory()
+        )
+    rev_dict = copy.deepcopy(sep_role_base)
+    rev_dict["protection"]["max_differential_voltage"] = {"Source-Gate-1": 1.0}
+    with pytest.raises(SafetyViolationError, match="Source"):
+        PlanCompiler.compile(
+            ExperimentPlan.from_dict(rev_dict), default_lab_e5270b_inventory()
+        )
+    dup_sep = copy.deepcopy(sep_role_base)
+    dup_sep["protection"]["max_differential_voltage"] = {"Gate-1-Source": 2.0, "Source-Gate-1": 2.0}
+    with pytest.raises(PlanValidationError, match="duplicate differential pair"):
+        ExperimentPlan.from_dict(dup_sep)
+
+    # Self-pair must fail validation cleanly.
+    self_sep = copy.deepcopy(sep_role_base)
+    self_sep["protection"]["max_differential_voltage"] = {"Source-Source": 1.0}
+    with pytest.raises(PlanValidationError, match="two distinct"):
+        ExperimentPlan.from_dict(self_sep)
+
+    # 2. Direct SDK AcquisitionSettings bool validation rejects None / 0 / non-bool values.
+    for bad_acq in (
+        AcquisitionSettings(auto_abort_on_compliance=None),  # type: ignore[arg-type]
+        AcquisitionSettings(auto_abort_on_compliance=0),  # type: ignore[arg-type]
+        AcquisitionSettings(auto_abort_on_compliance="false"),  # type: ignore[arg-type]
+        AcquisitionSettings(auto_zero=None),  # type: ignore[arg-type]
+        AcquisitionSettings(timestamps_enabled="no"),  # type: ignore[arg-type]
+        AcquisitionSettings(output_format=True),  # type: ignore[arg-type]
+        AcquisitionSettings(post_sweep_state=True),  # type: ignore[arg-type]
+        AcquisitionSettings(adc_mode=False),  # type: ignore[arg-type]
+        AcquisitionSettings(adc_n=True),  # type: ignore[arg-type]
+    ):
+        sdk_bad_acq = ExperimentPlan(
+            name="bad_sdk_acq",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=5, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=bad_acq,
+        )
+        with pytest.raises(PlanValidationError):
+            PlanCompiler.compile(sdk_bad_acq, default_lab_e5270b_inventory())

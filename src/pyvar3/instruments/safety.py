@@ -1159,9 +1159,10 @@ class _WorkerSigintGuard:
                                 _SIGINT_WAKEUP_HUB.unsubscribe(sub_to_drop, drain=False)
                                 self._sub_id = None
                         finally:
-                            self.active = False
-                            self.protection_required = False
-                            self.wakeup_only = False
+                            if self._sub_id is None:
+                                self.active = False
+                                self.protection_required = False
+                                self.wakeup_only = False
                     if cur_sigint.received:
                         exit_sigint = cur_sigint
                     break

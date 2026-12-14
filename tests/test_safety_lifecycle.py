@@ -12069,11 +12069,12 @@ finally:
 def test_dead_sigint_reader_aborts_active_run_and_fails_closed_before_launch(tmp_path):
     """Dead wakeup watcher aborts active runs safely and blocks new worker/bridge launches."""
     child_code = f"""
+import errno
 import os
 import signal
+import socket
 import sys
 import threading
-import time
 
 from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
 from pyvar3.exceptions import MeasurementAbortedError
@@ -12134,53 +12135,95 @@ def _assert_clean():
         for t in threading.enumerate()
     )
 
-def _kill_hub_reader_with_eio():
+inject = {{"mode": None}}
+orig_os_read = os.read
+orig_socketpair = getattr(socket, "socketpair", None)
+
+def _faulty_os_read(fd, n):
+    data = orig_os_read(fd, n)
+    if fd == _SIGINT_WAKEUP_HUB._r_fd and inject["mode"] is not None:
+        mode = inject["mode"]
+        inject["mode"] = None
+        if mode == "eio":
+            raise OSError(errno.EIO, "injected wakeup read error")
+        if mode == "eof":
+            return b""
+    return data
+
+class _FaultyRecvSocket:
+    def __init__(self, inner):
+        self._inner = inner
+    def recv(self, bufsize):
+        data = self._inner.recv(bufsize)
+        if inject["mode"] is not None:
+            mode = inject["mode"]
+            inject["mode"] = None
+            if mode == "eio":
+                raise OSError(errno.EIO, "injected wakeup socket error")
+            if mode == "eof":
+                return b""
+        return data
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+def _faulty_socketpair(*args, **kwargs):
+    rs, ws = orig_socketpair(*args, **kwargs)
+    return _FaultyRecvSocket(rs), ws
+
+def _trigger_reader_failure(mode: str) -> None:
+    watcher = _SIGINT_WAKEUP_HUB._thread
+    assert watcher is not None and watcher.is_alive()
+    inject["mode"] = mode
     if os.name == "nt":
-        rs = _SIGINT_WAKEUP_HUB._r_sock
-        assert rs is not None
-        rs.close()
+        ws = _SIGINT_WAKEUP_HUB._w_sock
+        assert ws is not None
+        ws.send(b"\\xfe")
     else:
-        rfd = _SIGINT_WAKEUP_HUB._r_fd
-        assert rfd is not None
-        os.close(rfd)
-        _SIGINT_WAKEUP_HUB._r_fd = None
+        wfd = _SIGINT_WAKEUP_HUB._w_fd
+        assert wfd is not None
+        os.write(wfd, b"\\xfe")
+    watcher.join(timeout=2.0)
+    assert not watcher.is_alive()
+    assert not _SIGINT_WAKEUP_HUB.c_wakeup_live
 
-def _wait_reader_dead():
-    dl = time.monotonic() + 2.0
-    while time.monotonic() < dl:
-        if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
-            return
-        time.sleep(0.005)
-    raise AssertionError("Watcher thread did not fail closed in time")
+class _ReaderFailOnXeTransport(MockVisaTransport):
+    def __init__(self, emulator, mode: str, state: dict):
+        super().__init__(emulator)
+        self._mode = mode
+        self._state = state
+    def write(self, cmd: str) -> None:
+        if cmd.strip().upper() == "XE" and not self._state["done"]:
+            self._state["done"] = True
+            _trigger_reader_failure(self._mode)
+        super().write(cmd)
 
-# (a) Inject read failure while outer bridge + worker are active -> aborts + refuses relaunch.
-tok_a = CancellationToken()
-emu_a = FlexInstrumentEmulator(
-    family=InstrumentFamily.E5270B,
-    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
-)
-latch_a = SafetyLatch("MOCK::DEAD_READER_A", state_dir=r"{tmp_path / 'latch_a'}")
-backend_a = E5270BBackend(
-    "MOCK::DEAD_READER_A",
-    safety_latch=latch_a,
-    transport_factory=lambda _r, _t: MockVisaTransport(emu_a),
-)
+if os.name == "nt" and orig_socketpair is not None:
+    socket.socketpair = _faulty_socketpair
+else:
+    os.read = _faulty_os_read
 
-killed_a = {{"done": False}}
-worker_calls = {{"count": 0}}
 orig_run = SweepEngine.run
-def _spy_run(self, *args, **kwargs):
-    worker_calls["count"] += 1
-    return orig_run(self, *args, **kwargs)
-SweepEngine.run = _spy_run
-
-def _on_chunk_a(_ch):
-    if not killed_a["done"]:
-        killed_a["done"] = True
-        _kill_hub_reader_with_eio()
-    time.sleep(0.05)
-
 try:
+    # (a) Inject EIO while outer bridge + worker are active -> aborts + refuses relaunch.
+    tok_a = CancellationToken()
+    emu_a = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch_a = SafetyLatch("MOCK::DEAD_READER_A", state_dir=r"{tmp_path / 'latch_a'}")
+    killed_a = {{"done": False}}
+    backend_a = E5270BBackend(
+        "MOCK::DEAD_READER_A",
+        safety_latch=latch_a,
+        transport_factory=lambda _r, _t: _ReaderFailOnXeTransport(emu_a, "eio", killed_a),
+    )
+
+    worker_calls = {{"count": 0}}
+    def _spy_run(self, *args, **kwargs):
+        worker_calls["count"] += 1
+        return orig_run(self, *args, **kwargs)
+    SweepEngine.run = _spy_run
+
     with SigintCancellationBridge(tok_a, stream=sys.stderr):
         got_abort = False
         try:
@@ -12189,7 +12232,6 @@ try:
                 plan,
                 r"{tmp_path / 'run_a'}",
                 cancel_token=tok_a,
-                on_chunk=_on_chunk_a,
             )
         except MeasurementAbortedError as exc:
             got_abort = True
@@ -12197,8 +12239,7 @@ try:
         assert got_abort is True
         assert killed_a["done"] is True
         assert latch_a.state == SafetyState.SAFE
-
-        _wait_reader_dead()
+        assert not _SIGINT_WAKEUP_HUB.c_wakeup_live
         assert tok_a.is_active_abort is True
 
         # Launching another worker under the dead outer bridge must fail BEFORE SweepEngine.run.
@@ -12224,60 +12265,57 @@ try:
         except RuntimeError:
             failed_del = True
         assert failed_del is True
+
+    _assert_clean()
+
+    # (b) Direct _WorkerSigintGuard (no outer bridge) aborts active run on unexpected EOF.
+    killed_b = {{"done": False}}
+    emu_b = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch_b = SafetyLatch("MOCK::DEAD_READER_B", state_dir=r"{tmp_path / 'latch_b'}")
+    backend_b = E5270BBackend(
+        "MOCK::DEAD_READER_B",
+        safety_latch=latch_b,
+        transport_factory=lambda _r, _t: _ReaderFailOnXeTransport(emu_b, "eof", killed_b),
+    )
+
+    got_abort_b = False
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend_b),
+            plan,
+            r"{tmp_path / 'run_b'}",
+        )
+    except MeasurementAbortedError as exc:
+        got_abort_b = True
+        assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
+    assert got_abort_b is True
+    assert killed_b["done"] is True
+    assert latch_b.state == SafetyState.SAFE
+
+    _assert_clean()
+
+    # (c) Fresh healthy run recovers after dead-reader run completes teardown.
+    emu_c = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    backend_c = E5270BBackend(
+        "MOCK::HEALTHY_C",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_c),
+    )
+    res_c = SweepCallbackQueue().run_on_worker(
+        SweepEngine(backend_c), plan, r"{tmp_path / 'run_c'}"
+    )
+    assert res_c.completed_chunks == 3
+    _assert_clean()
 finally:
     SweepEngine.run = orig_run
-
-_assert_clean()
-
-# (b) Direct _WorkerSigintGuard (no outer bridge) aborts active run when reader fails.
-killed_b = {{"done": False}}
-emu_b = FlexInstrumentEmulator(
-    family=InstrumentFamily.E5270B,
-    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
-)
-latch_b = SafetyLatch("MOCK::DEAD_READER_B", state_dir=r"{tmp_path / 'latch_b'}")
-backend_b = E5270BBackend(
-    "MOCK::DEAD_READER_B",
-    safety_latch=latch_b,
-    transport_factory=lambda _r, _t: MockVisaTransport(emu_b),
-)
-def _on_chunk_b(_ch):
-    if not killed_b["done"]:
-        killed_b["done"] = True
-        _kill_hub_reader_with_eio()
-    time.sleep(0.05)
-
-got_abort_b = False
-try:
-    SweepCallbackQueue().run_on_worker(
-        SweepEngine(backend_b),
-        plan,
-        r"{tmp_path / 'run_b'}",
-        on_chunk=_on_chunk_b,
-    )
-except MeasurementAbortedError as exc:
-    got_abort_b = True
-    assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
-assert got_abort_b is True
-assert killed_b["done"] is True
-assert latch_b.state == SafetyState.SAFE
-
-_assert_clean()
-
-# (c) Fresh healthy run recovers after dead-reader run completes teardown.
-emu_c = FlexInstrumentEmulator(
-    family=InstrumentFamily.E5270B,
-    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
-)
-backend_c = E5270BBackend(
-    "MOCK::HEALTHY_C",
-    transport_factory=lambda _r, _t: MockVisaTransport(emu_c),
-)
-res_c = SweepCallbackQueue().run_on_worker(
-    SweepEngine(backend_c), plan, r"{tmp_path / 'run_c'}"
-)
-assert res_c.completed_chunks == 3
-_assert_clean()
+    os.read = orig_os_read
+    if orig_socketpair is not None:
+        socket.socketpair = orig_socketpair
 """
     proc = subprocess.run(
         [sys.executable, "-c", child_code],

@@ -11517,9 +11517,6 @@ emu = FlexInstrumentEmulator(
 backend = E5270BBackend(
     "MOCK::FAIL_NB", transport_factory=lambda _r, _t: MockVisaTransport(emu)
 )
-orig_set_blocking = os.set_blocking
-orig_socketpair = socket.socketpair
-
 class _FailingSetBlockingSock:
     def __init__(self, inner):
         self._inner = inner
@@ -11531,12 +11528,17 @@ class _FailingSetBlockingSock:
 def _fail_set_blocking(_fd, _flag):
     raise OSError("injected pipe nonblocking failure")
 
+orig_set_blocking = getattr(os, "set_blocking", None)
+orig_socketpair = getattr(socket, "socketpair", None)
+
 def _fail_socketpair(*args, **kwargs):
     rs, ws = orig_socketpair(*args, **kwargs)
     return rs, _FailingSetBlockingSock(ws)
 
-os.set_blocking = _fail_set_blocking
-socket.socketpair = _fail_socketpair
+if os.name == "nt" and orig_socketpair is not None:
+    socket.socketpair = _fail_socketpair
+elif orig_set_blocking is not None:
+    os.set_blocking = _fail_set_blocking
 try:
     failed = False
     try:
@@ -11548,8 +11550,10 @@ try:
     assert failed is True
     assert worker_ran["ran"] is False
 finally:
-    os.set_blocking = orig_set_blocking
-    socket.socketpair = orig_socketpair
+    if os.name == "nt" and orig_socketpair is not None:
+        socket.socketpair = orig_socketpair
+    elif orig_set_blocking is not None:
+        os.set_blocking = orig_set_blocking
 
 _assert_clean()
 

@@ -1958,11 +1958,14 @@ class SweepEngine:
                     else:
                         final_state = "FAILED"
                         terminal_finalize_failed = True
-                        _finalize_deferred_non_completed(
+                        fin_sigint = _finalize_deferred_non_completed(
                             "FAILED",
                             f"RunStore finalization failed: {fin_exc}",
                             note_exc=fin_exc,
                         )
+                        if fin_sigint.received:
+                            teardown_interrupted = True
+                            post_finalize_sigint_state = fin_sigint
                     if primary_exc is None:
                         primary_exc = fin_exc
                     elif fin_exc is not primary_exc:

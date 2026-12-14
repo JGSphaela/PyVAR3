@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
 from typing import Any
 
@@ -343,7 +343,7 @@ class SMUSlotCapability:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "slot": self.slot,
             "module_type": self.module_type.value,
             "revision": self.revision,
@@ -354,6 +354,27 @@ class SMUSlotCapability:
             "supports_hradc": self.supports_hradc,
             "slot_span": self.slot_span,
         }
+        canon: SMUSlotCapability | None = None
+        if self.module_type != SMUModuleType.UNKNOWN:
+            try:
+                canon = build_slot_capability(
+                    self.slot,
+                    self.module_type,
+                    revision=self.revision,
+                    has_verified_asu=self.has_verified_asu,
+                )
+            except ValueError:
+                canon = None
+        for attr in (
+            "valid_v_source_ranges",
+            "valid_v_meas_ranges",
+            "valid_i_source_ranges",
+            "valid_i_meas_ranges",
+        ):
+            cur_rngs = getattr(self, attr)
+            if canon is None or frozenset(cur_rngs) != getattr(canon, attr):
+                data[attr] = sorted(cur_rngs)
+        return data
 
 
 def build_slot_capability(
@@ -612,6 +633,7 @@ def validate_slot_capability(
         raise ValueError(
             f"{label} ({cap.module_type.value}) advertises unsupported HRADC capability"
         )
+    intersected_ranges: dict[str, frozenset[int]] = {}
     for attr in (
         "valid_v_source_ranges",
         "valid_v_meas_ranges",
@@ -630,7 +652,22 @@ def validate_slot_capability(
                 f"{label} ({cap.module_type.value}, has_verified_asu={cap.has_verified_asu}) "
                 f"{attr} contains unsupported range code(s) {extra}"
             )
-    return canon
+        intersected_ranges[attr] = frozenset(raw_rngs) & canon_rngs
+    return SMUSlotCapability(
+        slot=cap.slot,
+        module_type=cap.module_type,
+        revision=cap.revision,
+        max_voltage_v=float(cap.max_voltage_v),
+        max_power_w=float(cap.max_power_w),
+        valid_v_source_ranges=intersected_ranges["valid_v_source_ranges"],
+        valid_v_meas_ranges=intersected_ranges["valid_v_meas_ranges"],
+        valid_i_source_ranges=intersected_ranges["valid_i_source_ranges"],
+        valid_i_meas_ranges=intersected_ranges["valid_i_meas_ranges"],
+        has_verified_asu=cap.has_verified_asu,
+        supports_hsadc=cap.supports_hsadc and canon.supports_hsadc,
+        supports_hradc=cap.supports_hradc and canon.supports_hradc,
+        slot_span=canon.slot_span,
+    )
 
 
 def validate_manual_slots(
@@ -685,11 +722,29 @@ def validate_manual_slots(
                 f"ASU cannot be attached to {cap.module_type.value} in slot {slot_num}"
             )
         if not cap.has_verified_asu:
-            resolved_manual[slot_num] = build_slot_capability(
+            canon_no_asu = build_slot_capability(
+                slot_num,
+                cap.module_type,
+                revision=cap.revision,
+                has_verified_asu=False,
+            )
+            canon_with_asu = build_slot_capability(
                 slot_num,
                 cap.module_type,
                 revision=cap.revision,
                 has_verified_asu=True,
+            )
+            asu_i_src_delta = (
+                canon_with_asu.valid_i_source_ranges - canon_no_asu.valid_i_source_ranges
+            )
+            asu_i_meas_delta = (
+                canon_with_asu.valid_i_meas_ranges - canon_no_asu.valid_i_meas_ranges
+            )
+            resolved_manual[slot_num] = replace(
+                cap,
+                has_verified_asu=True,
+                valid_i_source_ranges=cap.valid_i_source_ranges | asu_i_src_delta,
+                valid_i_meas_ranges=cap.valid_i_meas_ranges | asu_i_meas_delta,
             )
     validate_slot_footprints(resolved_manual, family=family, max_slots=max_slots)
     return resolved_manual
@@ -978,11 +1033,82 @@ class MainframeInventory:
                 raise ValueError(
                     f"ASU cannot be attached to {mod_type.value} in slot {slot_num}"
                 )
-            slots[slot_num] = build_slot_capability(
+            canon_slot = build_slot_capability(
                 slot_num,
                 mod_type,
                 revision=str(item.get("revision", "")),
                 has_verified_asu=has_asu,
+            )
+            max_v = canon_slot.max_voltage_v
+            if "max_voltage_v" in item and item["max_voltage_v"] is not None:
+                raw_max_v = item["max_voltage_v"]
+                if isinstance(raw_max_v, bool) or not isinstance(raw_max_v, (int, float)):
+                    raise ValueError(
+                        f"slots[{key!r}].max_voltage_v must be numeric, got {raw_max_v!r}"
+                    )
+                max_v = float(raw_max_v)
+            max_p = canon_slot.max_power_w
+            if "max_power_w" in item and item["max_power_w"] is not None:
+                raw_max_p = item["max_power_w"]
+                if isinstance(raw_max_p, bool) or not isinstance(raw_max_p, (int, float)):
+                    raise ValueError(
+                        f"slots[{key!r}].max_power_w must be numeric, got {raw_max_p!r}"
+                    )
+                max_p = float(raw_max_p)
+            supports_hsadc = canon_slot.supports_hsadc
+            if "supports_hsadc" in item:
+                supports_hsadc = _strict_bool(
+                    item["supports_hsadc"], field_name=f"slots[{key!r}].supports_hsadc"
+                )
+            supports_hradc = canon_slot.supports_hradc
+            if "supports_hradc" in item:
+                supports_hradc = _strict_bool(
+                    item["supports_hradc"], field_name=f"slots[{key!r}].supports_hradc"
+                )
+            slot_span = canon_slot.slot_span
+            if "slot_span" in item and item["slot_span"] is not None:
+                raw_span = item["slot_span"]
+                if isinstance(raw_span, bool) or not isinstance(raw_span, int):
+                    raise ValueError(
+                        f"slots[{key!r}].slot_span must be an int, got {raw_span!r}"
+                    )
+                slot_span = raw_span
+            range_sets: dict[str, frozenset[int]] = {}
+            for attr in (
+                "valid_v_source_ranges",
+                "valid_v_meas_ranges",
+                "valid_i_source_ranges",
+                "valid_i_meas_ranges",
+            ):
+                if attr in item and item[attr] is not None:
+                    raw_rng = item[attr]
+                    if not isinstance(raw_rng, (list, tuple, set, frozenset)) or any(
+                        isinstance(code, bool) or not isinstance(code, int)
+                        for code in raw_rng
+                    ):
+                        raise ValueError(
+                            f"slots[{key!r}].{attr} must be a list of integer range codes"
+                        )
+                    range_sets[attr] = frozenset(raw_rng)
+                else:
+                    range_sets[attr] = getattr(canon_slot, attr)
+            slots[slot_num] = validate_slot_capability(
+                SMUSlotCapability(
+                    slot=slot_num,
+                    module_type=mod_type,
+                    revision=str(item.get("revision", "")),
+                    max_voltage_v=max_v,
+                    max_power_w=max_p,
+                    valid_v_source_ranges=range_sets["valid_v_source_ranges"],
+                    valid_v_meas_ranges=range_sets["valid_v_meas_ranges"],
+                    valid_i_source_ranges=range_sets["valid_i_source_ranges"],
+                    valid_i_meas_ranges=range_sets["valid_i_meas_ranges"],
+                    has_verified_asu=has_asu,
+                    supports_hsadc=supports_hsadc,
+                    supports_hradc=supports_hradc,
+                    slot_span=slot_span,
+                ),
+                slot_label=f"Inventory slot {slot_num}",
             )
         validate_slot_footprints(slots, family=family, max_slots=max_slots)
         return cls(

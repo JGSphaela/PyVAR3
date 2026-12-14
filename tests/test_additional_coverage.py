@@ -169,6 +169,9 @@ def test_pyvisa_transport_read_raw_and_sweep_crlf_preservation():
     from pyvar3.instruments.e5270b import E5270BBackend
 
     mock_dev = MagicMock()
+    mock_dev.write_termination = "\n"
+    mock_dev.encoding = "ascii"
+    mock_dev.write.side_effect = lambda cmd: len((cmd + "\n").encode("ascii"))
     wire_bytes = b"000DI+1.000000E-04,  EDv+0.000000E+00\r\n"
     mock_dev.read_raw.return_value = wire_bytes
     # Simulate PyVISA read() stripping \r\n when read_termination="\n".

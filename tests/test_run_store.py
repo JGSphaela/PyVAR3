@@ -115,7 +115,11 @@ def test_run_store_detects_torn_jsonl_duplicate_chunks_and_checksum_tamper(tmp_p
         {
             "chunk_id": [0] * 5,
             "point_index": [0, 1, 2, 3, 4],
+            "timestamp_utc": ["2026-12-08T00:00:01Z"] * 5,
+            "monotonic_s": [1.0] * 5,
+            "is_chunk_complete": [True] * 5,
             "set_Force_V": [0.0, 0.1, 0.2, 0.3, 0.4],
+            "reported_Force_V": [0.0, 0.1, 0.2, 0.3, 0.4],
             "set_Sense_V": [0.0] * 5,
             "meas_Force_I_A": [0.0, 1e-4, 2e-4, 3e-4, 4e-4],
             "status_Force_I": ["000"] * 5,
@@ -2077,7 +2081,8 @@ def test_run_store_create_run_fsyncs_owning_parent_directories_on_posix(tmp_path
     out_root = fresh_parent / "runs"
     store = RunStore.create_run(out_root, compiled, inv, plan)
 
-    assert synced[:4] == [tmp_path, fresh_parent, out_root, store.run_dir]
+    scoped_synced = [d for d in synced if d == tmp_path or tmp_path in d.parents]
+    assert scoped_synced[:4] == [tmp_path, fresh_parent, out_root, store.run_dir]
 
     # Inject EIO on syncing out_root when creating run_dir -> StorageError before run writes.
     fail_parent = tmp_path / "fail_root"
@@ -2191,11 +2196,27 @@ def test_direct_sdk_finalize_completed_matches_recovery_semantics(tmp_path):
         store_gap.finalize("COMPLETED", shutdown_report=valid_sd)
     assert json.loads(store_gap.status_path.read_text(encoding="utf-8"))["state"] != "COMPLETED"
 
-    # 4. Direct SDK finalize rejects plan/chunk coordinate mismatch.
+    # 4. Direct SDK commit_chunk and finalize reject plan/chunk coordinate mismatch.
     store_coord = RunStore.create_run(tmp_path / "coord_bad", compiled, inv, plan)
     bad_coord_ch1 = replace(captured[1], outer_coords={"Return": 0.9})
     store_coord.commit_chunk(captured[0])
-    store_coord.commit_chunk(bad_coord_ch1)
+    with pytest.raises(StorageError, match="outer_coords"):
+        store_coord.commit_chunk(bad_coord_ch1)
+    store_coord.commit_chunk(captured[1])
+    coord_recs = [
+        json.loads(line.decode("utf-8"))
+        for line in store_coord.chunks_path.read_bytes().splitlines()
+        if line.strip()
+    ]
+    coord_recs[1]["outer_coords"] = {"Return": 0.9}
+    coord_lines = [
+        (json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in coord_recs
+    ]
+    store_coord.chunks_path.write_bytes(b"".join(coord_lines))
+    store_coord._committed_records[1] = replace(
+        store_coord._committed_records[1],
+        line_sha256=hashlib.sha256(coord_lines[1].rstrip(b"\n")).hexdigest(),
+    )
     with pytest.raises(StorageError, match="outer_coords"):
         store_coord.finalize("COMPLETED", shutdown_report=valid_sd)
     assert json.loads(store_coord.status_path.read_text(encoding="utf-8"))["state"] != "COMPLETED"
@@ -2276,3 +2297,258 @@ def test_run_store_create_run_retry_syncs_unconfirmed_ancestors_after_eio(tmp_pa
     assert fail_nested in synced
     assert fail_out_root in synced
     assert store.run_dir in synced
+
+
+def test_commit_finalize_and_recover_enforce_raw_csv_equivalence(tmp_path):
+    """Contradictory raw vs CSV rows/statuses/flags are rejected at commit, finalize & recover."""
+    import hashlib
+    from dataclasses import replace
+
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="raw_csv_consistency",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+
+    captured: list[SweepChunk] = []
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    SweepEngine(
+        E5270BBackend("MOCK::RAW_CSV_SEED", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "seed", on_chunk=captured.append)
+    assert len(captured) == 1
+    good_chunk = captured[0]
+    raw_i1 = float(good_chunk.dataframe["meas_Force_I_A"].iloc[1])
+    assert abs(raw_i1 - 1.0e-4) < 1e-12
+
+    # 1. Direct commit_chunk rejects contradictory measurement, status, valid flag, and point_index.
+    for col, bad_val in (
+        ("meas_Force_I_A", 1.23e-3),
+        ("status_Force_I", "C00"),
+        ("valid_Force_I", False),
+        ("point_index", 9),
+    ):
+        store_bad = RunStore.create_run(tmp_path / f"commit_{col}", compiled, inv, plan)
+        bad_df = good_chunk.dataframe.copy()
+        bad_df.loc[1, col] = bad_val
+        bad_chunk = replace(good_chunk, dataframe=bad_df)
+        with pytest.raises(StorageError, match=f"CSV {col}"):
+            store_bad.commit_chunk(bad_chunk)
+        assert not store_bad.chunks_path.exists()
+
+    # 2. Tampered CSV on disk with matching forged csv_sha256 (0.10 mA raw vs 1.23 mA CSV):
+    #    finalize("COMPLETED") rejects it, and RunStore.recover() flags unclean & recovers raw.
+    valid_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="verified",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+    )
+    store_tamper = RunStore.create_run(tmp_path / "tamper_equiv", compiled, inv, plan)
+    store_tamper.commit_chunk(good_chunk)
+
+    bad_df = good_chunk.dataframe.copy()
+    bad_df.loc[1, "meas_Force_I_A"] = 1.23e-3
+    forged_csv_bytes = bad_df.to_csv(index=False, header=True, lineterminator="\n").encode("utf-8")
+    forged_csv_sha = hashlib.sha256(forged_csv_bytes).hexdigest()
+    rec_line = json.loads(store_tamper.chunks_path.read_bytes().decode("utf-8").strip())
+    rec_line["csv_sha256"] = forged_csv_sha
+    rec_raw = (json.dumps(rec_line, ensure_ascii=False) + "\n").encode("utf-8")
+    store_tamper.data_csv_path.write_bytes(forged_csv_bytes)
+    store_tamper.chunks_path.write_bytes(rec_raw)
+    store_tamper._committed_records[0] = replace(
+        store_tamper._committed_records[0],
+        line_sha256=hashlib.sha256(rec_raw.rstrip(b"\n")).hexdigest(),
+        csv_sha256=forged_csv_sha,
+        csv_byte_len=len(forged_csv_bytes),
+    )
+    with pytest.raises(StorageError, match="meas_Force_I_A"):
+        store_tamper.finalize("COMPLETED", shutdown_report=valid_sd)
+
+    # Even if status.json was forged to COMPLETED, recover() flags unclean and uses verified raw!
+    store_tamper._write_status(state="COMPLETED", shutdown_report=valid_sd, error=None)
+    rec_fast = RunStore.recover(store_tamper.run_dir)
+    assert rec_fast.is_clean is False
+    assert rec_fast.status_valid is False
+    assert any("meas_Force_I_A" in e for e in rec_fast.integrity_errors)
+    assert abs(float(rec_fast.dataframe["meas_Force_I_A"].iloc[1]) - raw_i1) < 1e-12
+
+    # Per-chunk fallback path (extra trailing junk line forcing csv_checksums_ok=False -> relocate).
+    store_tamper.data_csv_path.write_bytes(forged_csv_bytes + b"99,garbage\n")
+    rec_fallback = RunStore.recover(store_tamper.run_dir)
+    assert rec_fallback.is_clean is False
+    assert any("meas_Force_I_A" in e for e in rec_fallback.integrity_errors)
+    assert abs(float(rec_fallback.dataframe["meas_Force_I_A"].iloc[1]) - raw_i1) < 1e-12
+
+
+def test_repeated_sdk_finalize_preserves_terminal_evidence_and_allows_provisional_enrichment(
+    tmp_path,
+):
+    """Terminal FAILED/ABORTED/UNKNOWN states are immutable; provisional enrichment is monotonic."""
+    from pyvar3.experiment.plan import ConstantBias
+
+    plan = ExperimentPlan(
+        name="immutable_terminal_status",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+
+    captured: list[SweepChunk] = []
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    SweepEngine(
+        E5270BBackend("MOCK::IMMUT_TERM", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "seed", on_chunk=captured.append)
+
+    valid_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="verified",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+    )
+    unsafe_sd = ShutdownReport(
+        confirmed_safe=False,
+        reason="abort",
+        errors=("WZ? non-zero",),
+    )
+
+    for term_req, sd, err_msg, expected_state in (
+        ("FAILED", valid_sd, "primary sweep error", "FAILED"),
+        ("ABORTED", valid_sd, "user stopped", "ABORTED"),
+        ("COMPLETED", unsafe_sd, "unsafe shutdown", "UNKNOWN_OUTPUT_STATE"),
+    ):
+        st_dir = tmp_path / f"term_{expected_state}"
+        store = RunStore.create_run(st_dir, compiled, inv, plan)
+        store.commit_chunk(captured[0])
+        out_state = store.finalize(term_req, shutdown_report=sd, error=err_msg)
+        assert out_state == expected_state
+        with pytest.raises(StorageError, match="already finalized"):
+            store.finalize("COMPLETED", shutdown_report=valid_sd)
+        with pytest.raises(StorageError, match="already finalized"):
+            store.checkpoint_shutdown(shutdown_report=valid_sd)
+        disk = json.loads(store.status_path.read_text(encoding="utf-8"))
+        assert disk["state"] == expected_state
+        assert disk["error"] == err_msg
+
+    # Explicit provisional checkpoint allows monotonic enrichment while forbidding downgrade.
+    prov_store = RunStore.create_run(tmp_path / "prov_enrich", compiled, inv, plan)
+    prov_store.commit_chunk(captured[0])
+    assert (
+        prov_store.checkpoint_provisional_status(
+            "FAILED", shutdown_report=valid_sd, error="primary failure"
+        )
+        == "FAILED"
+    )
+    with pytest.raises(StorageError, match="Cannot downgrade|COMPLETED"):
+        prov_store.checkpoint_provisional_status("ABORTED", shutdown_report=valid_sd)
+    with pytest.raises(StorageError, match="Cannot downgrade"):
+        prov_store.checkpoint_shutdown(shutdown_report=valid_sd)
+    with pytest.raises(StorageError, match="provisional state"):
+        prov_store.finalize("COMPLETED", shutdown_report=valid_sd)
+    # Enrich with close_errors; seal via final finalize("FAILED", error=None) keeps primary error!
+    assert (
+        prov_store.checkpoint_provisional_status(
+            "FAILED", shutdown_report=valid_sd, error=None, close_errors=("close failed",)
+        )
+        == "FAILED"
+    )
+    assert (
+        prov_store.finalize(
+            "FAILED", shutdown_report=valid_sd, error=None, close_errors=("close failed",)
+        )
+        == "FAILED"
+    )
+    disk_prov = json.loads(prov_store.status_path.read_text(encoding="utf-8"))
+    assert disk_prov["state"] == "FAILED"
+    assert disk_prov["error"] == "primary failure"
+    assert disk_prov["close_errors"] == ["close failed"]
+    with pytest.raises(StorageError, match="already finalized"):
+        prov_store.finalize("COMPLETED", shutdown_report=valid_sd)
+
+
+def test_derivative_csv_export_and_reader_preserve_hash_role_names(tmp_path):
+    """Valid role names containing '#' export & re-read cleanly via pandas & read_derivative_csv."""
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.storage.exporters import read_derivative_csv
+
+    plan = ExperimentPlan(
+        name="hash_role_export",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Gate#1", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate#1", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate#1": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Gate#1": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::HASH_ROLE", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "run_root")
+
+    exported = export_derivative_csv(res.run_dir, tmp_path / "hash_export.csv")
+    df_comment = pd.read_csv(exported, comment="#")
+    assert len(df_comment) == 3
+    for expected_col in (
+        "set_Gate#1_V",
+        "reported_Gate#1_V",
+        "meas_Gate#1_I_A",
+        "status_Gate#1_I",
+        "set_Return_V",
+        "meas_Return_I_A",
+    ):
+        assert expected_col in df_comment.columns, df_comment.columns
+
+    df_reader, meta = read_derivative_csv(exported)
+    assert len(df_reader) == 3
+    assert list(df_reader.columns) == list(df_comment.columns)
+    assert meta["integrity_clean"] is True
+    assert meta["state"] == "COMPLETED"

@@ -46,7 +46,14 @@ from pyvar3.instruments import (
     SweepMode,
     TimeoutPolicy,
 )
-from pyvar3.storage import ChunkReceipt, RecoveryReport, RunStore, SweepChunk, export_derivative_csv
+from pyvar3.storage import (
+    ChunkReceipt,
+    RecoveryReport,
+    RunStore,
+    SweepChunk,
+    export_derivative_csv,
+    read_derivative_csv,
+)
 
 __version__ = "2.0.0a1"
 
@@ -99,4 +106,5 @@ __all__ = [
     "TransportError",
     "__version__",
     "export_derivative_csv",
+    "read_derivative_csv",
 ]

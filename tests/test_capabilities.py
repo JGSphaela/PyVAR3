@@ -429,3 +429,178 @@ def test_manual_fallback_and_direct_inventory_reject_unverified_asu_with_stale_r
         op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
         for op, cmd in tr2.history
     )
+
+
+def test_narrowed_manual_slots_and_json_inventory_preserve_limits_before_enable(tmp_path):
+    """Narrowed slot voltage/power/range/ADC caps survive validation, ASU upgrade, and JSON."""
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import (
+        InstrumentTimeoutError,
+        PlanValidationError,
+        SafetyViolationError,
+    )
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import ADCType, validate_manual_slots
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    base_slot4 = build_slot_capability(4, SMUModuleType.E5287A, has_verified_asu=False)
+    narrow_slot4 = replace(
+        base_slot4,
+        max_voltage_v=10.0,
+        max_power_w=0.5,
+        supports_hradc=False,
+        valid_i_meas_ranges=base_slot4.valid_i_meas_ranges - {17, -17},
+    )
+    manual_slots = {
+        4: narrow_slot4,
+        5: build_slot_capability(5, SMUModuleType.E5281B),
+    }
+
+    # 1. validate_manual_slots and ASU upgrade retain narrowed limits/exclusions.
+    validated = validate_manual_slots(
+        manual_slots, family=InstrumentFamily.E5270B, expected_slots=8
+    )
+    assert validated[4].max_voltage_v == 10.0
+    assert validated[4].max_power_w == 0.5
+    assert validated[4].supports_hradc is False
+    assert 17 not in validated[4].valid_i_meas_ranges
+    assert -17 not in validated[4].valid_i_meas_ranges
+
+    validated_asu = validate_manual_slots(
+        manual_slots,
+        family=InstrumentFamily.E5270B,
+        expected_slots=8,
+        asu_slots=frozenset({4}),
+    )
+    assert validated_asu[4].has_verified_asu is True
+    assert validated_asu[4].max_voltage_v == 10.0
+    assert validated_asu[4].max_power_w == 0.5
+    assert 8 in validated_asu[4].valid_i_meas_ranges
+    assert 17 not in validated_asu[4].valid_i_meas_ranges
+    assert -17 not in validated_asu[4].valid_i_meas_ranges
+
+    # 2. MainframeInventory.to_dict()/from_dict() preserves narrowed ceilings & range exclusions.
+    narrow_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.04",
+        raw_idn="Agilent,E5270B,0,B.01.04",
+        raw_unt="E5270B,0;0,0;0,0;0,0;E5287A,0;E5281B,0;0,0;0,0;0,0",
+        slots=validated,
+        verified_via_discovery=False,
+    )
+    roundtrip_inv = MainframeInventory.from_dict(narrow_inv.to_dict())
+    assert roundtrip_inv.slots[4].max_voltage_v == 10.0
+    assert roundtrip_inv.slots[4].max_power_w == 0.5
+    assert roundtrip_inv.slots[4].supports_hradc is False
+    assert 17 not in roundtrip_inv.slots[4].valid_i_meas_ranges
+    assert -17 not in roundtrip_inv.slots[4].valid_i_meas_ranges
+
+    live_base = default_lab_e5270b_inventory(verified_via_discovery=True)
+    live_slots_narrow = dict(live_base.slots)
+    live_slots_narrow[4] = narrow_slot4
+    live_narrow_inv = MainframeInventory.from_dict(
+        replace(live_base, slots=live_slots_narrow).to_dict()
+    )
+
+    def _plan(
+        *,
+        stop_v: float = 2.0,
+        pcomp_w: float | None = None,
+        i_rng: int = 0,
+        adc: ADCType = ADCType.HSADC,
+    ) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="narrow_limit_test",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(
+                    role="Force",
+                    slot=4,
+                    measure_current=True,
+                    current_range_code=i_rng,
+                    adc_type=adc,
+                ),
+                TerminalMapping(role="Return", slot=5, measure_current=False),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=stop_v,
+                steps=5,
+                current_compliance_a=0.01,
+                power_compliance_w=pcomp_w,
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 50.0, "Return": 5.0},
+                max_abs_current_by_role={"Force": 0.1, "Return": 0.1},
+                allow_high_voltage_above_42v=True,
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    for idx, (bad_plan, expected_exc) in enumerate(
+        (
+            (_plan(stop_v=15.0), SafetyViolationError),
+            (_plan(stop_v=5.0, pcomp_w=1.0), SafetyViolationError),
+            (_plan(stop_v=2.0, i_rng=-17), PlanValidationError),
+            (_plan(stop_v=2.0, adc=ADCType.HRADC), PlanValidationError),
+        )
+    ):
+        tr = MockVisaTransport(emu)
+        orig_q = tr.query
+
+        def _timeout_unt(cmd: str, _orig=orig_q) -> str:
+            if cmd.strip().upper().startswith("UNT?"):
+                raise InstrumentTimeoutError("Simulated UNT? timeout")
+            return _orig(cmd)
+
+        tr.query = _timeout_unt  # type: ignore[method-assign]
+        backend = E5270BBackend(f"MOCK::NARROW_FB_{idx}", transport_factory=lambda _r, _t, t=tr: t)
+        with pytest.raises(expected_exc):
+            SweepEngine(backend).run(
+                bad_plan, tmp_path / f"fb_{idx}", manual_slots=manual_slots
+            )
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
+            for op, cmd in tr.history
+        )
+
+        # Also rejected under live discovery when constrained via explicit inventory argument.
+        tr_live = MockVisaTransport(emu)
+        backend_live = E5270BBackend(
+            f"MOCK::NARROW_LIVE_{idx}", transport_factory=lambda _r, _t, t=tr_live: t
+        )
+        with pytest.raises(expected_exc):
+            SweepEngine(backend_live).run(
+                bad_plan, tmp_path / f"live_{idx}", inventory=live_narrow_inv
+            )
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
+            for op, cmd in tr_live.history
+        )
+
+    # Valid within narrowed limits succeeds cleanly.
+    ok_compiled = PlanCompiler.compile(_plan(stop_v=5.0, pcomp_w=0.25), roundtrip_inv)
+    assert ok_compiled.total_curves == 1

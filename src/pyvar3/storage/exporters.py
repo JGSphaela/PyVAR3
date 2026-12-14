@@ -2,11 +2,34 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from pathlib import Path
+from typing import Any
+
+import pandas as pd
 
 from pyvar3.exceptions import StorageError
 from pyvar3.storage.run_store import RunStore, _atomic_write_text
+
+
+def _serialize_derivative_csv_body(df: pd.DataFrame) -> str:
+    """Serialize DataFrame to CSV while double-quoting ``#`` fields for comment='#' readers."""
+    csv_body = df.to_csv(index=False, lineterminator="\n")
+    if "#" not in csv_body:
+        return csv_body
+    out = io.StringIO()
+    for row in csv.reader(io.StringIO(csv_body)):
+        for idx, cell in enumerate(row):
+            if idx:
+                out.write(",")
+            if any(ch in cell for ch in ("#", ",", '"', "\n", "\r")):
+                out.write('"' + cell.replace('"', '""') + '"')
+            else:
+                out.write(cell)
+        out.write("\n")
+    return out.getvalue()
 
 
 def export_derivative_csv(
@@ -63,6 +86,38 @@ def export_derivative_csv(
         "# effective_plan: "
         + json.dumps(eff_plan if report.manifest_valid else None, ensure_ascii=False),
     ]
-    csv_body = df.to_csv(index=False, lineterminator="\n")
+    csv_body = _serialize_derivative_csv_body(df)
     _atomic_write_text(dest, "\n".join(lines) + "\n" + csv_body)
     return dest
+
+
+def read_derivative_csv(path: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Read a derivative CSV file, parsing leading ``#`` metadata lines without stripping ``#``."""
+    raw_lines = Path(path).read_bytes().decode("utf-8").splitlines(keepends=True)
+    metadata: dict[str, Any] = {}
+    body_start = 0
+    for idx, line in enumerate(raw_lines):
+        if line.startswith("#"):
+            body_start = idx + 1
+            stripped = line.rstrip("\r\n")
+            if stripped.startswith("# manifest:"):
+                payload = json.loads(stripped[len("# manifest:") :].strip())
+                if isinstance(payload, dict):
+                    metadata.update(payload)
+            elif stripped.startswith("# effective_plan:"):
+                metadata["effective_plan"] = json.loads(
+                    stripped[len("# effective_plan:") :].strip()
+                )
+        else:
+            break
+
+    body_text = "".join(raw_lines[body_start:])
+    if not body_text.strip():
+        return pd.DataFrame(), metadata
+
+    header_row = next(csv.reader([raw_lines[body_start].rstrip("\r\n")]), [])
+    status_dtypes: dict[str, Any] = {
+        col: str for col in header_row if col.startswith("status_")
+    }
+    df = pd.read_csv(io.StringIO(body_text), dtype=status_dtypes)
+    return df, metadata

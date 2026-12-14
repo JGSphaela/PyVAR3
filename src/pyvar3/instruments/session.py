@@ -250,10 +250,35 @@ class PyVisaTransport:
         return TransportError(f"VISA error during {action}: {exc}")
 
     def write(self, command: str) -> None:
+        raw_term = getattr(self._device, "write_termination", "\n")
+        if raw_term is None:
+            term = ""
+        elif isinstance(raw_term, str):
+            term = raw_term
+        else:
+            raise TransportError(
+                f"Invalid VISA write_termination type for write({command!r}): "
+                f"{type(raw_term).__name__}"
+            )
+        raw_enc = getattr(self._device, "encoding", None)
+        encoding = raw_enc if isinstance(raw_enc, str) and raw_enc.strip() else "ascii"
         try:
-            self._device.write(command)
+            expected_bytes = len((command + term).encode(encoding))
+        except (LookupError, UnicodeEncodeError) as exc:
+            raise TransportError(f"Failed encoding VISA command {command!r}: {exc}") from exc
+        try:
+            written = self._device.write(command)
         except pyvisa.VisaIOError as exc:
             raise self._map_visa_error(exc, f"write({command!r})") from exc
+        if (
+            isinstance(written, bool)
+            or not isinstance(written, int)
+            or written != expected_bytes
+        ):
+            raise CommunicationLostError(
+                f"Incomplete VISA write({command!r}): wrote {written!r} of "
+                f"{expected_bytes} byte(s)"
+            )
 
     def read(self) -> str:
         try:

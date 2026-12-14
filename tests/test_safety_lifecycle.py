@@ -1712,7 +1712,8 @@ def test_safety_latch_fsyncs_parent_directory_on_posix(monkeypatch, tmp_path):
     latch_dir = fresh_parent / "latches"
     latch = SafetyLatch("MOCK::FSYNC_DIR", state_dir=latch_dir)
     latch.mark_energized()
-    assert fsynced_dirs[:3] == [tmp_path, fresh_parent, latch_dir]
+    scoped_fsyncs = [d for d in fsynced_dirs if d == tmp_path or tmp_path in d.parents]
+    assert scoped_fsyncs[:3] == [tmp_path, fresh_parent, latch_dir]
 
     fsynced_dirs.clear()
     latch.clear_provisional_marker()
@@ -12705,7 +12706,8 @@ def test_safety_latch_durability_across_lock_creation_ancestor_retry_and_post_re
     lock = CrossProcessResourceLock("MOCK::LOCK_FIRST", lock_dir=lock_dir)
     lock.acquire()
     try:
-        assert synced[:2] == [tmp_path, state_root]
+        scoped_syncs = [d for d in synced if d == tmp_path or tmp_path in d.parents]
+        assert scoped_syncs[:2] == [tmp_path, state_root]
     finally:
         lock.release()
 
@@ -12773,3 +12775,349 @@ def test_safety_latch_durability_across_lock_creation_ancestor_retry_and_post_re
     assert latch_eio.state == SafetyState.ENERGIZED
     latch_eio.clear_provisional_marker()
     assert latch_eio.state == SafetyState.SAFE
+
+
+def test_foreign_wakeup_fd_or_asyncio_handler_never_disables_ctrl_c_or_clobbers_owner(tmp_path):
+    """Displaced wakeup FD uses deduplicated Python fallback, fails closed, & preserves owner."""
+    child_code = f"""
+import asyncio
+import os
+import signal
+import socket
+import sys
+import time
+
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.exceptions import MeasurementAbortedError
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+plan = ExperimentPlan(
+    name="foreign_wakeup_fd_ctrl_c",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21, step_delay_s=0.02),
+)
+
+# 1. Control: single genuine SIGINT without displacement stops ONLY at STOP_AFTER_CURVE.
+tok_ctrl = CancellationToken()
+with SigintCancellationBridge(tok_ctrl, stream=sys.stderr):
+    _deliver_sigint()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl and tok_ctrl.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    time.sleep(0.06)
+    assert tok_ctrl.mode == CancelMode.STOP_AFTER_CURVE, tok_ctrl.mode
+    assert tok_ctrl.is_active_abort is False
+
+# 2. Displacing process-wide wakeup FD (via asyncio signal handler on POSIX, socketpair on NT)
+#    must still escalate 2 genuine SIGINTs -> STOP_AFTER_CURVE -> ACTIVE_ABORT, fail closed for
+#    new nested launches, and preserve the foreign owner's wakeup FD on teardown.
+loop = None
+foreign_r = None
+foreign_w = None
+foreign_fd = None
+
+def _install_foreign_wakeup_owner():
+    global loop, foreign_r, foreign_w, foreign_fd
+    if os.name != "nt":
+        loop = asyncio.new_event_loop()
+        loop.add_signal_handler(signal.SIGTERM, lambda: None)
+        cur_w = signal.set_wakeup_fd(-1)
+        assert cur_w != -1
+        signal.set_wakeup_fd(cur_w)
+        foreign_fd = cur_w
+    else:
+        foreign_r, foreign_w = socket.socketpair()
+        foreign_w.setblocking(False)
+        foreign_fd = foreign_w.fileno()
+        signal.set_wakeup_fd(foreign_fd, warn_on_full_buffer=False)
+
+tok = CancellationToken()
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+
+class _DisplaceAndSignalTransport(MockVisaTransport):
+    def __init__(self, emulator):
+        super().__init__(emulator)
+        self._xe_done = False
+    def write(self, cmd: str) -> None:
+        super().write(cmd)
+        if cmd.strip().upper() == "XE" and not self._xe_done:
+            self._xe_done = True
+
+backend = E5270BBackend(
+    "MOCK::FOREIGN_WAKEUP",
+    transport_factory=lambda _r, _t: _DisplaceAndSignalTransport(emu),
+)
+
+with SigintCancellationBridge(tok, stream=sys.stderr):
+    _install_foreign_wakeup_owner()
+    assert not _SIGINT_WAKEUP_HUB.c_wakeup_live
+
+    # Nested bridge and worker launch fail closed when wakeup ownership was displaced.
+    nested_failed = False
+    try:
+        with SigintCancellationBridge(tok, stream=sys.stderr):
+            pass
+    except RuntimeError:
+        nested_failed = True
+    assert nested_failed is True
+
+    worker_failed = False
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend), plan, r"{tmp_path / 'fail_worker'}", cancel_token=tok
+        )
+    except RuntimeError:
+        worker_failed = True
+    assert worker_failed is True
+
+    # Two genuine SIGINTs via Python fallback still reach STOP_AFTER_CURVE -> ACTIVE_ABORT.
+    _deliver_sigint()
+    dl1 = time.monotonic() + 2.0
+    while time.monotonic() < dl1 and tok.mode == CancelMode.NONE:
+        time.sleep(0.01)
+    assert tok.mode == CancelMode.STOP_AFTER_CURVE, tok.mode
+    _deliver_sigint()
+    dl2 = time.monotonic() + 2.0
+    while time.monotonic() < dl2 and tok.mode != CancelMode.ACTIVE_ABORT:
+        time.sleep(0.01)
+    assert tok.mode == CancelMode.ACTIVE_ABORT, tok.mode
+
+    # Running engine observes active abort before completion.
+    aborted = False
+    try:
+        SweepEngine(backend).run(plan, r"{tmp_path / 'aborted_run'}", cancel_token=tok)
+    except MeasurementAbortedError as exc:
+        aborted = True
+        assert exc.shutdown_report is not None and exc.shutdown_report.confirmed_safe
+    assert aborted is True
+
+# Teardown must NOT clobber foreign_fd!
+restored_check = signal.set_wakeup_fd(-1)
+assert restored_check == foreign_fd, (restored_check, foreign_fd)
+if loop is not None:
+    signal.set_wakeup_fd(foreign_fd)
+    loop.close()
+if foreign_r is not None:
+    foreign_r.close()
+if foreign_w is not None:
+    foreign_w.close()
+assert _ACTIVE_BRIDGE_TOKENS == []
+
+# 3. Replacing BOTH SIGINT handler and wakeup FD fails closed and does not clobber foreign handler.
+tok2 = CancellationToken()
+foreign_hits = []
+def _foreign_sigint_handler(sig, _frame):
+    foreign_hits.append(sig)
+
+with SigintCancellationBridge(tok2, stream=sys.stderr):
+    signal.signal(signal.SIGINT, _foreign_sigint_handler)
+    _install_foreign_wakeup_owner()
+    worker_failed2 = False
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend), plan, r"{tmp_path / 'fail_worker2'}", cancel_token=tok2
+        )
+    except RuntimeError:
+        worker_failed2 = True
+    assert worker_failed2 is True
+assert signal.getsignal(signal.SIGINT) is _foreign_sigint_handler
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.set_wakeup_fd(-1)
+if loop is not None:
+    loop.close()
+if foreign_r is not None:
+    foreign_r.close()
+if foreign_w is not None:
+    foreign_w.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_two_process_latch_ancestor_durability_retry_syncs_chain_from_root(tmp_path):
+    """Process-restart retry syncs full ancestor directory chain even after Process 1 EIO."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory fsync test applies on POSIX hosts")
+
+    retry_parent = tmp_path / "two_proc_parent"
+    retry_nested = retry_parent / "nested"
+    retry_latches = retry_nested / "latches"
+
+    proc1_code = f"""
+import errno
+from pathlib import Path
+from pyvar3.exceptions import SafetyLatchError
+from pyvar3.instruments import safety as safety_mod
+
+retry_parent = Path(r"{retry_parent}")
+retry_latches = Path(r"{retry_latches}")
+real_fsync_dir = safety_mod._fsync_directory
+
+def _fail_anc(directory: Path) -> None:
+    if directory == retry_parent:
+        raise OSError(errno.EIO, "injected ancestor sync failure in process 1")
+    real_fsync_dir(directory)
+
+safety_mod._fsync_directory = _fail_anc
+latch = safety_mod.SafetyLatch("MOCK::TWO_PROC", state_dir=retry_latches)
+try:
+    latch.mark_energized()
+    raise AssertionError("Expected SafetyLatchError on Process 1 ancestor EIO")
+except SafetyLatchError:
+    pass
+"""
+    p1 = subprocess.run(
+        [sys.executable, "-c", proc1_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert p1.returncode == 0, f"proc1 rc={p1.returncode} err={p1.stderr!r}"
+    assert retry_latches.is_dir()
+
+    # Persistent EIO in a fresh process still blocks reaching ENERGIZED.
+    proc2_fail_code = proc1_code
+    p2_fail = subprocess.run(
+        [sys.executable, "-c", proc2_fail_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert p2_fail.returncode == 0, f"proc2_fail rc={p2_fail.returncode} err={p2_fail.stderr!r}"
+
+    # Healthy Process 2 (fresh in-memory cache) syncs tmp_path, parent, nested, and leaf top-down.
+    proc2_ok_code = f"""
+from pathlib import Path
+from pyvar3.instruments import safety as safety_mod
+
+tmp_root = Path(r"{tmp_path}")
+retry_parent = Path(r"{retry_parent}")
+retry_nested = Path(r"{retry_nested}")
+retry_latches = Path(r"{retry_latches}")
+real_fsync_dir = safety_mod._fsync_directory
+synced = []
+
+def _spy_fsync(directory: Path) -> None:
+    synced.append(directory)
+    real_fsync_dir(directory)
+
+safety_mod._fsync_directory = _spy_fsync
+latch = safety_mod.SafetyLatch("MOCK::TWO_PROC", state_dir=retry_latches)
+latch.mark_energized()
+assert latch.state == safety_mod.SafetyState.ENERGIZED
+scoped = [d for d in synced if d == tmp_root or tmp_root in d.parents]
+assert scoped == [tmp_root, retry_parent, retry_nested, retry_latches], scoped
+latch.clear_provisional_marker()
+assert latch.state == safety_mod.SafetyState.SAFE
+"""
+    p2_ok = subprocess.run(
+        [sys.executable, "-c", proc2_ok_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert p2_ok.returncode == 0, f"proc2_ok rc={p2_ok.returncode} err={p2_ok.stderr!r}"
+
+
+def test_pyvisa_short_write_fails_cm0_and_latches_unknown_output_state(tmp_path):
+    """Short/zero-byte PyVisaTransport.write raises CommunicationLostError & blocks safe flag."""
+    from unittest.mock import MagicMock
+
+    from pyvar3.exceptions import CommunicationLostError
+    from pyvar3.instruments.session import PyVisaTransport
+
+    emu = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    mock_dev = MagicMock()
+    mock_dev.write_termination = "\n"
+    mock_dev.encoding = "ascii"
+
+    def _mock_write(cmd: str) -> int:
+        if cmd.strip().upper() == "CM 0":
+            return 0  # Simulated short/zero-byte write leaving auto-cal ON
+        emu.write(cmd)
+        return len((cmd + "\n").encode("ascii"))
+
+    mock_dev.write.side_effect = _mock_write
+    mock_dev.query.side_effect = lambda cmd: emu.query(cmd)
+    mock_dev.read_raw.side_effect = lambda: emu.read_raw()
+    mock_dev.read.side_effect = lambda: emu.read_raw().decode("ascii").rstrip("\r\n")
+    mock_dev.read_stb.side_effect = lambda: emu.read_stb()
+
+    transport = PyVisaTransport(mock_dev, timeout_ms=2500.0)
+    with pytest.raises(CommunicationLostError, match="Incomplete VISA write"):
+        transport.write("CM 0")
+    assert emu.auto_cal_enabled is True
+
+    latch = SafetyLatch("MOCK::SHORT_WRITE", state_dir=tmp_path / "latches")
+    backend = E5270BBackend(
+        "MOCK::SHORT_WRITE",
+        safety_latch=latch,
+        transport_factory=lambda _r, _t: transport,
+    )
+    backend.connect()
+    try:
+        report = backend.verified_safe_shutdown("short_write_check")
+        assert report.confirmed_safe is False
+        assert any("CM 0" in e and "Incomplete VISA write" in e for e in report.errors)
+        assert emu.auto_cal_enabled is True
+        assert latch.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    finally:
+        backend.close()
+    assert SafetyLatch("MOCK::SHORT_WRITE", state_dir=tmp_path / "latches").state == (
+        SafetyState.UNKNOWN_OUTPUT_STATE
+    )

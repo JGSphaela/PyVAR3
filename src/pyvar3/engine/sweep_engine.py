@@ -25,6 +25,7 @@ from pyvar3.instruments.base import SMUInstrumentBackend
 from pyvar3.instruments.capabilities import (
     MainframeInventory,
     SMUSlotCapability,
+    build_slot_capability,
     validate_inventory_slots,
 )
 from pyvar3.instruments.safety import (
@@ -126,6 +127,45 @@ def _validate_inventory_match(
             "Connected instrument failed --inventory identity verification: "
             + "; ".join(mismatches)
         )
+
+
+def _apply_narrowed_inventory_constraints(
+    live: MainframeInventory, expected: MainframeInventory
+) -> MainframeInventory:
+    """Intersect narrowed per-slot limits/ranges/features from validated ``expected`` inventory."""
+    narrowed_slots: dict[int, SMUSlotCapability] = {}
+    for slot, live_cap in live.slots.items():
+        exp_cap = expected.slots.get(slot)
+        if exp_cap is None:
+            narrowed_slots[slot] = live_cap
+            continue
+        canon_exp = build_slot_capability(
+            slot,
+            exp_cap.module_type,
+            revision=exp_cap.revision,
+            has_verified_asu=exp_cap.has_verified_asu,
+        )
+        updated_ranges: dict[str, frozenset[int]] = {}
+        for attr in (
+            "valid_v_source_ranges",
+            "valid_v_meas_ranges",
+            "valid_i_source_ranges",
+            "valid_i_meas_ranges",
+        ):
+            excluded = getattr(canon_exp, attr) - getattr(exp_cap, attr)
+            updated_ranges[attr] = getattr(live_cap, attr) - excluded
+        narrowed_slots[slot] = replace(
+            live_cap,
+            max_voltage_v=min(live_cap.max_voltage_v, exp_cap.max_voltage_v),
+            max_power_w=min(live_cap.max_power_w, exp_cap.max_power_w),
+            supports_hsadc=live_cap.supports_hsadc and exp_cap.supports_hsadc,
+            supports_hradc=live_cap.supports_hradc and exp_cap.supports_hradc,
+            valid_v_source_ranges=updated_ranges["valid_v_source_ranges"],
+            valid_v_meas_ranges=updated_ranges["valid_v_meas_ranges"],
+            valid_i_source_ranges=updated_ranges["valid_i_source_ranges"],
+            valid_i_meas_ranges=updated_ranges["valid_i_meas_ranges"],
+        )
+    return replace(live, slots=narrowed_slots)
 
 
 class _SerialTaskRunner:
@@ -930,6 +970,9 @@ class SweepEngine:
             )
             if inventory is not None:
                 _validate_inventory_match(active_inventory, inventory)
+                active_inventory = _apply_narrowed_inventory_constraints(
+                    active_inventory, inventory
+                )
 
             # Validate & compile BEFORE sending any output-enabling commands!
             compiled = PlanCompiler.compile(plan, active_inventory)
@@ -1111,7 +1154,7 @@ class SweepEngine:
                             close_errors=ck_close_errors,
                         )
                     else:
-                        provisional_final_state = store.finalize(
+                        provisional_final_state = store.checkpoint_provisional_status(
                             ck_state,
                             shutdown_report=shutdown_report,
                             error=ck_err,
@@ -1952,7 +1995,7 @@ class SweepEngine:
             if terminal_finalize_failed:
                 final_state = "FAILED"
             elif provisional_checkpoint == (req_state, err_str, close_errors):
-                final_state = provisional_final_state
+                final_state = store.seal_provisional()
             elif req_state == "COMPLETED":
                 # Commit COMPLETED undeferred with durable FINALIZING already on disk so pre-rename
                 # SIGINTs run before COMPLETED is published; once os.replace commits COMPLETED on

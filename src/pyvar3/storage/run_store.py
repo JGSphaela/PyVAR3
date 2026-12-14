@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
+import numpy as np
 import pandas as pd
 
 import pyvar3
@@ -1990,6 +1991,163 @@ def _csv_row_line(cols: Sequence[str]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def _nums_close_or_both_nan(
+    actual: Any, expected: Any, *, rel_tol: float, abs_tol: float
+) -> bool:
+    if isinstance(actual, (bool, np.bool_, str, bytes)):
+        return False
+    if not isinstance(actual, (int, float, np.number)):
+        return False
+    try:
+        a = float(actual)
+        e = float(expected)
+    except (TypeError, ValueError):
+        return False
+    if math.isnan(a) and math.isnan(e):
+        return True
+    if not (math.isfinite(a) and math.isfinite(e)):
+        return False
+    return math.isclose(a, e, rel_tol=rel_tol, abs_tol=abs_tol)
+
+
+def _strict_bool_match(actual: Any, expected: Any) -> bool:
+    if not isinstance(actual, (bool, np.bool_)):
+        return False
+    return bool(actual) is bool(expected)
+
+
+def _strict_int_match(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, (bool, np.bool_)) or not isinstance(actual, (int, np.integer)):
+        return False
+    return int(actual) == int(expected)
+
+
+def _compare_csv_chunk_with_rebuilt_raw(
+    cid: int,
+    csv_df: pd.DataFrame,
+    rebuilt_df: pd.DataFrame,
+    *,
+    spec: RecoverySpec,
+    allow_missing_reported: bool = False,
+) -> list[str]:
+    """Compare a CSV chunk slice against canonical rows rebuilt from verified raw."""
+    errors: list[str] = []
+    if len(csv_df) != len(rebuilt_df):
+        errors.append(
+            f"Chunk {cid} CSV row count ({len(csv_df)}) disagrees with verified raw capture "
+            f"({len(rebuilt_df)})"
+        )
+        return errors
+    if len(rebuilt_df) == 0:
+        return errors
+
+    inner_role, _inner_grid, meas_terms, schema, _fallback = spec
+    expected_cols = list(rebuilt_df.columns)
+    rep_col = f"reported_{inner_role}_V"
+
+    exact_int_cols = ["chunk_id", "point_index"]
+    exact_bool_cols = ["is_chunk_complete"]
+    set_cols = [c for c in expected_cols if c.startswith("set_") and c.endswith("_V")]
+    meas_num_cols: list[str] = []
+    status_cols: list[str] = []
+    meas_bool_cols: list[str] = []
+    for term in meas_terms:
+        role = term.role
+        suffix = "V" if term.measure_voltage else "I"
+        unit = "V" if term.measure_voltage else "A"
+        meas_num_cols.append(f"meas_{role}_{suffix}_{unit}")
+        status_cols.append(f"status_{role}_{suffix}")
+        meas_bool_cols.append(f"valid_{role}_{suffix}")
+        meas_bool_cols.append(f"comp_{role}_{suffix}")
+        if schema.timestamps_enabled:
+            meas_num_cols.append(f"meas_{role}_t_s")
+
+    for col in exact_int_cols:
+        if col not in csv_df.columns:
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _strict_int_match(act, exp):
+                errors.append(
+                    f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with verified raw "
+                    f"({exp!r})"
+                )
+                break
+
+    for col in exact_bool_cols + meas_bool_cols:
+        if col not in csv_df.columns:
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _strict_bool_match(act, exp):
+                errors.append(
+                    f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with verified raw "
+                    f"({exp!r})"
+                )
+                break
+
+    for col in set_cols:
+        if col not in csv_df.columns:
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _nums_close_or_both_nan(act, exp, rel_tol=1e-9, abs_tol=1e-12):
+                errors.append(
+                    f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with verified raw "
+                    f"({exp!r})"
+                )
+                break
+
+    if rep_col in csv_df.columns:
+        actual_vals = csv_df[rep_col].tolist()
+        exp_vals = rebuilt_df[rep_col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _nums_close_or_both_nan(act, exp, rel_tol=1e-9, abs_tol=0.0):
+                errors.append(
+                    f"Chunk {cid} CSV {rep_col} row {row_idx} ({act!r}) disagrees with verified "
+                    f"raw ({exp!r})"
+                )
+                break
+    elif not allow_missing_reported:
+        errors.append(f"CSV missing {rep_col} column for chunk {cid}")
+
+    for col in meas_num_cols:
+        if col not in csv_df.columns:
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _nums_close_or_both_nan(act, exp, rel_tol=1e-9, abs_tol=0.0):
+                errors.append(
+                    f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with verified raw "
+                    f"({exp!r})"
+                )
+                break
+
+    for col in status_cols:
+        if col not in csv_df.columns:
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not isinstance(act, str) or act != str(exp):
+                errors.append(
+                    f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with verified raw "
+                    f"({exp!r})"
+                )
+                break
+
+    return errors
+
+
 def _validate_committed_chunks_against_spec(
     *,
     committed_records: Sequence[dict[str, Any]],
@@ -2002,14 +2160,17 @@ def _validate_committed_chunks_against_spec(
     check_csv_rows: bool = False,
     check_coords: bool = True,
     check_raw_name: bool = True,
+    require_canonical_header: bool = False,
 ) -> list[str]:
     """Validate committed chunks, CSV slices, and raw payloads against manifest RecoverySpec."""
     errors: list[str] = []
     inner_role, inner_grid, _, schema, fallback_curves = spec
     if check_header_cols and committed_records:
         cand_cols_list = _candidate_column_lists(committed_records[0], spec)
-        if cand_cols_list and list(header_cols) not in cand_cols_list:
-            errors.append("data.csv header columns disagree with manifest schema")
+        if cand_cols_list:
+            expected_allowed = cand_cols_list[:1] if require_canonical_header else cand_cols_list
+            if list(header_cols) not in expected_allowed:
+                errors.append("data.csv header columns disagree with manifest schema")
 
     if check_csv_rows and schema.fmt_mode == 1 and schema.source_type == "V":
         unres_reasons = check_source_grid_distinguishable(
@@ -2169,18 +2330,48 @@ def _validate_committed_chunks_against_spec(
                         )
 
         if cid in raw_map:
+            rebuilt_df, raw_errs = _rebuild_single_chunk_from_raw(
+                rec,
+                raw_map[cid],
+                spec,
+                emit_coord_errors=False,
+                raw_label=str(rec.get("raw_file") or f"chunk_{cid}"),
+            )
+            errors.extend(raw_errs)
             raw_text = raw_map[cid].decode("utf-8", errors="replace")
             raw_parsed = parse_sweep_response(raw_text, schema)
             if rec.get("is_complete") is True and not raw_parsed.is_complete:
                 detail = raw_parsed.incomplete_reason or "; ".join(raw_parsed.anomalies)
-                errors.append(
+                msg = (
                     f"Verified raw chunk {cid} disagrees with manifest schema "
                     f"(FMT {schema.fmt}): {detail}"
                 )
+                if msg not in errors:
+                    errors.append(msg)
             elif raw_text.strip() and raw_parsed.total_tokens_parsed == 0:
                 errors.append(
                     f"Verified raw chunk {cid} yielded 0 tokens under manifest schema "
                     f"(FMT {schema.fmt})"
+                )
+            if (
+                check_csv_rows
+                and prefix_df is not None
+                and rebuilt_df is not None
+                and (rec_rows > 0 or len(rebuilt_df) > 0)
+            ):
+                sub = (
+                    prefix_df.iloc[row_offset : row_offset + rec_rows]
+                    if rec_rows > 0
+                    else prefix_df.iloc[0:0]
+                )
+                errors.extend(
+                    _compare_csv_chunk_with_rebuilt_raw(
+                        cid,
+                        sub,
+                        rebuilt_df,
+                        spec=spec,
+                        allow_missing_reported=not require_canonical_header,
+                    )
                 )
 
         row_offset += rec_rows
@@ -2278,7 +2469,11 @@ class RunStore:
         self._completed_commit_state: Literal["not_committed", "committed", "uncertain"] = (
             "not_committed"
         )
+        self._terminal_state: str | None = None
+        self._provisional_state: str | None = None
+        self._provisional_error: str | None = None
         self._manifest_sha256: str | None = None
+        self._recovery_spec: RecoverySpec | None = None
 
     def _audit_journal(self) -> _JournalAudit:
         """Inspect chunks.jsonl without mutating in-memory RunStore state."""
@@ -2456,6 +2651,7 @@ class RunStore:
         }
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         store._manifest_sha256 = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+        store._recovery_spec = _build_recovery_spec(manifest)
         _atomic_write_text(store.manifest_path, manifest_text)
         store._write_status(state="RUNNING", shutdown_report=None, error=None)
         return store
@@ -2520,10 +2716,33 @@ class RunStore:
             on_replaced=on_replaced,
         )
 
+    def _resolve_recovery_spec(self) -> RecoverySpec | None:
+        if self._recovery_spec is not None:
+            return self._recovery_spec
+        if self.manifest_path.is_file():
+            manifest = json.loads(self.manifest_path.read_bytes().decode("utf-8"))
+            if isinstance(manifest, dict):
+                self._recovery_spec = _build_recovery_spec(manifest)
+                return self._recovery_spec
+        return None
+
     def commit_chunk(self, chunk: SweepChunk) -> ChunkReceipt:
         """Persist raw payload, CSV slice, JSONL record, and checkpoint atomically."""
-        if self._finalized:
-            raise StorageError(f"Cannot commit chunk {chunk.chunk_id}: RunStore already finalized")
+        if self._completed_commit_state in ("committed", "uncertain"):
+            raise StorageError(
+                f"Cannot commit chunk {chunk.chunk_id}: RunStore with "
+                f"completed_commit_state={self._completed_commit_state!r}"
+            )
+        if self._terminal_state is not None or self._finalized:
+            state_desc = self._terminal_state or self._provisional_state or "FINALIZED"
+            raise StorageError(
+                f"Cannot commit chunk {chunk.chunk_id}: RunStore already finalized ({state_desc!r})"
+            )
+        if self._provisional_state is not None:
+            raise StorageError(
+                f"Cannot commit chunk {chunk.chunk_id}: RunStore already entered shutdown "
+                f"checkpoint {self._provisional_state!r}"
+            )
         if (
             isinstance(chunk.chunk_id, bool)
             or not isinstance(chunk.chunk_id, int)
@@ -2544,17 +2763,85 @@ class RunStore:
         df = chunk.dataframe
         cols = list(df.columns)
         if not self._csv_columns_set:
-            self._csv_columns = cols
-            self._csv_columns_set = True
+            expected_cols = cols
         elif cols != self._csv_columns:
             raise StorageError(
                 f"Chunk {chunk.chunk_id} column schema mismatch: {cols} != {self._csv_columns}"
             )
+        else:
+            expected_cols = self._csv_columns
 
         raw_rel = Path("raw") / f"chunk_{chunk.chunk_id:06d}.txt"
         raw_abs = self.run_dir / raw_rel
         raw_bytes = chunk.parsed.raw_text.encode("utf-8")
         raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        spec = self._resolve_recovery_spec()
+        if spec is not None:
+            pre_rec = {
+                "chunk_id": chunk.chunk_id,
+                "outer_coords": dict(chunk.outer_coords),
+                "constant_biases": dict(chunk.constant_biases),
+                "row_count": len(df),
+                "expected_points": chunk.parsed.schema.expected_points,
+                "is_complete": chunk.parsed.is_complete,
+                "incomplete_reason": chunk.parsed.incomplete_reason,
+                "anomalies": list(chunk.parsed.anomalies),
+                "raw_file": raw_rel.as_posix(),
+                "completed_utc": chunk.completed_utc,
+                "monotonic_s": chunk.monotonic_s,
+            }
+            is_forensic_abort_readback = (
+                not chunk.parsed.is_complete
+                and chunk.parsed.incomplete_reason == "abort_readback_error"
+                and len(df) == 0
+                and chunk.parsed.total_tokens_parsed == 0
+            )
+            if is_forensic_abort_readback:
+                _coords, coord_errs = _validate_and_resolve_chunk_coords(pre_rec, spec[4])
+                if coord_errs:
+                    raise StorageError(
+                        f"Cannot commit chunk {chunk.chunk_id}: " + "; ".join(coord_errs)
+                    )
+                canon_cols = _expected_chunk_columns(pre_rec, spec)
+                if canon_cols is not None and list(df.columns) != canon_cols:
+                    raise StorageError(
+                        f"Chunk {chunk.chunk_id} column schema disagrees with canonical raw "
+                        f"schema: {list(df.columns)} != {canon_cols}"
+                    )
+            else:
+                rebuilt_df, raw_errs = _rebuild_single_chunk_from_raw(
+                    pre_rec,
+                    raw_bytes,
+                    spec,
+                    emit_coord_errors=True,
+                    raw_label=raw_rel.as_posix(),
+                )
+                if raw_errs:
+                    raise StorageError(
+                        f"Cannot commit chunk {chunk.chunk_id}: " + "; ".join(raw_errs)
+                    )
+                if rebuilt_df is not None:
+                    if list(df.columns) != list(rebuilt_df.columns):
+                        raise StorageError(
+                            f"Chunk {chunk.chunk_id} column schema disagrees with canonical raw "
+                            f"schema: {list(df.columns)} != {list(rebuilt_df.columns)}"
+                        )
+                    cmp_errs = _compare_csv_chunk_with_rebuilt_raw(
+                        chunk.chunk_id,
+                        df,
+                        rebuilt_df,
+                        spec=spec,
+                        allow_missing_reported=False,
+                    )
+                    if cmp_errs:
+                        raise StorageError(
+                            f"Cannot commit chunk {chunk.chunk_id}: " + "; ".join(cmp_errs)
+                        )
+
+        if not self._csv_columns_set:
+            self._csv_columns = expected_cols
+            self._csv_columns_set = True
 
         try:
             with open(raw_abs, "wb") as rf:
@@ -2659,6 +2946,47 @@ class RunStore:
             committed_utc=committed_utc,
         )
 
+    def _check_status_mutable(self, action: str) -> None:
+        if self._completed_commit_state in ("committed", "uncertain"):
+            raise StorageError(
+                f"Cannot {action} on RunStore with "
+                f"completed_commit_state={self._completed_commit_state!r}"
+            )
+        if self._terminal_state is not None:
+            raise StorageError(
+                f"Cannot {action} on RunStore already finalized as {self._terminal_state!r}"
+            )
+
+    def _validate_monotonic_transition(
+        self,
+        next_state: str,
+        *,
+        error: str | None,
+        allow_completed: bool,
+    ) -> str | None:
+        if next_state == "COMPLETED" and not allow_completed:
+            raise StorageError("Provisional checkpoint cannot publish COMPLETED")
+        prev = self._provisional_state
+        if prev == "UNKNOWN_OUTPUT_STATE" and next_state != "UNKNOWN_OUTPUT_STATE":
+            raise StorageError(
+                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
+            )
+        if prev == "FAILED" and next_state in ("ABORTED", "FINALIZING", "COMPLETED"):
+            raise StorageError(
+                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
+            )
+        if prev == "ABORTED" and next_state in ("FINALIZING", "COMPLETED"):
+            raise StorageError(
+                f"Cannot downgrade persisted provisional state {prev!r} to {next_state!r}"
+            )
+        if error is None and self._provisional_error and next_state in (
+            "FAILED",
+            "ABORTED",
+            "UNKNOWN_OUTPUT_STATE",
+        ):
+            return self._provisional_error
+        return error
+
     def checkpoint_shutdown(
         self,
         *,
@@ -2666,40 +2994,47 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Record verified electrical shutdown state before blocking on user callbacks."""
-        if self._completed_commit_state in ("committed", "uncertain"):
-            raise StorageError(
-                "Cannot checkpoint shutdown on RunStore with "
-                f"completed_commit_state={self._completed_commit_state!r}"
-            )
+        self._check_status_mutable("checkpoint shutdown")
         audit = self._audit_journal()
         completed_cnt, incomplete_cnt, last_cid = self._best_effort_counts_from_audit(audit)
         if not shutdown_report.confirmed_safe:
             err_msg = "; ".join(shutdown_report.errors) or shutdown_report.reason
+            eff_err = self._validate_monotonic_transition(
+                "UNKNOWN_OUTPUT_STATE", error=err_msg, allow_completed=False
+            )
             self._write_status(
                 state="UNKNOWN_OUTPUT_STATE",
                 shutdown_report=shutdown_report,
-                error=err_msg,
+                error=eff_err,
                 close_errors=close_errors,
                 completed_chunks=completed_cnt,
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
             )
+            self._provisional_state = "UNKNOWN_OUTPUT_STATE"
+            self._provisional_error = eff_err
             return "UNKNOWN_OUTPUT_STATE"
         if close_errors:
             close_msg = (
                 "Hardware safe shutdown verified, but releasing the VISA resource failed: "
                 + "; ".join(close_errors)
             )
+            eff_err = self._validate_monotonic_transition(
+                "FAILED", error=close_msg, allow_completed=False
+            )
             self._write_status(
                 state="FAILED",
                 shutdown_report=shutdown_report,
-                error=close_msg,
+                error=eff_err,
                 close_errors=close_errors,
                 completed_chunks=completed_cnt,
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
             )
+            self._provisional_state = "FAILED"
+            self._provisional_error = eff_err
             return "FAILED"
+        self._validate_monotonic_transition("FINALIZING", error=None, allow_completed=False)
         self._write_status(
             state="FINALIZING",
             shutdown_report=shutdown_report,
@@ -2709,7 +3044,69 @@ class RunStore:
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
         )
+        if self._provisional_state is None:
+            self._provisional_state = "FINALIZING"
         return "FINALIZING"
+
+    def checkpoint_provisional_status(
+        self,
+        requested_state: str,
+        *,
+        shutdown_report: ShutdownReport,
+        error: str | None = None,
+        close_errors: Sequence[str] = (),
+    ) -> str:
+        """Persist or enrich a provisional non-COMPLETED teardown status without sealing."""
+        self._check_status_mutable("checkpoint provisional status")
+        if requested_state == "COMPLETED":
+            raise StorageError("Provisional checkpoint cannot request COMPLETED")
+        audit = self._audit_journal()
+        completed_cnt, incomplete_cnt, last_cid = self._best_effort_counts_from_audit(audit)
+        if audit.unreadable_error is None:
+            self._committed_ids = set(audit.committed_ids)
+            self._completed_chunks = audit.completed
+            self._incomplete_chunks = audit.incomplete
+            self._last_chunk_id = audit.last_cid
+        if not shutdown_report.confirmed_safe:
+            next_state = "UNKNOWN_OUTPUT_STATE"
+        elif requested_state == "FAILED":
+            next_state = "FAILED"
+        elif (
+            incomplete_cnt > 0
+            or completed_cnt < self.expected_chunks
+            or requested_state == "ABORTED"
+        ):
+            next_state = "ABORTED"
+        elif error is not None or close_errors:
+            next_state = "FAILED"
+        else:
+            next_state = requested_state
+        eff_err = self._validate_monotonic_transition(
+            next_state, error=error, allow_completed=False
+        )
+        self._write_status(
+            state=next_state,
+            shutdown_report=shutdown_report,
+            error=eff_err,
+            close_errors=close_errors,
+            completed_chunks=completed_cnt,
+            incomplete_chunks=incomplete_cnt,
+            last_chunk_id=last_cid,
+        )
+        self._provisional_state = next_state
+        self._provisional_error = eff_err
+        return next_state
+
+    def seal_provisional(self) -> str:
+        """Seal an already-persisted non-COMPLETED provisional checkpoint as immutable."""
+        self._check_status_mutable("seal provisional status")
+        if self._provisional_state not in ("FAILED", "ABORTED", "UNKNOWN_OUTPUT_STATE"):
+            raise StorageError(
+                f"Cannot seal non-terminal provisional state {self._provisional_state!r}"
+            )
+        self._terminal_state = self._provisional_state
+        self._finalized = True
+        return self._terminal_state
 
     def is_completed_on_disk(self) -> bool:
         """Return True iff status.json on disk already records state == 'COMPLETED'."""
@@ -3025,6 +3422,7 @@ class RunStore:
             check_csv_rows=(prefix_df is not None),
             check_coords=True,
             check_raw_name=True,
+            require_canonical_header=True,
         )
         if chunk_errors:
             raise StorageError(
@@ -3057,17 +3455,22 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
-        if self._completed_commit_state in ("committed", "uncertain"):
-            raise StorageError(
-                "Cannot finalize RunStore with "
-                f"completed_commit_state={self._completed_commit_state!r}"
-            )
+        self._check_status_mutable("finalize")
         is_successful_completion = (
             requested_state == "COMPLETED"
             and shutdown_report.confirmed_safe
             and error is None
             and not close_errors
         )
+        if is_successful_completion and self._provisional_state in (
+            "FAILED",
+            "ABORTED",
+            "UNKNOWN_OUTPUT_STATE",
+        ):
+            raise StorageError(
+                "Cannot finalize COMPLETED after provisional state "
+                f"{self._provisional_state!r}"
+            )
         audit = self._audit_journal()
         manifest_raw_bytes: bytes | None = None
         verified_raw_bytes_by_cid: dict[int, bytes] = {}
@@ -3131,6 +3534,10 @@ class RunStore:
         else:
             final_state = requested_state
 
+        effective_error = self._validate_monotonic_transition(
+            final_state, error=error, allow_completed=True
+        )
+
         if final_state == "COMPLETED":
             self._verify_completed_semantics(
                 audit=audit,
@@ -3141,7 +3548,7 @@ class RunStore:
                 out_completed=out_completed,
                 out_incomplete=out_incomplete,
                 out_last_cid=out_last_cid,
-                error=error,
+                error=effective_error,
                 close_errors=close_errors,
             )
 
@@ -3163,7 +3570,7 @@ class RunStore:
             self._write_status(
                 state=final_state,
                 shutdown_report=shutdown_report,
-                error=error,
+                error=effective_error,
                 close_errors=close_errors,
                 completed_chunks=out_completed,
                 incomplete_chunks=out_incomplete,
@@ -3183,6 +3590,9 @@ class RunStore:
             raise
         if final_state == "COMPLETED":
             self._completed_commit_state = "committed"
+        self._terminal_state = final_state
+        self._provisional_state = final_state
+        self._provisional_error = effective_error
         self._finalized = True
         return final_state
 
@@ -3692,23 +4102,30 @@ class RunStore:
                                         verified_csv_slices.pop(cid, None)
                             offset += rec_rows
                         if not id_mismatch:
+                            fast_spec_errors: list[str] = []
                             if spec is not None:
-                                integrity_errors.extend(
-                                    _validate_committed_chunks_against_spec(
-                                        committed_records=committed_records,
-                                        spec=spec,
-                                        valid_domain_cids=valid_domain_cids,
-                                        verified_raw_bytes_by_cid=verified_raw_bytes_by_cid,
-                                        prefix_df=prefix_df,
-                                        header_cols=header_cols,
-                                        check_header_cols=True,
-                                        check_csv_rows=True,
-                                        check_coords=False,
-                                        check_raw_name=False,
-                                    )
+                                fast_spec_errors = _validate_committed_chunks_against_spec(
+                                    committed_records=committed_records,
+                                    spec=spec,
+                                    valid_domain_cids=valid_domain_cids,
+                                    verified_raw_bytes_by_cid=verified_raw_bytes_by_cid,
+                                    prefix_df=prefix_df,
+                                    header_cols=header_cols,
+                                    check_header_cols=True,
+                                    check_csv_rows=True,
+                                    check_coords=False,
+                                    check_raw_name=False,
                                 )
-                            df = prefix_df
-                            csv_prefix_ok = True
+                            if any(
+                                "disagrees with verified raw" in err
+                                for err in fast_spec_errors
+                            ) and spec is not None:
+                                integrity_errors.extend(fast_spec_errors)
+                                csv_prefix_ok = False
+                            else:
+                                integrity_errors.extend(fast_spec_errors)
+                                df = prefix_df
+                                csv_prefix_ok = True
                     else:
                         integrity_errors.append(
                             f"Committed CSV prefix yielded {len(prefix_df)}/{expected_csv_rows} "
@@ -3757,8 +4174,43 @@ class RunStore:
                         expected_rows=verified_csv_row_counts.get(cid),
                     )
                     if chunk_df is not None:
-                        frames.append(chunk_df)
-                        recovered_csv_chunks += 1
+                        raw_verified_cmp_ok = True
+                        if cid in verified_raw_bytes_by_cid and spec is not None:
+                            rebuilt_chk, raw_chk_errs = _rebuild_single_chunk_from_raw(
+                                rec,
+                                verified_raw_bytes_by_cid[cid],
+                                spec,
+                                emit_coord_errors=(cid not in coord_errors_recorded),
+                                raw_label=str(rec.get("raw_file") or ""),
+                            )
+                            cmp_chk_errs: list[str] = []
+                            if rebuilt_chk is not None:
+                                cmp_chk_errs = _compare_csv_chunk_with_rebuilt_raw(
+                                    cid,
+                                    chunk_df,
+                                    rebuilt_chk,
+                                    spec=spec,
+                                    allow_missing_reported=True,
+                                )
+                            if cmp_chk_errs:
+                                for cerr in cmp_chk_errs:
+                                    if cerr not in integrity_errors:
+                                        integrity_errors.append(cerr)
+                                for rerr in raw_chk_errs:
+                                    if rerr not in integrity_errors:
+                                        integrity_errors.append(rerr)
+                                if (
+                                    rebuilt_chk is not None
+                                    and not rebuilt_chk.empty
+                                    and not raw_chk_errs
+                                ):
+                                    raw_verified_cmp_ok = False
+                                    chunk_df = rebuilt_chk
+                                    frames.append(rebuilt_chk)
+                                    recovered_raw_chunks += 1
+                        if raw_verified_cmp_ok:
+                            frames.append(chunk_df)
+                            recovered_csv_chunks += 1
                     else:
                         integrity_errors.extend(csv_errs)
 

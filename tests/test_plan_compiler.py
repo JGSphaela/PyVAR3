@@ -1025,3 +1025,70 @@ def test_direct_sdk_outer_axis_rejects_booleans_and_non_numeric_before_enable(tm
         )
         with pytest.raises(PlanValidationError):
             PlanCompiler.compile(plan_bad_term, inv)
+
+
+def test_outer_axis_materializes_ordered_generator_and_rejects_unordered_collections(tmp_path):
+    """Generators materialize once before manifest serialization; unordered sets/dicts fail."""
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.plan import OuterVoltageAxis
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    gen_ax = OuterVoltageAxis(
+        role="Return",
+        values_v=(v for v in (0.0, 0.2)),  # type: ignore[arg-type]
+        current_compliance_a=0.01,
+    )
+    assert gen_ax.resolved_values() == (0.0, 0.2)
+    assert gen_ax.resolved_values() == (0.0, 0.2)
+    assert gen_ax.to_dict()["values_v"] == [0.0, 0.2]
+
+    plan = ExperimentPlan(
+        name="outer_generator",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        outer_axes=(gen_ax,),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::OUTER_GEN", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "gen_run")
+    manifest = json.loads((res.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requested_plan"]["outer_axes"][0]["values_v"] == [0.0, 0.2]
+
+    inv = default_lab_e5270b_inventory()
+    for bad_coll in ({0.0, 0.2}, {0.0: 1}):
+        bad_ax = OuterVoltageAxis(
+            role="Return",
+            values_v=bad_coll,  # type: ignore[arg-type]
+            current_compliance_a=0.01,
+        )
+        with pytest.raises(ValueError, match="sequence of finite numbers"):
+            bad_ax.resolved_values()
+        bad_plan = ExperimentPlan(
+            name="outer_unordered",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=plan.terminals,
+            inner_sweep=plan.inner_sweep,
+            outer_axes=(bad_ax,),
+            protection=plan.protection,
+            acquisition=plan.acquisition,
+        )
+        with pytest.raises(PlanValidationError):
+            PlanCompiler.compile(bad_plan, inv)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -308,6 +309,16 @@ class OuterVoltageAxis:
     source_range_code: int = 0
     current_compliance_a: float | None = None
 
+    def __post_init__(self) -> None:
+        if (
+            self.values_v is not None
+            and not isinstance(
+                self.values_v, (tuple, str, bytes, bytearray, Mapping, AbstractSet)
+            )
+            and isinstance(self.values_v, Iterable)
+        ):
+            object.__setattr__(self, "values_v", tuple(self.values_v))
+
     def resolved_values(self) -> tuple[float, ...]:
         """Resolve explicit list or start/stop/steps grid without precision truncation."""
         if self.values_v is not None:
@@ -315,7 +326,7 @@ class OuterVoltageAxis:
                 raise ValueError(
                     f"Outer axis {self.role!r} cannot mix values_v with start_v/stop_v/steps"
                 )
-            if isinstance(self.values_v, (str, bytes)):
+            if isinstance(self.values_v, (str, bytes, bytearray, Mapping, AbstractSet)):
                 raise ValueError(
                     f"Outer axis {self.role!r} values_v must be a sequence of finite numbers"
                 )

@@ -230,6 +230,7 @@ def _replay_sigint_handler(handler: Any, default_msg: str) -> None:
 _SIGINT_DEFER_DEPTH = 0
 _SIGINT_DEFER_RECEIVED = False
 _SIGINT_DEFER_PREV_HANDLER: Any = None
+_PY_SIGINT_FALLBACK_BYTE = 253
 
 
 @contextmanager
@@ -326,7 +327,8 @@ def _defer_sigint_during_shutdown(
                 _SIGINT_DEFER_PREV_HANDLER = None
                 _SIGINT_DEFER_RECEIVED = False
                 try:
-                    signal.signal(signal.SIGINT, prev_handler)
+                    if signal.getsignal(signal.SIGINT) is _on_deferred_sigint:
+                        signal.signal(signal.SIGINT, prev_handler)
                 except Exception:
                     pass
                 finally:
@@ -347,6 +349,7 @@ class _SigintWakeupHub:
         self._wakeup_state: Literal["inactive", "live", "restoring"] = "inactive"
         self._stopping = False
         self._watcher_failed = False
+        self._wakeup_fd_displaced = False
         self._registered_wakeup_fd: int | None = None
         self._prev_wakeup_fd = -1
         self._r_fd: int | None = None
@@ -355,6 +358,7 @@ class _SigintWakeupHub:
         self._w_sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._fallback_writer: Callable[[], None] = lambda: None
+        self._py_fallback_writer: Callable[[], None] = lambda: None
         self._log_queue: queue.SimpleQueue[tuple[int, str, tuple[Any, ...], Any]] = (
             queue.SimpleQueue()
         )
@@ -403,14 +407,37 @@ class _SigintWakeupHub:
     def _restoring_wakeup_fd(self) -> bool:
         return self._wakeup_state == "restoring"
 
+    def _check_wakeup_fd_owned(self) -> bool:
+        expected_fd = self._registered_wakeup_fd
+        if self._wakeup_state != "live" or self._wakeup_fd_displaced:
+            return False
+        if expected_fd is None or expected_fd < 0:
+            return False
+        if threading.current_thread() is threading.main_thread():
+            try:
+                cur_fd = signal.set_wakeup_fd(expected_fd, warn_on_full_buffer=False)
+            except (ValueError, OSError):
+                self._wakeup_fd_displaced = True
+                return False
+            if cur_fd != expected_fd:
+                try:
+                    signal.set_wakeup_fd(cur_fd, warn_on_full_buffer=False)
+                except (ValueError, OSError):
+                    pass
+                self._wakeup_fd_displaced = True
+                return False
+        return True
+
     @property
     def c_wakeup_live(self) -> bool:
         """Return True while the C signal trampoline writes to a healthy live wakeup hub."""
         return bool(
             self._wakeup_state == "live"
             and not self._watcher_failed
+            and not self._wakeup_fd_displaced
             and self._thread is not None
             and self._thread.is_alive()
+            and self._check_wakeup_fd_owned()
         )
 
     def _own_transport_fds_locked(self) -> frozenset[int]:
@@ -495,6 +522,26 @@ class _SigintWakeupHub:
                         with self._sub_lock:
                             if self._flush_waiters:
                                 self._flush_waiters.popleft().set()
+                        continue
+                    if byte_val == _PY_SIGINT_FALLBACK_BYTE:
+                        with self._sub_lock:
+                            py_callbacks = tuple(
+                                py_cb
+                                for _sid, cb in reversed(self._subscribers)
+                                if callable(py_cb := getattr(cb, "_pyvar3_on_py_sigint", None))
+                            )
+                        py_errors: list[tuple[Any, Any, Any]] = []
+                        for py_cb in py_callbacks:
+                            try:
+                                py_cb()
+                            except Exception:
+                                py_errors.append(sys.exc_info())
+                        for err_info in py_errors:
+                            self._enqueue_log(
+                                logging.ERROR,
+                                "SIGINT Python fallback subscriber callback failed",
+                                exc_info=err_info,
+                            )
                         continue
                     if prev_fd >= 0 and prev_fd not in own_fds:
                         self._forward_prev_wakeup(byte_val, prev_fd, own_fds=own_fds)
@@ -631,7 +678,9 @@ class _SigintWakeupHub:
         self._thread = None
         self._prev_wakeup_fd = -1
         self._wakeup_state = "inactive"
+        self._wakeup_fd_displaced = False
         self._fallback_writer = lambda: None
+        self._py_fallback_writer = lambda: None
 
     def flush(self, *, timeout: float = 2.0) -> None:
         """Barrier-flush queued wakeup bytes through the running watcher thread."""
@@ -655,23 +704,52 @@ class _SigintWakeupHub:
                 if c_was_live:
                     if self._thread is not None and self._thread.is_alive():
                         self._flush_watcher_locked(timeout=2.0)
-                    with self._sub_lock:
-                        self._wakeup_state = "restoring"
-                        pre_restore_wakeups = self._sigint_wakeup_count
-                    restored = False
-                    try:
-                        signal.set_wakeup_fd(self._prev_wakeup_fd)
-                        restored = True
-                    except (ValueError, OSError):
+                    expected_fd = self._registered_wakeup_fd
+                    still_owned = True
+                    foreign_fd: int | None = None
+                    probe_failed = False
+                    if (
+                        expected_fd is not None
+                        and expected_fd >= 0
+                        and threading.current_thread() is threading.main_thread()
+                    ):
                         try:
-                            signal.set_wakeup_fd(-1)
+                            cur_fd = signal.set_wakeup_fd(expected_fd, warn_on_full_buffer=False)
+                        except (ValueError, OSError):
+                            still_owned = False
+                            probe_failed = True
+                        else:
+                            if cur_fd != expected_fd:
+                                still_owned = False
+                                foreign_fd = cur_fd
+                                self._wakeup_fd_displaced = True
+                    restored = False
+                    if still_owned:
+                        with self._sub_lock:
+                            self._wakeup_state = "restoring"
+                            pre_restore_wakeups = self._sigint_wakeup_count
+                        try:
+                            signal.set_wakeup_fd(self._prev_wakeup_fd)
                             restored = True
                         except (ValueError, OSError):
-                            restored = False
-                    finally:
-                        if restored:
-                            self._registered_wakeup_fd = None
-                            self._wakeup_state = "inactive"
+                            try:
+                                signal.set_wakeup_fd(-1)
+                                restored = True
+                            except (ValueError, OSError):
+                                restored = False
+                        finally:
+                            if restored:
+                                self._registered_wakeup_fd = None
+                                self._wakeup_state = "inactive"
+                    elif not probe_failed:
+                        if foreign_fd is not None:
+                            try:
+                                signal.set_wakeup_fd(foreign_fd, warn_on_full_buffer=False)
+                            except (ValueError, OSError):
+                                pass
+                        self._registered_wakeup_fd = None
+                        self._wakeup_state = "inactive"
+                        restored = True
                 if self._w_sock is not None:
                     try:
                         self._w_sock.send(b"\x00")
@@ -700,6 +778,7 @@ class _SigintWakeupHub:
             finally:
                 self._wakeup_state = "inactive"
                 self._watcher_failed = False
+                self._wakeup_fd_displaced = False
                 self._stopping = False
                 self._thread = None
                 self._close_transport_locked()
@@ -707,6 +786,7 @@ class _SigintWakeupHub:
 
     def _start_locked(self) -> None:
         sig_byte = bytes((int(signal.SIGINT),))
+        py_sig_byte = bytes((_PY_SIGINT_FALLBACK_BYTE,))
         r_fd: int | None = None
         w_fd: int | None = None
         r_sock: socket.socket | None = None
@@ -715,6 +795,7 @@ class _SigintWakeupHub:
         with _defer_sigint_during_shutdown() as start_sigint:
             self._stopping = False
             self._watcher_failed = False
+            self._wakeup_fd_displaced = False
             try:
                 if os.name == "nt":
                     r_sock, w_sock = socket.socketpair()
@@ -735,7 +816,14 @@ class _SigintWakeupHub:
                         except OSError:
                             pass
 
+                    def _py_fallback_sock_write() -> None:
+                        try:
+                            w_sock.send(py_sig_byte)
+                        except OSError:
+                            pass
+
                     fallback_writer = _fallback_sock_write
+                    py_fallback_writer = _py_fallback_sock_write
                 else:
                     r_fd, w_fd = os.pipe()
                     self._r_fd = r_fd
@@ -755,9 +843,17 @@ class _SigintWakeupHub:
                         except OSError:
                             pass
 
+                    def _py_fallback_pipe_write() -> None:
+                        try:
+                            os.write(w_fd, py_sig_byte)
+                        except OSError:
+                            pass
+
                     fallback_writer = _fallback_pipe_write
+                    py_fallback_writer = _py_fallback_pipe_write
 
                 self._fallback_writer = fallback_writer
+                self._py_fallback_writer = py_fallback_writer
                 own_fds = self._own_transport_fds_locked()
 
                 prev_fd = -1
@@ -969,6 +1065,7 @@ class _WorkerSigintGuard:
         self._abort_triggered = False
         self._reader_failed_reason: str | None = None
         self._sub_id: int | None = None
+        self._installed_handler: Any = None
 
     @property
     def is_native_default(self) -> bool:
@@ -1048,6 +1145,7 @@ class _WorkerSigintGuard:
             self._on_wakeup_sigint()
 
         _guard_wakeup_cb._pyvar3_on_reader_failure = self._on_wakeup_reader_failure  # type: ignore[attr-defined]
+        _guard_wakeup_cb._pyvar3_on_py_sigint = self._on_wakeup_sigint  # type: ignore[attr-defined]
 
         try:
             _sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(
@@ -1086,9 +1184,12 @@ class _WorkerSigintGuard:
                     self.nested = False
                     self.wakeup_only = False
                     self.prev_handler = None
+                    installed = self._installed_handler
+                    self._installed_handler = None
                     if restore_handler is not None:
                         try:
-                            signal.signal(signal.SIGINT, restore_handler)
+                            if installed is None or signal.getsignal(signal.SIGINT) is installed:
+                                signal.signal(signal.SIGINT, restore_handler)
                         except Exception:
                             pass
                         finally:
@@ -1112,6 +1213,16 @@ class _WorkerSigintGuard:
         reset_defer_globals = False
         signal_installed = False
         try:
+            if _is_token_covered_by_bridge(self._token) and _SIGINT_DEFER_DEPTH == 0:
+                if (
+                    not getattr(prev_handler, "_pyvar3_sigint_bridge", False)
+                    or not _SIGINT_WAKEUP_HUB.c_wakeup_live
+                ):
+                    self.protection_required = True
+                    raise RuntimeError(
+                        "Inherited SigintCancellationBridge lacks healthy C-level SIGINT wakeup"
+                    )
+                return self
             if getattr(prev_handler, "_pyvar3_sigint_bridge", False):
                 if _is_token_covered_by_bridge(self._token):
                     if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
@@ -1176,11 +1287,14 @@ class _WorkerSigintGuard:
                 # Signal context: strictly ZERO Python locks, ZERO token access, ZERO stdio writes.
                 _SIGINT_DEFER_RECEIVED = True
                 self.received = True
-                if _SIGINT_WAKEUP_HUB._wakeup_state != "live":
+                if _SIGINT_WAKEUP_HUB._wakeup_state == "live":
+                    _SIGINT_WAKEUP_HUB._py_fallback_writer()
+                else:
                     _SIGINT_WAKEUP_HUB._fallback_writer()
 
             _SIGINT_DEFER_RECEIVED = False
             signal.signal(signal.SIGINT, _on_sigint)
+            self._installed_handler = _on_sigint
             signal_installed = True
             _SIGINT_DEFER_DEPTH = 1
             _SIGINT_DEFER_PREV_HANDLER = prev_handler
@@ -1286,8 +1400,11 @@ class _WorkerSigintGuard:
                 _SIGINT_DEFER_PREV_HANDLER = None
                 self.active = False
                 self.protection_required = False
+                installed = self._installed_handler
+                self._installed_handler = None
                 try:
-                    signal.signal(signal.SIGINT, self.prev_handler)
+                    if installed is None or signal.getsignal(signal.SIGINT) is installed:
+                        signal.signal(signal.SIGINT, self.prev_handler)
                 except Exception:
                     pass
             finally:
@@ -1308,12 +1425,14 @@ class SigintCancellationBridge:
         self._stream = sys.stderr if stream is None else stream
         self._sub_id: int | None = None
         self._prev_handler: Any = None
+        self._installed_handler: Any = None
         self._delegated_to_outer = False
         self._arm_lock = threading.Lock()
         self._phase: Literal["arming", "armed", "exiting", "closed"] = "closed"
         self._armed = False
         self._pending_arming_wakeups = 0
         self._exit_pending_wakeups = 0
+        self._unacked_c_wakeups = 0
         self._exit_restore_handler_hits = 0
         self._reader_failed_reason: str | None = None
         self._in_exit = False
@@ -1395,8 +1514,16 @@ class SigintCancellationBridge:
             if self._phase == "armed" and self._armed:
                 self._deliver_reader_failure_abort(reason)
 
-    def _handle_sigint_wakeup(self) -> None:
+    def _handle_sigint_wakeup(self, *, source: Literal["c", "py"] = "c") -> None:
         with self._arm_lock:
+            if source == "py":
+                if self._unacked_c_wakeups > 0:
+                    self._unacked_c_wakeups -= 1
+                    return
+                if _SIGINT_WAKEUP_HUB._wakeup_state == "live":
+                    _SIGINT_WAKEUP_HUB._wakeup_fd_displaced = True
+            else:
+                self._unacked_c_wakeups += 1
             if self._phase == "arming":
                 self._pending_arming_wakeups += 1
                 return
@@ -1420,11 +1547,14 @@ class SigintCancellationBridge:
                 self._armed = False
                 self._pending_arming_wakeups = 0
                 self._exit_pending_wakeups = 0
+                self._unacked_c_wakeups = 0
             self._reader_failed_reason = None
             self._in_exit = True
             self._exit_defer_new = True
             prev_handler = self._prev_handler
             self._prev_handler = None
+            installed_handler = self._installed_handler
+            self._installed_handler = None
             diag_queue = self._diag_queue
             self._diag_queue = None
             listener_queue = self._listener_queue
@@ -1463,7 +1593,11 @@ class SigintCancellationBridge:
                     )
                     if restore_signal and target_restore is not None:
                         try:
-                            signal.signal(signal.SIGINT, target_restore)
+                            if (
+                                installed_handler is None
+                                or signal.getsignal(signal.SIGINT) is installed_handler
+                            ):
+                                signal.signal(signal.SIGINT, target_restore)
                         except Exception:
                             pass
                     self._in_exit = False
@@ -1508,6 +1642,7 @@ class SigintCancellationBridge:
                     exit_pending_wakeups = self._exit_pending_wakeups
                     self._exit_pending_wakeups = 0
                     self._pending_arming_wakeups = 0
+                    self._unacked_c_wakeups = 0
                 self._exit_defer_new = True
                 with _ACTIVE_BRIDGE_TOKENS_LOCK:
                     _ACTIVE_BRIDGE_TOKENS[:] = [
@@ -1535,7 +1670,13 @@ class SigintCancellationBridge:
                             pass
                 prev_handler = self._prev_handler
                 self._prev_handler = None
-                if restore_signal and prev_handler is not None:
+                installed_handler = self._installed_handler
+                self._installed_handler = None
+                handler_still_ours = (
+                    installed_handler is None
+                    or signal.getsignal(signal.SIGINT) is installed_handler
+                )
+                if restore_signal and prev_handler is not None and handler_still_ours:
                     try:
                         signal.signal(signal.SIGINT, prev_handler)
                     except Exception:
@@ -1554,6 +1695,7 @@ class SigintCancellationBridge:
         if (
             post_exit_sigint
             and prev_handler is not None
+            and handler_still_ours
             and not (
                 getattr(prev_handler, "_pyvar3_sigint_bridge", False)
                 and _SIGINT_WAKEUP_HUB.c_wakeup_live
@@ -1570,7 +1712,11 @@ class SigintCancellationBridge:
         if self._sub_id is not None or self._delegated_to_outer or self._token_registered:
             raise RuntimeError("SigintCancellationBridge instance is already active")
         if _is_token_covered_by_bridge(self._token):
-            if not _SIGINT_WAKEUP_HUB.c_wakeup_live:
+            cur_handler = signal.getsignal(signal.SIGINT)
+            if (
+                not _SIGINT_WAKEUP_HUB.c_wakeup_live
+                or not getattr(cur_handler, "_pyvar3_sigint_bridge", False)
+            ):
                 raise RuntimeError(
                     "Outer SigintCancellationBridge lacks healthy C-level SIGINT wakeup"
                 )
@@ -1584,6 +1730,7 @@ class SigintCancellationBridge:
                 self._armed = False
                 self._pending_arming_wakeups = 0
                 self._exit_pending_wakeups = 0
+                self._unacked_c_wakeups = 0
                 self._reader_failed_reason = None
             self._in_exit = False
             self._exit_defer_new = False
@@ -1625,14 +1772,19 @@ class SigintCancellationBridge:
                         self._sub_id = sid
 
                     def _bridge_wakeup_cb() -> None:
-                        self._handle_sigint_wakeup()
+                        self._handle_sigint_wakeup(source="c")
+
+                    def _bridge_py_wakeup_cb() -> None:
+                        self._handle_sigint_wakeup(source="py")
 
                     _bridge_wakeup_cb._pyvar3_on_reader_failure = self._handle_reader_failure  # type: ignore[attr-defined]
+                    _bridge_wakeup_cb._pyvar3_on_py_sigint = _bridge_py_wakeup_cb  # type: ignore[attr-defined]
 
                     _sub_id, fallback_writer = _SIGINT_WAKEUP_HUB.subscribe(
                         _bridge_wakeup_cb,
                         on_subscribed=_publish_bridge_sub_id,
                     )
+                    py_fallback_writer = _SIGINT_WAKEUP_HUB._py_fallback_writer
 
                     def _on_sigint(signum: int, frame: Any) -> None:
                         del signum, frame
@@ -1644,9 +1796,14 @@ class SigintCancellationBridge:
                                 self._exit_deferred_sigint = True
                             elif hub_state == "restoring":
                                 self._exit_restore_handler_hits += 1
+                            elif hub_state == "live":
+                                py_fallback_writer()
                             return
-                        if not enter_sigint.received and _SIGINT_WAKEUP_HUB._wakeup_state != "live":
-                            fallback_writer()
+                        if not enter_sigint.received:
+                            if _SIGINT_WAKEUP_HUB._wakeup_state == "live":
+                                py_fallback_writer()
+                            else:
+                                fallback_writer()
 
                     _on_sigint._pyvar3_sigint_bridge = True  # type: ignore[attr-defined]
                     if not enter_sigint.nested and enter_sigint.poll_received():
@@ -1657,6 +1814,7 @@ class SigintCancellationBridge:
                         with _ACTIVE_BRIDGE_TOKENS_LOCK:
                             _ACTIVE_BRIDGE_TOKENS.append((self, self._token))
                         signal.signal(signal.SIGINT, _on_sigint)
+                        self._installed_handler = _on_sigint
                         installed_bridge_handler = True
                         if not enter_sigint.nested and enter_sigint.poll_received():
                             self._cleanup_resources(
@@ -1891,33 +2049,53 @@ def _fsync_directory(directory: Path) -> None:
         os.close(fd)
 
 
-_PENDING_DIR_SYNCS_LOCK = threading.Lock()
-_PENDING_DIR_SYNCS: dict[str, Path] = {}
+_CONFIRMED_DURABLE_DIRS_LOCK = threading.Lock()
+_CONFIRMED_DURABLE_DIRS: set[tuple[str, int, int]] = set()
+_INACCESSIBLE_ANCESTOR_DIRS: set[tuple[str, int, int]] = set()
 
 
 def _dir_sync_key(directory: Path) -> str:
     return os.path.realpath(str(directory))
 
 
-def _mark_dir_sync_pending(directory: Path) -> None:
+def _dir_identity(directory: Path) -> tuple[str, int, int] | None:
     key = _dir_sync_key(directory)
-    with _PENDING_DIR_SYNCS_LOCK:
-        _PENDING_DIR_SYNCS.setdefault(key, Path(directory))
+    try:
+        st = os.stat(key)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (key, int(st.st_dev), int(st.st_ino))
 
 
-def _clear_dir_sync_pending(directory: Path) -> None:
+def _invalidate_dir_confirmed(directory: Path) -> None:
     key = _dir_sync_key(directory)
-    with _PENDING_DIR_SYNCS_LOCK:
-        _PENDING_DIR_SYNCS.pop(key, None)
+    with _CONFIRMED_DURABLE_DIRS_LOCK:
+        for entry in [e for e in _CONFIRMED_DURABLE_DIRS if e[0] == key]:
+            _CONFIRMED_DURABLE_DIRS.discard(entry)
 
 
-def _has_pending_ancestor_dir_sync(directory: Path) -> bool:
+def _mark_dir_confirmed(directory: Path) -> None:
+    ident = _dir_identity(directory)
+    if ident is None:
+        return
+    with _CONFIRMED_DURABLE_DIRS_LOCK:
+        _CONFIRMED_DURABLE_DIRS.add(ident)
+
+
+def _has_unconfirmed_ancestor_dir_sync(directory: Path) -> bool:
+    if os.name == "nt":
+        return False
     cur = Path(directory)
-    with _PENDING_DIR_SYNCS_LOCK:
-        if not _PENDING_DIR_SYNCS:
-            return False
+    if not cur.is_absolute():
+        cur = Path(os.path.abspath(str(cur)))
+    with _CONFIRMED_DURABLE_DIRS_LOCK:
+        confirmed = _CONFIRMED_DURABLE_DIRS
+        inaccessible = _INACCESSIBLE_ANCESTOR_DIRS
         while True:
-            if _dir_sync_key(cur) in _PENDING_DIR_SYNCS:
+            ident = _dir_identity(cur)
+            if ident is None or (ident not in confirmed and ident not in inaccessible):
                 return True
             parent = cur.parent
             if parent == cur:
@@ -1931,11 +2109,12 @@ def _mkdir_durable(
     exist_ok: bool = True,
     fsync_dir: Callable[[Path], None] | None = None,
 ) -> None:
-    """Create a directory and fsync every newly created or unconfirmed ancestor's parent."""
+    """Create a directory and fsync unconfirmed ancestor directories top-down."""
     sync = _fsync_directory if fsync_dir is None else fsync_dir
     target = Path(directory)
+    abs_target = target if target.is_absolute() else Path(os.path.abspath(str(target)))
     missing: list[Path] = []
-    cur = target
+    cur = abs_target
     while not cur.exists():
         missing.append(cur)
         parent = cur.parent
@@ -1949,16 +2128,24 @@ def _mkdir_durable(
             if created.exists():
                 parent = created.parent
                 if parent != created:
-                    _mark_dir_sync_pending(parent)
+                    _invalidate_dir_confirmed(parent)
         raise
 
+    required_parents: set[str] = set()
     for created in reversed(missing):
         parent = created.parent
         if parent != created:
-            _mark_dir_sync_pending(parent)
+            _invalidate_dir_confirmed(parent)
+            required_parents.add(_dir_sync_key(parent))
+
+    if os.name == "nt" and fsync_dir is None:
+        return
+
+    top_sync_dir = abs_target.parent if abs_target.parent != abs_target else abs_target
+    required_parents.add(_dir_sync_key(top_sync_dir))
 
     ancestors: list[Path] = []
-    cur = target
+    cur = top_sync_dir
     while True:
         ancestors.append(cur)
         parent = cur.parent
@@ -1966,17 +2153,33 @@ def _mkdir_durable(
             break
         cur = parent
 
-    synced_keys: set[str] = set()
+    seen_keys: set[str] = set()
     for anc in reversed(ancestors):
         key = _dir_sync_key(anc)
-        if key in synced_keys:
+        if key in seen_keys:
             continue
-        with _PENDING_DIR_SYNCS_LOCK:
-            is_pending = key in _PENDING_DIR_SYNCS
-        if is_pending:
+        seen_keys.add(key)
+        ident = _dir_identity(anc)
+        with _CONFIRMED_DURABLE_DIRS_LOCK:
+            already_confirmed = ident is not None and (
+                ident in _CONFIRMED_DURABLE_DIRS
+                or (key not in required_parents and ident in _INACCESSIBLE_ANCESTOR_DIRS)
+            )
+        if already_confirmed:
+            continue
+        try:
             sync(anc)
-            _clear_dir_sync_pending(anc)
-            synced_keys.add(key)
+        except OSError as exc:
+            if (
+                exc.errno in (errno.EACCES, errno.EPERM)
+                and key not in required_parents
+                and ident is not None
+            ):
+                with _CONFIRMED_DURABLE_DIRS_LOCK:
+                    _INACCESSIBLE_ANCESTOR_DIRS.add(ident)
+                continue
+            raise
+        _mark_dir_confirmed(anc)
 
 
 class SafetyLatch:
@@ -2360,9 +2563,9 @@ class SafetyLatch:
             tmp = None
             if state == SafetyState.ENERGIZED:
                 self._has_unconfirmed_energized_marker = True
-            _mark_dir_sync_pending(self._latch_file.parent)
+            _invalidate_dir_confirmed(self._latch_file.parent)
             _fsync_directory(self._latch_file.parent)
-            _clear_dir_sync_pending(self._latch_file.parent)
+            _mark_dir_confirmed(self._latch_file.parent)
             if state == SafetyState.ENERGIZED:
                 st = os.stat(self._latch_file)
                 self._energized_marker_durable = True
@@ -2422,9 +2625,9 @@ class SafetyLatch:
                 ) from exc
         for parent_dir in sorted(unlinked_parents):
             try:
-                _mark_dir_sync_pending(parent_dir)
+                _invalidate_dir_confirmed(parent_dir)
                 _fsync_directory(parent_dir)
-                _clear_dir_sync_pending(parent_dir)
+                _mark_dir_confirmed(parent_dir)
             except OSError as exc:
                 raise SafetyLatchError(
                     f"Failed syncing safety latch directory {parent_dir}: {exc}"
@@ -2487,7 +2690,7 @@ class SafetyLatch:
                 and not self._has_unconfirmed_energized_marker
             )
             if self._persist and self._latch_file is not None:
-                if _has_pending_ancestor_dir_sync(self._latch_file.parent):
+                if _has_unconfirmed_ancestor_dir_sync(self._latch_file.parent):
                     marker_durable_ok = False
                 try:
                     st = os.stat(self._latch_file)
@@ -2547,9 +2750,9 @@ class SafetyLatch:
                     ):
                         try:
                             self._latch_file.unlink()
-                            _mark_dir_sync_pending(self._latch_file.parent)
+                            _invalidate_dir_confirmed(self._latch_file.parent)
                             _fsync_directory(self._latch_file.parent)
-                            _clear_dir_sync_pending(self._latch_file.parent)
+                            _mark_dir_confirmed(self._latch_file.parent)
                         except FileNotFoundError:
                             pass
                         except OSError as exc:

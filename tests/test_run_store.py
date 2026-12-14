@@ -2747,24 +2747,24 @@ def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_pat
 
     tamper_forensic_dir = tmp_path / "r_forensic_tamper"
     shutil.copytree(store.run_dir, tamper_forensic_dir)
-    jlines = (tamper_forensic_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    jlines = (
+        (tamper_forensic_dir / "chunks.jsonl").read_bytes().decode("utf-8").splitlines()
+    )
     rec0_bad = json.loads(jlines[0])
     rec0_bad["forensic_only"] = True  # invalid while row_count == 2 & is_complete == True
-    (tamper_forensic_dir / "chunks.jsonl").write_text(
-        json.dumps(rec0_bad) + "\n" + jlines[1] + "\n",
-        encoding="utf-8",
+    (tamper_forensic_dir / "chunks.jsonl").write_bytes(
+        (json.dumps(rec0_bad) + "\n" + jlines[1] + "\n").encode("utf-8")
     )
     rec_for_bad = RunStore.recover(tamper_forensic_dir)
     assert rec_for_bad.is_clean is False
 
     tamper_type_dir = tmp_path / "r_forensic_type"
     shutil.copytree(store.run_dir, tamper_type_dir)
-    jlines2 = (tamper_type_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+    jlines2 = (tamper_type_dir / "chunks.jsonl").read_bytes().decode("utf-8").splitlines()
     rec1_bad = json.loads(jlines2[1])
     rec1_bad["forensic_only"] = "yes"
-    (tamper_type_dir / "chunks.jsonl").write_text(
-        jlines2[0] + "\n" + json.dumps(rec1_bad) + "\n",
-        encoding="utf-8",
+    (tamper_type_dir / "chunks.jsonl").write_bytes(
+        (jlines2[0] + "\n" + json.dumps(rec1_bad) + "\n").encode("utf-8")
     )
     assert RunStore.recover(tamper_type_dir).is_clean is False
 
@@ -2773,15 +2773,16 @@ def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_pat
     import hashlib
 
     def _rewrite_csv_and_hash(target_dir: Path, old: str, new: str) -> None:
-        raw_bytes = (target_dir / "data.csv").read_text(encoding="utf-8").replace(old, new)
-        (target_dir / "data.csv").write_text(raw_bytes, encoding="utf-8")
-        data_slice = "".join(raw_bytes.splitlines(keepends=True)[1:]).encode("utf-8")
-        jlines_cur = (target_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
+        raw_bytes = (target_dir / "data.csv").read_bytes().replace(
+            old.encode("utf-8"), new.encode("utf-8")
+        )
+        (target_dir / "data.csv").write_bytes(raw_bytes)
+        data_slice = b"".join(raw_bytes.splitlines(keepends=True)[1:])
+        jlines_cur = (target_dir / "chunks.jsonl").read_bytes().decode("utf-8").splitlines()
         r0 = json.loads(jlines_cur[0])
         r0["csv_sha256"] = hashlib.sha256(data_slice).hexdigest()
-        (target_dir / "chunks.jsonl").write_text(
-            json.dumps(r0) + "\n" + jlines_cur[1] + "\n",
-            encoding="utf-8",
+        (target_dir / "chunks.jsonl").write_bytes(
+            (json.dumps(r0) + "\n" + jlines_cur[1] + "\n").encode("utf-8")
         )
 
     ts_tamper_dir = tmp_path / "r_ts_tamper"

@@ -578,9 +578,9 @@ def _build_fallback_curves(
                 return {}
             try:
                 vals_raw = ax.get("values_v")
-                vals_tuple = (
-                    tuple(float(x) for x in vals_raw) if isinstance(vals_raw, list) else None
-                )
+                if vals_raw is not None and not isinstance(vals_raw, list):
+                    return {}
+                vals_tuple = tuple(vals_raw) if vals_raw is not None else None
                 vals = OuterVoltageAxis(
                     role=ax["role"],
                     values_v=vals_tuple,
@@ -840,11 +840,9 @@ def _validate_manifest_metadata(
                         continue
                     try:
                         vals_raw = ax.get("values_v")
-                        vals_tuple = (
-                            tuple(float(x) for x in vals_raw)
-                            if isinstance(vals_raw, list)
-                            else None
-                        )
+                        if vals_raw is not None and not isinstance(vals_raw, list):
+                            raise ValueError("values_v must be a list of numbers")
+                        vals_tuple = tuple(vals_raw) if vals_raw is not None else None
                         OuterVoltageAxis(
                             role=ax["role"],
                             values_v=vals_tuple,
@@ -1992,6 +1990,203 @@ def _csv_row_line(cols: Sequence[str]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+def _validate_committed_chunks_against_spec(
+    *,
+    committed_records: Sequence[dict[str, Any]],
+    spec: RecoverySpec,
+    valid_domain_cids: set[int] | None = None,
+    verified_raw_bytes_by_cid: dict[int, bytes] | None = None,
+    prefix_df: pd.DataFrame | None = None,
+    header_cols: Sequence[str] = (),
+    check_header_cols: bool = False,
+    check_csv_rows: bool = False,
+    check_coords: bool = True,
+    check_raw_name: bool = True,
+) -> list[str]:
+    """Validate committed chunks, CSV slices, and raw payloads against manifest RecoverySpec."""
+    errors: list[str] = []
+    inner_role, inner_grid, _, schema, fallback_curves = spec
+    if check_header_cols and committed_records:
+        cand_cols_list = _candidate_column_lists(committed_records[0], spec)
+        if cand_cols_list and list(header_cols) not in cand_cols_list:
+            errors.append("data.csv header columns disagree with manifest schema")
+
+    if check_csv_rows and schema.fmt_mode == 1 and schema.source_type == "V":
+        unres_reasons = check_source_grid_distinguishable(
+            inner_grid,
+            source_range_code=schema.source_range_code,
+            fmt=schema.fmt,
+            sweep_mode=schema.sweep_mode,
+            steps=schema.steps,
+            source_module_type=schema.source_module_type,
+        )
+        if unres_reasons:
+            errors.append(unres_reasons[0])
+
+    raw_map = verified_raw_bytes_by_cid or {}
+    row_offset = 0
+    for rec in committed_records:
+        cid = int(rec["chunk_id"])
+        rec_rows = int(rec.get("row_count", 0))
+        if valid_domain_cids is not None and cid not in valid_domain_cids:
+            row_offset += rec_rows
+            continue
+
+        if check_coords:
+            _, c_errs = _validate_and_resolve_chunk_coords(rec, fallback_curves)
+            errors.extend(c_errs)
+
+        if check_raw_name:
+            raw_rel = rec.get("raw_file")
+            if isinstance(raw_rel, str):
+                raw_rel_norm = raw_rel.replace("\\", "/")
+                raw_name_match = re.fullmatch(r"raw/chunk_(\d+)\.txt", raw_rel_norm)
+                if raw_name_match is not None and int(raw_name_match.group(1)) != cid:
+                    errors.append(
+                        f"Committed raw_file {raw_rel!r} does not match chunk_id {cid}"
+                    )
+
+        if rec.get("is_complete") is True:
+            exp_pts_rec = rec.get("expected_points")
+            if isinstance(exp_pts_rec, bool) or exp_pts_rec != schema.expected_points:
+                errors.append(
+                    f"Journal expected_points ({exp_pts_rec!r}) for chunk {cid} disagrees with "
+                    f"manifest schema ({schema.expected_points})"
+                )
+            if rec_rows != len(inner_grid):
+                errors.append(
+                    f"Complete chunk {cid} row_count ({rec_rows}) disagrees with manifest inner "
+                    f"grid length ({len(inner_grid)})"
+                )
+
+        if check_csv_rows and prefix_df is not None:
+            sub = (
+                prefix_df.iloc[row_offset : row_offset + rec_rows]
+                if rec_rows > 0
+                else prefix_df.iloc[0:0]
+            )
+            if rec_rows > 0:
+                if "chunk_id" not in sub.columns:
+                    errors.append(f"data.csv missing chunk_id column for chunk {cid}")
+                else:
+                    bad_ids = [
+                        val
+                        for val in sub["chunk_id"].tolist()
+                        if isinstance(val, bool) or val != cid
+                    ]
+                    if bad_ids:
+                        errors.append(
+                            f"CSV chunk_id mismatch for journal chunk {cid}: found {bad_ids!r}"
+                        )
+            if cid in fallback_curves and rec_rows > 0:
+                exp_outer, exp_const = fallback_curves[cid]
+                for role, exp_val in (
+                    list(exp_outer.items()) + list(exp_const.items())
+                ):
+                    col = f"set_{role}_V"
+                    if col in sub.columns:
+                        vals = sub[col].tolist()
+                        if any(
+                            isinstance(v, bool)
+                            or not isinstance(v, (int, float))
+                            or not math.isfinite(float(v))
+                            or not math.isclose(
+                                float(v),
+                                exp_val,
+                                rel_tol=1e-9,
+                                abs_tol=1e-12,
+                            )
+                            for v in vals
+                        ):
+                            errors.append(
+                                f"CSV {col} values for chunk {cid} disagree with compiled "
+                                f"manifest plan ({exp_val})"
+                            )
+                            break
+            if (
+                rec.get("is_complete") is True
+                and rec_rows == len(inner_grid)
+                and rec_rows > 0
+            ):
+                inner_set_col = f"set_{inner_role}_V"
+                if inner_set_col in sub.columns:
+                    vals = sub[inner_set_col].tolist()
+                    if any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float))
+                        or not math.isfinite(float(v))
+                        or not math.isclose(
+                            float(v),
+                            exp_v,
+                            rel_tol=1e-9,
+                            abs_tol=1e-12,
+                        )
+                        for v, exp_v in zip(vals, inner_grid)
+                    ):
+                        errors.append(
+                            f"CSV {inner_set_col} values for chunk {cid} "
+                            "disagree with compiled inner sweep grid"
+                        )
+                inner_rep_col = f"reported_{inner_role}_V"
+                if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
+                    vals = sub[inner_rep_col].tolist()
+                    sweep_peak_v = max(
+                        (abs(float(x)) for x in inner_grid),
+                        default=0.0,
+                    )
+                    rep_bad = any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float))
+                        or not math.isfinite(float(v))
+                        or not source_value_matches_expected_point(
+                            float(v),
+                            exp_v,
+                            source_range_code=schema.source_range_code,
+                            fmt=schema.fmt,
+                            explicit_tolerance=schema.source_value_tolerance,
+                            source_module_type=schema.source_module_type,
+                            sweep_peak_v=sweep_peak_v,
+                        )
+                        for v, exp_v in zip(vals, inner_grid)
+                    )
+                    if not rep_bad:
+                        for p_i in range(len(vals) - 1):
+                            if schema.sweep_mode.is_double and p_i == schema.steps - 1:
+                                continue
+                            d_exp = inner_grid[p_i + 1] - inner_grid[p_i]
+                            if abs(d_exp) <= 1e-12:
+                                continue
+                            d_act = float(vals[p_i + 1]) - float(vals[p_i])
+                            if (d_exp > 0.0 and not (d_act > 0.0)) or (
+                                d_exp < 0.0 and not (d_act < 0.0)
+                            ):
+                                rep_bad = True
+                                break
+                    if rep_bad:
+                        errors.append(
+                            f"CSV {inner_rep_col} values for chunk {cid} "
+                            "disagree with compiled inner sweep grid"
+                        )
+
+        if cid in raw_map:
+            raw_text = raw_map[cid].decode("utf-8", errors="replace")
+            raw_parsed = parse_sweep_response(raw_text, schema)
+            if rec.get("is_complete") is True and not raw_parsed.is_complete:
+                detail = raw_parsed.incomplete_reason or "; ".join(raw_parsed.anomalies)
+                errors.append(
+                    f"Verified raw chunk {cid} disagrees with manifest schema "
+                    f"(FMT {schema.fmt}): {detail}"
+                )
+            elif raw_text.strip() and raw_parsed.total_tokens_parsed == 0:
+                errors.append(
+                    f"Verified raw chunk {cid} yielded 0 tokens under manifest schema "
+                    f"(FMT {schema.fmt})"
+                )
+
+        row_offset += rec_rows
+    return errors
+
+
 def _parse_csv_chunk_slice(
     *,
     rec: dict[str, Any],
@@ -2265,7 +2460,7 @@ class RunStore:
         store._write_status(state="RUNNING", shutdown_report=None, error=None)
         return store
 
-    def _write_status(
+    def _build_status_payload(
         self,
         *,
         state: str,
@@ -2275,10 +2470,8 @@ class RunStore:
         completed_chunks: int | None = None,
         incomplete_chunks: int | None = None,
         last_chunk_id: Any = _UNSET,
-        on_replace_attempted: Callable[[], None] | None = None,
-        on_replaced: Callable[[], None] | None = None,
-    ) -> None:
-        payload = {
+    ) -> dict[str, Any]:
+        return {
             "run_id": self.run_dir.name,
             "state": state,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
@@ -2297,6 +2490,29 @@ class RunStore:
             "close_errors": list(close_errors),
             "shutdown_report": shutdown_report.to_dict() if shutdown_report else None,
         }
+
+    def _write_status(
+        self,
+        *,
+        state: str,
+        shutdown_report: ShutdownReport | None,
+        error: str | None,
+        close_errors: Sequence[str] = (),
+        completed_chunks: int | None = None,
+        incomplete_chunks: int | None = None,
+        last_chunk_id: Any = _UNSET,
+        on_replace_attempted: Callable[[], None] | None = None,
+        on_replaced: Callable[[], None] | None = None,
+    ) -> None:
+        payload = self._build_status_payload(
+            state=state,
+            shutdown_report=shutdown_report,
+            error=error,
+            close_errors=close_errors,
+            completed_chunks=completed_chunks,
+            incomplete_chunks=incomplete_chunks,
+            last_chunk_id=last_chunk_id,
+        )
         _atomic_write_text(
             self.status_path,
             json.dumps(payload, indent=2, ensure_ascii=False),
@@ -2308,8 +2524,22 @@ class RunStore:
         """Persist raw payload, CSV slice, JSONL record, and checkpoint atomically."""
         if self._finalized:
             raise StorageError(f"Cannot commit chunk {chunk.chunk_id}: RunStore already finalized")
+        if (
+            isinstance(chunk.chunk_id, bool)
+            or not isinstance(chunk.chunk_id, int)
+            or chunk.chunk_id < 0
+            or chunk.chunk_id >= self.expected_chunks
+        ):
+            raise StorageError(
+                f"Chunk chunk_id {chunk.chunk_id!r} out of expected range "
+                f"0..{self.expected_chunks - 1}"
+            )
         if chunk.chunk_id in self._committed_ids:
             raise StorageError(f"Duplicate chunk_id {chunk.chunk_id} rejected by RunStore")
+        if self._last_chunk_id is not None and chunk.chunk_id <= self._last_chunk_id:
+            raise StorageError(
+                f"Out-of-order chunk_id {chunk.chunk_id} after {self._last_chunk_id}"
+            )
 
         df = chunk.dataframe
         cols = list(df.columns)
@@ -2520,17 +2750,21 @@ class RunStore:
         self._finalized = False
         return "not_committed"
 
-    def _verify_completion_evidence(self, audit: _JournalAudit) -> None:
+    def _verify_completion_evidence(
+        self, audit: _JournalAudit
+    ) -> tuple[bytes | None, dict[int, bytes], bytes | None]:
         """Verify manifest, journal digests, and raw/CSV payloads match committed state."""
+        manifest_raw_bytes: bytes | None = None
         if self._manifest_sha256 is not None:
             if not self.manifest_path.is_file():
                 raise StorageError("Cannot finalize COMPLETED: manifest.json is missing")
             try:
-                actual_msha = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+                manifest_raw_bytes = self.manifest_path.read_bytes()
             except OSError as exc:
                 raise StorageError(
                     f"Cannot finalize COMPLETED: failed reading manifest.json: {exc}"
                 ) from exc
+            actual_msha = hashlib.sha256(manifest_raw_bytes).hexdigest()
             if actual_msha != self._manifest_sha256:
                 raise StorageError(
                     "Cannot finalize COMPLETED: manifest.json SHA-256 mismatch "
@@ -2538,6 +2772,8 @@ class RunStore:
                 )
 
         rdir_resolved = self.run_dir.resolve()
+        verified_raw_bytes_by_cid: dict[int, bytes] = {}
+        csv_raw_bytes: bytes | None = None
         if self._committed_records:
             if len(audit.records) != len(self._committed_records):
                 raise StorageError(
@@ -2559,7 +2795,8 @@ class RunStore:
                         raise StorageError(
                             f"Cannot finalize COMPLETED: missing raw chunk file {exp.raw_rel}"
                         )
-                    actual_raw_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                    raw_bytes = raw_file.read_bytes()
+                    actual_raw_sha = hashlib.sha256(raw_bytes).hexdigest()
                 except StorageError:
                     raise
                 except OSError as exc:
@@ -2570,9 +2807,11 @@ class RunStore:
                     raise StorageError(
                         f"Cannot finalize COMPLETED: raw SHA-256 mismatch for chunk {exp.chunk_id}"
                     )
+                verified_raw_bytes_by_cid[exp.chunk_id] = raw_bytes
 
             if not self.data_csv_path.is_file():
                 raise StorageError("Cannot finalize COMPLETED: data.csv is missing")
+            csv_parts: list[bytes] = []
             try:
                 with open(self.data_csv_path, "rb") as cf:
                     for exp in self._committed_records:
@@ -2588,6 +2827,7 @@ class RunStore:
                                 "Cannot finalize COMPLETED: data.csv SHA-256 mismatch at chunk "
                                 f"{exp.chunk_id}"
                             )
+                        csv_parts.append(chunk_bytes)
                     if cf.read(1):
                         raise StorageError(
                             "Cannot finalize COMPLETED: data.csv has unexpected trailing bytes"
@@ -2598,10 +2838,11 @@ class RunStore:
                 raise StorageError(
                     f"Cannot finalize COMPLETED: failed reading data.csv: {exc}"
                 ) from exc
-            return
+            csv_raw_bytes = b"".join(csv_parts)
+            return manifest_raw_bytes, verified_raw_bytes_by_cid, csv_raw_bytes
 
         if not audit.records:
-            return
+            return manifest_raw_bytes, verified_raw_bytes_by_cid, csv_raw_bytes
 
         total_expected_rows = 0
         for rec in audit.records:
@@ -2624,7 +2865,8 @@ class RunStore:
                     raise StorageError(
                         f"Cannot finalize COMPLETED: missing raw chunk file {raw_rel}"
                     )
-                actual_raw_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                raw_bytes = raw_file.read_bytes()
+                actual_raw_sha = hashlib.sha256(raw_bytes).hexdigest()
             except StorageError:
                 raise
             except OSError as exc:
@@ -2635,6 +2877,7 @@ class RunStore:
                 raise StorageError(
                     f"Cannot finalize COMPLETED: raw SHA-256 mismatch for chunk {cid}"
                 )
+            verified_raw_bytes_by_cid[cid] = raw_bytes
             total_expected_rows += int(rec.get("row_count", 0))
 
         if total_expected_rows > 0:
@@ -2663,6 +2906,147 @@ class RunStore:
                     raise StorageError(
                         f"Cannot finalize COMPLETED: data.csv SHA-256 mismatch at chunk {cid}"
                     )
+            csv_raw_bytes = csv_bytes
+        return manifest_raw_bytes, verified_raw_bytes_by_cid, csv_raw_bytes
+
+    def _verify_completed_semantics(
+        self,
+        *,
+        audit: _JournalAudit,
+        manifest_raw_bytes: bytes | None,
+        verified_raw_bytes_by_cid: dict[int, bytes],
+        csv_raw_bytes: bytes | None,
+        shutdown_report: ShutdownReport,
+        out_completed: int,
+        out_incomplete: int,
+        out_last_cid: int | None,
+        error: str | None,
+        close_errors: Sequence[str],
+    ) -> None:
+        """Enforce full recovery-equivalent semantic and shutdown checks before COMPLETED."""
+        actual_ids = [int(rec["chunk_id"]) for rec in audit.records]
+        expected_ids = list(range(self.expected_chunks))
+        if actual_ids != expected_ids:
+            raise StorageError(
+                "Cannot finalize COMPLETED: committed chunk_id sequence "
+                f"{actual_ids!r} disagrees with expected range 0..{self.expected_chunks - 1}"
+            )
+
+        if manifest_raw_bytes is None:
+            if not self.manifest_path.is_file():
+                raise StorageError("Cannot finalize COMPLETED: manifest.json is missing")
+            try:
+                manifest_raw_bytes = self.manifest_path.read_bytes()
+            except OSError as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed reading manifest.json: {exc}"
+                ) from exc
+        try:
+            manifest = json.loads(manifest_raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise StorageError(
+                f"Cannot finalize COMPLETED: corrupt manifest.json: {exc}"
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise StorageError(
+                "Cannot finalize COMPLETED: invalid manifest.json root type "
+                f"{type(manifest).__name__}"
+            )
+
+        spec: RecoverySpec | None = None
+        spec_error: str | None = None
+        try:
+            spec = _build_recovery_spec(manifest)
+        except Exception as exc:
+            spec_error = f"Cannot rebuild from raw chunks: invalid manifest metadata ({exc})"
+
+        try:
+            manifest_errors = _validate_manifest_metadata(manifest, spec, spec_error)
+        except Exception as exc:
+            manifest_errors = [f"Invalid manifest.json metadata ({exc})"]
+        if manifest_errors:
+            raise StorageError(
+                "Cannot finalize COMPLETED: " + "; ".join(manifest_errors)
+            )
+        assert spec is not None
+
+        total_expected_rows = sum(int(rec.get("row_count", 0)) for rec in audit.records)
+        prefix_df: pd.DataFrame | None = None
+        header_cols: list[str] = []
+        if total_expected_rows > 0:
+            if csv_raw_bytes is None:
+                if not self.data_csv_path.is_file():
+                    raise StorageError("Cannot finalize COMPLETED: data.csv is missing")
+                try:
+                    csv_raw_bytes = self.data_csv_path.read_bytes()
+                except OSError as exc:
+                    raise StorageError(
+                        f"Cannot finalize COMPLETED: failed reading data.csv: {exc}"
+                    ) from exc
+            raw_csv_records = _split_csv_record_bytes(csv_raw_bytes)
+            if len(raw_csv_records) != 1 + total_expected_rows:
+                raise StorageError(
+                    "Cannot finalize COMPLETED: data.csv record count "
+                    f"({max(0, len(raw_csv_records) - 1)}) != committed row total "
+                    f"({total_expected_rows})"
+                )
+            parsed_hdr, hdr_err = _safe_csv_parse_row(raw_csv_records[0])
+            if hdr_err is not None or parsed_hdr is None:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed parsing data.csv header: {hdr_err}"
+                )
+            header_cols = parsed_hdr
+            status_dtypes: dict[str, Any] = {
+                col: str for col in header_cols if col.startswith("status_")
+            }
+            prefix_text = b"".join(raw_csv_records[: 1 + total_expected_rows]).decode(
+                "utf-8", errors="replace"
+            )
+            try:
+                prefix_df = pd.read_csv(io.StringIO(prefix_text), dtype=status_dtypes)
+            except Exception as exc:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: failed parsing data.csv: {exc}"
+                ) from exc
+            if len(prefix_df) != total_expected_rows:
+                raise StorageError(
+                    "Cannot finalize COMPLETED: data.csv yielded "
+                    f"{len(prefix_df)}/{total_expected_rows} row(s)"
+                )
+
+        chunk_errors = _validate_committed_chunks_against_spec(
+            committed_records=audit.records,
+            spec=spec,
+            valid_domain_cids=set(expected_ids),
+            verified_raw_bytes_by_cid=verified_raw_bytes_by_cid,
+            prefix_df=prefix_df,
+            header_cols=header_cols,
+            check_header_cols=(prefix_df is not None),
+            check_csv_rows=(prefix_df is not None),
+            check_coords=True,
+            check_raw_name=True,
+        )
+        if chunk_errors:
+            raise StorageError(
+                "Cannot finalize COMPLETED: " + "; ".join(chunk_errors)
+            )
+
+        candidate_status = self._build_status_payload(
+            state="COMPLETED",
+            shutdown_report=shutdown_report,
+            error=error,
+            close_errors=close_errors,
+            completed_chunks=out_completed,
+            incomplete_chunks=out_incomplete,
+            last_chunk_id=out_last_cid,
+        )
+        status_errors = _validate_status_metadata(
+            manifest, candidate_status, audit.records, self.expected_chunks
+        )
+        if status_errors:
+            raise StorageError(
+                "Cannot finalize COMPLETED: " + "; ".join(status_errors)
+            )
 
     def finalize(
         self,
@@ -2685,6 +3069,9 @@ class RunStore:
             and not close_errors
         )
         audit = self._audit_journal()
+        manifest_raw_bytes: bytes | None = None
+        verified_raw_bytes_by_cid: dict[int, bytes] = {}
+        csv_raw_bytes: bytes | None = None
         if is_successful_completion:
             if audit.unreadable_error is not None:
                 raise StorageError(
@@ -2711,7 +3098,9 @@ class RunStore:
                     f"({self._completed_chunks} complete, {self._incomplete_chunks} incomplete, "
                     f"{len(self._committed_ids)} ids)"
                 )
-            self._verify_completion_evidence(audit)
+            manifest_raw_bytes, verified_raw_bytes_by_cid, csv_raw_bytes = (
+                self._verify_completion_evidence(audit)
+            )
             out_completed = audit.completed
             out_incomplete = audit.incomplete
             out_last_cid = audit.last_cid
@@ -2741,6 +3130,20 @@ class RunStore:
             final_state = "COMPLETED"
         else:
             final_state = requested_state
+
+        if final_state == "COMPLETED":
+            self._verify_completed_semantics(
+                audit=audit,
+                manifest_raw_bytes=manifest_raw_bytes,
+                verified_raw_bytes_by_cid=verified_raw_bytes_by_cid,
+                csv_raw_bytes=csv_raw_bytes,
+                shutdown_report=shutdown_report,
+                out_completed=out_completed,
+                out_incomplete=out_incomplete,
+                out_last_cid=out_last_cid,
+                error=error,
+                close_errors=close_errors,
+            )
 
         replace_attempted = False
 
@@ -3290,171 +3693,20 @@ class RunStore:
                             offset += rec_rows
                         if not id_mismatch:
                             if spec is not None:
-                                inner_role, inner_grid, _, schema, fallback_curves = spec
-                                if committed_records:
-                                    cand_cols_list = _candidate_column_lists(
-                                        committed_records[0], spec
+                                integrity_errors.extend(
+                                    _validate_committed_chunks_against_spec(
+                                        committed_records=committed_records,
+                                        spec=spec,
+                                        valid_domain_cids=valid_domain_cids,
+                                        verified_raw_bytes_by_cid=verified_raw_bytes_by_cid,
+                                        prefix_df=prefix_df,
+                                        header_cols=header_cols,
+                                        check_header_cols=True,
+                                        check_csv_rows=True,
+                                        check_coords=False,
+                                        check_raw_name=False,
                                     )
-                                    if cand_cols_list and header_cols not in cand_cols_list:
-                                        integrity_errors.append(
-                                            "data.csv header columns disagree with manifest schema"
-                                        )
-                                if schema.fmt_mode == 1 and schema.source_type == "V":
-                                    unres_reasons = check_source_grid_distinguishable(
-                                        inner_grid,
-                                        source_range_code=schema.source_range_code,
-                                        fmt=schema.fmt,
-                                        sweep_mode=schema.sweep_mode,
-                                        steps=schema.steps,
-                                        source_module_type=schema.source_module_type,
-                                    )
-                                    if unres_reasons:
-                                        integrity_errors.append(unres_reasons[0])
-                                row_offset = 0
-                                for rec in committed_records:
-                                    cid = int(rec["chunk_id"])
-                                    rec_rows = int(rec.get("row_count", 0))
-                                    sub = (
-                                        prefix_df.iloc[row_offset : row_offset + rec_rows]
-                                        if rec_rows > 0
-                                        else prefix_df.iloc[0:0]
-                                    )
-                                    if cid in fallback_curves and rec_rows > 0:
-                                        exp_outer, exp_const = fallback_curves[cid]
-                                        for role, exp_val in (
-                                            list(exp_outer.items()) + list(exp_const.items())
-                                        ):
-                                            col = f"set_{role}_V"
-                                            if col in sub.columns:
-                                                vals = sub[col].tolist()
-                                                if any(
-                                                    isinstance(v, bool)
-                                                    or not isinstance(v, (int, float))
-                                                    or not math.isfinite(float(v))
-                                                    or not math.isclose(
-                                                        float(v),
-                                                        exp_val,
-                                                        rel_tol=1e-9,
-                                                        abs_tol=1e-12,
-                                                    )
-                                                    for v in vals
-                                                ):
-                                                    integrity_errors.append(
-                                                        f"CSV {col} values for chunk {cid} "
-                                                        "disagree with compiled manifest plan "
-                                                        f"({exp_val})"
-                                                    )
-                                                    break
-                                    if rec.get("is_complete") is True:
-                                        exp_pts_rec = rec.get("expected_points")
-                                        if (
-                                            isinstance(exp_pts_rec, bool)
-                                            or exp_pts_rec != schema.expected_points
-                                        ):
-                                            integrity_errors.append(
-                                                f"Journal expected_points ({exp_pts_rec!r}) for "
-                                                f"chunk {cid} disagrees with manifest schema "
-                                                f"({schema.expected_points})"
-                                            )
-                                        if rec_rows != len(inner_grid):
-                                            integrity_errors.append(
-                                                f"Complete chunk {cid} row_count ({rec_rows}) "
-                                                f"disagrees with manifest inner grid length "
-                                                f"({len(inner_grid)})"
-                                            )
-                                    if (
-                                        rec.get("is_complete") is True
-                                        and rec_rows == len(inner_grid)
-                                        and rec_rows > 0
-                                    ):
-                                        inner_set_col = f"set_{inner_role}_V"
-                                        if inner_set_col in sub.columns:
-                                            vals = sub[inner_set_col].tolist()
-                                            if any(
-                                                isinstance(v, bool)
-                                                or not isinstance(v, (int, float))
-                                                or not math.isfinite(float(v))
-                                                or not math.isclose(
-                                                    float(v),
-                                                    exp_v,
-                                                    rel_tol=1e-9,
-                                                    abs_tol=1e-12,
-                                                )
-                                                for v, exp_v in zip(vals, inner_grid)
-                                            ):
-                                                integrity_errors.append(
-                                                    f"CSV {inner_set_col} values for chunk {cid} "
-                                                    "disagree with compiled inner sweep grid"
-                                                )
-                                        inner_rep_col = f"reported_{inner_role}_V"
-                                        if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
-                                            vals = sub[inner_rep_col].tolist()
-                                            sweep_peak_v = max(
-                                                (abs(float(x)) for x in inner_grid),
-                                                default=0.0,
-                                            )
-                                            rep_bad = any(
-                                                isinstance(v, bool)
-                                                or not isinstance(v, (int, float))
-                                                or not math.isfinite(float(v))
-                                                or not source_value_matches_expected_point(
-                                                    float(v),
-                                                    exp_v,
-                                                    source_range_code=schema.source_range_code,
-                                                    fmt=schema.fmt,
-                                                    explicit_tolerance=schema.source_value_tolerance,
-                                                    source_module_type=schema.source_module_type,
-                                                    sweep_peak_v=sweep_peak_v,
-                                                )
-                                                for v, exp_v in zip(vals, inner_grid)
-                                            )
-                                            if not rep_bad:
-                                                for p_i in range(len(vals) - 1):
-                                                    if (
-                                                        schema.sweep_mode.is_double
-                                                        and p_i == schema.steps - 1
-                                                    ):
-                                                        continue
-                                                    d_exp = inner_grid[p_i + 1] - inner_grid[p_i]
-                                                    if abs(d_exp) <= 1e-12:
-                                                        continue
-                                                    d_act = float(vals[p_i + 1]) - float(vals[p_i])
-                                                    if (d_exp > 0.0 and not (d_act > 0.0)) or (
-                                                        d_exp < 0.0 and not (d_act < 0.0)
-                                                    ):
-                                                        rep_bad = True
-                                                        break
-                                            if rep_bad:
-                                                integrity_errors.append(
-                                                    f"CSV {inner_rep_col} values for chunk {cid} "
-                                                    "disagree with compiled inner sweep grid"
-                                                )
-                                    if cid in verified_raw_bytes_by_cid:
-                                        raw_text = verified_raw_bytes_by_cid[cid].decode(
-                                            "utf-8", errors="replace"
-                                        )
-                                        raw_parsed = parse_sweep_response(raw_text, schema)
-                                        if (
-                                            rec.get("is_complete") is True
-                                            and not raw_parsed.is_complete
-                                        ):
-                                            detail = (
-                                                raw_parsed.incomplete_reason
-                                                or "; ".join(raw_parsed.anomalies)
-                                            )
-                                            integrity_errors.append(
-                                                f"Verified raw chunk {cid} disagrees with "
-                                                f"manifest schema (FMT {schema.fmt}): {detail}"
-                                            )
-                                        elif (
-                                            raw_text.strip()
-                                            and raw_parsed.total_tokens_parsed == 0
-                                        ):
-                                            integrity_errors.append(
-                                                f"Verified raw chunk {cid} yielded 0 tokens "
-                                                f"under manifest schema (FMT {schema.fmt})"
-                                            )
-                                    row_offset += rec_rows
+                                )
                             df = prefix_df
                             csv_prefix_ok = True
                     else:

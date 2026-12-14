@@ -30,7 +30,7 @@ from pyvar3.instruments.resource_id import (
     resolve_visa_identity,
     resource_digest,
 )
-from pyvar3.instruments.safety import default_state_root
+from pyvar3.instruments.safety import _mkdir_durable, default_state_root
 from pyvar3.sim.flex_emulator import create_sim_transport
 from pyvar3.sim.transport import VisaTransport
 
@@ -68,7 +68,7 @@ class CrossProcessResourceLock:
                 f"Process lock for {self.resource!r} is already held by this handle"
             )
         try:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_durable(self.lock_path.parent, exist_ok=True)
             fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         except OSError as exc:
             raise TransportError(

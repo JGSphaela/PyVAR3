@@ -98,6 +98,15 @@ _ACQUISITION_ALLOWED_KEYS = frozenset(
 )
 
 
+def _require_finite_number(value: Any, *, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return fval
+
+
 def _reject_unknown_keys(d: dict[str, Any], allowed: frozenset[str], ctx: str) -> None:
     if not isinstance(d, dict):
         raise PlanValidationError([f"{ctx} must be a JSON object, got {type(d).__name__}"])
@@ -225,21 +234,27 @@ class InnerSweepAxis:
 
     def grid(self) -> tuple[float, ...]:
         """Exact commanded voltage grid in sweep step order (full float64 precision)."""
-        if self.steps < 1:
-            raise ValueError(f"steps must be >= 1, got {self.steps}")
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise ValueError(f"steps must be >= 1, got {self.steps!r}")
+        start_v = _require_finite_number(self.start_v, label=f"Inner sweep {self.role!r} start_v")
+        stop_v = _require_finite_number(self.stop_v, label=f"Inner sweep {self.role!r} stop_v")
         if self.steps == 1:
-            forward = [float(self.start_v)]
+            forward = [start_v]
         elif self.mode.is_log:
-            s0 = math.log10(abs(self.start_v))
-            s1 = math.log10(abs(self.stop_v))
-            sign = 1.0 if self.start_v > 0 else -1.0
+            if start_v == 0.0 or stop_v == 0.0 or (start_v * stop_v) < 0.0:
+                raise ValueError(
+                    "Log sweep start_v and stop_v must be non-zero and have identical polarity"
+                )
+            s0 = math.log10(abs(start_v))
+            s1 = math.log10(abs(stop_v))
+            sign = 1.0 if start_v > 0 else -1.0
             forward = [
                 sign * (10.0 ** (s0 + (s1 - s0) * i / (self.steps - 1)))
                 for i in range(self.steps)
             ]
         else:
-            delta = (self.stop_v - self.start_v) / (self.steps - 1)
-            forward = [self.start_v + i * delta for i in range(self.steps)]
+            delta = (stop_v - start_v) / (self.steps - 1)
+            forward = [start_v + i * delta for i in range(self.steps)]
         if self.mode.is_double:
             return tuple(forward + list(reversed(forward)))
         return tuple(forward)
@@ -300,25 +315,37 @@ class OuterVoltageAxis:
                 raise ValueError(
                     f"Outer axis {self.role!r} cannot mix values_v with start_v/stop_v/steps"
                 )
-            if len(self.values_v) < 1:
+            if isinstance(self.values_v, (str, bytes)):
+                raise ValueError(
+                    f"Outer axis {self.role!r} values_v must be a sequence of finite numbers"
+                )
+            try:
+                raw_vals = tuple(self.values_v)
+            except TypeError as exc:
+                raise ValueError(
+                    f"Outer axis {self.role!r} values_v must be a sequence of finite numbers"
+                ) from exc
+            if len(raw_vals) < 1:
                 raise ValueError(f"Outer axis {self.role!r} values_v must be non-empty")
-            for v in self.values_v:
-                if not math.isfinite(v):
-                    raise ValueError(f"Outer axis {self.role!r} contains non-finite value {v!r}")
-            return tuple(float(v) for v in self.values_v)
+            return tuple(
+                _require_finite_number(
+                    v, label=f"Outer axis {self.role!r} values_v[{idx}]"
+                )
+                for idx, v in enumerate(raw_vals)
+            )
 
         if self.start_v is None or self.stop_v is None or self.steps is None:
             raise ValueError(
                 f"Outer axis {self.role!r} requires either values_v or (start_v, stop_v, steps)"
             )
-        if not math.isfinite(self.start_v) or not math.isfinite(self.stop_v):
-            raise ValueError(f"Outer axis {self.role!r} bounds must be finite")
-        if isinstance(self.steps, bool) or self.steps < 1:
-            raise ValueError(f"Outer axis {self.role!r} steps must be >= 1, got {self.steps}")
+        start_v = _require_finite_number(self.start_v, label=f"Outer axis {self.role!r} start_v")
+        stop_v = _require_finite_number(self.stop_v, label=f"Outer axis {self.role!r} stop_v")
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise ValueError(f"Outer axis {self.role!r} steps must be >= 1, got {self.steps!r}")
         if self.steps == 1:
-            return (float(self.start_v),)
-        delta = (self.stop_v - self.start_v) / (self.steps - 1)
-        return tuple(self.start_v + i * delta for i in range(self.steps))
+            return (start_v,)
+        delta = (stop_v - start_v) / (self.steps - 1)
+        return tuple(start_v + i * delta for i in range(self.steps))
 
     def to_dict(self) -> dict[str, Any]:
         return {

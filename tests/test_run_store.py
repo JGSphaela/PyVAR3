@@ -1810,6 +1810,8 @@ def test_double_interrupt_during_completed_commit_never_demotes_and_guards_repea
         confirmed_safe=True,
         reason="verified",
         steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
         err_response="0,0,0,0",
     )
     assert store_clean.finalize("COMPLETED", shutdown_report=ok_sd) == "COMPLETED"
@@ -2089,3 +2091,188 @@ def test_run_store_create_run_fsyncs_owning_parent_directories_on_posix(tmp_path
     monkeypatch.setattr(run_store_mod, "_fsync_directory", _fail_on_out_root)
     with pytest.raises(StorageError, match="Failed creating run directory"):
         RunStore.create_run(fail_out_root, compiled, inv, plan)
+
+
+def test_direct_sdk_finalize_completed_matches_recovery_semantics(tmp_path):
+    """Direct SDK commit_chunk/finalize enforces expected IDs, plan match, and LOP/WZ."""
+    import hashlib
+    from dataclasses import replace
+
+    from pyvar3.experiment.plan import OuterVoltageAxis
+
+    plan = ExperimentPlan(
+        name="sdk_finalize_semantics",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    captured: list[SweepChunk] = []
+    res_seed = SweepEngine(
+        E5270BBackend("MOCK::SDK_SEED", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "seed", on_chunk=captured.append)
+    assert res_seed.completed_chunks == 2 and len(captured) == 2
+
+    valid_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="verified",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+    )
+
+    # 1. Clean 2-curve control via direct SDK RunStore recovers all 10 rows cleanly.
+    store_ok = RunStore.create_run(tmp_path / "ctrl", compiled, inv, plan)
+    for ch in captured:
+        store_ok.commit_chunk(ch)
+    assert store_ok.finalize("COMPLETED", shutdown_report=valid_sd) == "COMPLETED"
+    rec_ok = RunStore.recover(store_ok.run_dir)
+    assert rec_ok.is_clean is True and len(rec_ok.dataframe) == 10
+
+    # 2. Direct commit_chunk rejects out-of-range chunk_id=2 or out-of-order chunk_id.
+    store_oor = RunStore.create_run(tmp_path / "oor", compiled, inv, plan)
+    bad_chunk2 = replace(captured[1], chunk_id=2)
+    with pytest.raises(StorageError, match="out of expected range"):
+        store_oor.commit_chunk(bad_chunk2)
+    store_oor.commit_chunk(captured[0])
+    with pytest.raises(StorageError, match="Duplicate chunk_id|Out-of-order"):
+        store_oor.commit_chunk(captured[0])
+
+    # 3. Direct SDK finalize rejects committed IDs [0, 2] even if file hashes match.
+    store_gap = RunStore.create_run(tmp_path / "gap", compiled, inv, plan)
+    store_gap.commit_chunk(captured[0])
+    store_gap.commit_chunk(captured[1])
+    gap_recs = [
+        json.loads(line.decode("utf-8"))
+        for line in store_gap.chunks_path.read_bytes().splitlines()
+        if line.strip()
+    ]
+    df1_mod = captured[1].dataframe.copy()
+    df1_mod["chunk_id"] = 2
+    csv0_bytes = (
+        captured[0].dataframe.to_csv(index=False, header=True, lineterminator="\n").encode("utf-8")
+    )
+    csv1_bytes = (
+        df1_mod.to_csv(index=False, header=False, lineterminator="\n").encode("utf-8")
+    )
+    (store_gap.raw_dir / "chunk_000002.txt").write_bytes(
+        (store_gap.raw_dir / "chunk_000001.txt").read_bytes()
+    )
+    (store_gap.raw_dir / "chunk_000001.txt").unlink()
+    gap_recs[1]["chunk_id"] = 2
+    gap_recs[1]["raw_file"] = "raw/chunk_000002.txt"
+    gap_recs[1]["csv_sha256"] = hashlib.sha256(csv1_bytes).hexdigest()
+    store_gap.data_csv_path.write_bytes(csv0_bytes + csv1_bytes)
+    store_gap.chunks_path.write_bytes(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in gap_recs).encode("utf-8")
+    )
+    store_gap._committed_ids = {0, 2}
+    store_gap._committed_records = []
+    with pytest.raises(StorageError, match="disagrees with expected range"):
+        store_gap.finalize("COMPLETED", shutdown_report=valid_sd)
+    assert json.loads(store_gap.status_path.read_text(encoding="utf-8"))["state"] != "COMPLETED"
+
+    # 4. Direct SDK finalize rejects plan/chunk coordinate mismatch.
+    store_coord = RunStore.create_run(tmp_path / "coord_bad", compiled, inv, plan)
+    bad_coord_ch1 = replace(captured[1], outer_coords={"Return": 0.9})
+    store_coord.commit_chunk(captured[0])
+    store_coord.commit_chunk(bad_coord_ch1)
+    with pytest.raises(StorageError, match="outer_coords"):
+        store_coord.finalize("COMPLETED", shutdown_report=valid_sd)
+    assert json.loads(store_coord.status_path.read_text(encoding="utf-8"))["state"] != "COMPLETED"
+
+    # 5. Direct SDK finalize rejects stub ShutdownReport missing LOP?/WZ? evidence.
+    store_stub = RunStore.create_run(tmp_path / "stub_sd", compiled, inv, plan)
+    store_stub.commit_chunk(captured[0])
+    store_stub.commit_chunk(captured[1])
+    stub_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="verified",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        err_response="0,0,0,0",
+    )
+    with pytest.raises(StorageError, match="lop_response"):
+        store_stub.finalize("COMPLETED", shutdown_report=stub_sd)
+    assert json.loads(store_stub.status_path.read_text(encoding="utf-8"))["state"] != "COMPLETED"
+
+
+def test_run_store_create_run_retry_syncs_unconfirmed_ancestors_after_eio(tmp_path, monkeypatch):
+    """Retrying RunStore.create_run after an ancestor sync EIO syncs skipped directories."""
+    import errno
+    import os
+
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.storage import run_store as run_store_mod
+
+    if os.name == "nt":
+        pytest.skip("Directory fsync test applies on POSIX hosts")
+
+    plan = ExperimentPlan(
+        name="retry_anc_create_run",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+
+    real_fsync_dir = run_store_mod._fsync_directory
+    fail_parent = tmp_path / "retry_parent"
+    fail_nested = fail_parent / "nested"
+    fail_out_root = fail_nested / "runs"
+    injected = {"done": False}
+    synced: list[Path] = []
+
+    def _fail_once(directory: Path) -> None:
+        if directory == fail_parent and not injected["done"]:
+            injected["done"] = True
+            raise OSError(errno.EIO, "injected one-shot ancestor fsync failure")
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(run_store_mod, "_fsync_directory", _fail_once)
+    with pytest.raises(StorageError, match="Failed creating run output root"):
+        RunStore.create_run(fail_out_root, compiled, inv, plan)
+    assert injected["done"] is True
+
+    def _spy_retry(directory: Path) -> None:
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    synced.clear()
+    monkeypatch.setattr(run_store_mod, "_fsync_directory", _spy_retry)
+    store = RunStore.create_run(fail_out_root, compiled, inv, plan)
+    assert fail_parent in synced
+    assert fail_nested in synced
+    assert fail_out_root in synced
+    assert store.run_dir in synced

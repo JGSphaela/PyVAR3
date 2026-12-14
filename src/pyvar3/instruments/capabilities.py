@@ -558,6 +558,81 @@ def validate_slot_footprints(
                 )
 
 
+def validate_slot_capability(
+    cap: SMUSlotCapability,
+    *,
+    slot_label: str | None = None,
+) -> SMUSlotCapability:
+    """Validate an SMUSlotCapability against canonical hardware limits and ASU rules."""
+    label = slot_label or f"Slot {getattr(cap, 'slot', '?')}"
+    if not isinstance(cap, SMUSlotCapability):
+        raise ValueError(f"{label} must be SMUSlotCapability, got {type(cap).__name__}")
+    if not isinstance(cap.module_type, SMUModuleType) or cap.module_type == SMUModuleType.UNKNOWN:
+        raise ValueError(f"{label} has unsupported or unknown module_type {cap.module_type!r}")
+    _strict_bool(cap.has_verified_asu, field_name=f"{label}.has_verified_asu")
+    _strict_bool(cap.supports_hsadc, field_name=f"{label}.supports_hsadc")
+    _strict_bool(cap.supports_hradc, field_name=f"{label}.supports_hradc")
+    if cap.has_verified_asu and cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
+        raise ValueError(
+            f"ASU cannot be attached to {cap.module_type.value} in slot {cap.slot}"
+        )
+    canon = build_slot_capability(
+        cap.slot,
+        cap.module_type,
+        revision=cap.revision,
+        has_verified_asu=cap.has_verified_asu,
+    )
+    if (
+        isinstance(cap.max_voltage_v, bool)
+        or not isinstance(cap.max_voltage_v, (int, float))
+        or not math.isfinite(float(cap.max_voltage_v))
+        or float(cap.max_voltage_v) <= 0.0
+        or float(cap.max_voltage_v) > canon.max_voltage_v
+    ):
+        raise ValueError(
+            f"{label} ({cap.module_type.value}) max_voltage_v={cap.max_voltage_v!r} "
+            f"exceeds canonical limit {canon.max_voltage_v} V"
+        )
+    if (
+        isinstance(cap.max_power_w, bool)
+        or not isinstance(cap.max_power_w, (int, float))
+        or not math.isfinite(float(cap.max_power_w))
+        or float(cap.max_power_w) <= 0.0
+        or float(cap.max_power_w) > canon.max_power_w
+    ):
+        raise ValueError(
+            f"{label} ({cap.module_type.value}) max_power_w={cap.max_power_w!r} "
+            f"exceeds canonical limit {canon.max_power_w} W"
+        )
+    if cap.supports_hsadc and not canon.supports_hsadc:
+        raise ValueError(
+            f"{label} ({cap.module_type.value}) advertises unsupported HSADC capability"
+        )
+    if cap.supports_hradc and not canon.supports_hradc:
+        raise ValueError(
+            f"{label} ({cap.module_type.value}) advertises unsupported HRADC capability"
+        )
+    for attr in (
+        "valid_v_source_ranges",
+        "valid_v_meas_ranges",
+        "valid_i_source_ranges",
+        "valid_i_meas_ranges",
+    ):
+        raw_rngs = getattr(cap, attr)
+        canon_rngs = getattr(canon, attr)
+        if not isinstance(raw_rngs, (set, frozenset)) or any(
+            isinstance(code, bool) or not isinstance(code, int) for code in raw_rngs
+        ):
+            raise ValueError(f"{label} {attr} must contain only integer range codes")
+        extra = sorted(raw_rngs - canon_rngs)
+        if extra:
+            raise ValueError(
+                f"{label} ({cap.module_type.value}, has_verified_asu={cap.has_verified_asu}) "
+                f"{attr} contains unsupported range code(s) {extra}"
+            )
+    return canon
+
+
 def validate_manual_slots(
     manual_slots: dict[int, SMUSlotCapability],
     *,
@@ -587,7 +662,7 @@ def validate_manual_slots(
             raise ValueError(
                 f"Manual slot {slot_num} must be SMUSlotCapability, got {type(cap).__name__}"
             )
-        if cap.slot != slot_num:
+        if isinstance(cap.slot, bool) or cap.slot != slot_num:
             raise ValueError(
                 f"Manual slot key {slot_num} does not match capability slot {cap.slot}"
             )
@@ -596,7 +671,8 @@ def validate_manual_slots(
                 f"Module {cap.module_type.value} in slot {slot_num} is incompatible with "
                 f"{family.value} mainframe"
             )
-        resolved_manual[slot_num] = cap
+        canon = validate_slot_capability(cap, slot_label=f"Manual slot {slot_num}")
+        resolved_manual[slot_num] = canon
 
     for slot_num in sorted(asu_slots):
         cap = resolved_manual.get(slot_num)
@@ -805,11 +881,7 @@ def validate_inventory_slots(inventory: MainframeInventory) -> None:
                 f"Inventory module {cap.module_type.value} in slot {slot_key} is incompatible "
                 f"with {inventory.family.value}"
             )
-        _strict_bool(cap.has_verified_asu, field_name=f"slots[{slot_key}].has_verified_asu")
-        if cap.has_verified_asu and cap.module_type not in ASU_ELIGIBLE_MODULE_TYPES:
-            raise ValueError(
-                f"ASU cannot be attached to {cap.module_type.value} in slot {slot_key}"
-            )
+        validate_slot_capability(cap, slot_label=f"Inventory slot {slot_key}")
     validate_slot_footprints(inventory.slots, family=inventory.family, max_slots=max_slots)
 
 

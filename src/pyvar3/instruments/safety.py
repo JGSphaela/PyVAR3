@@ -355,6 +355,41 @@ class _SigintWakeupHub:
         self._w_sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._fallback_writer: Callable[[], None] = lambda: None
+        self._log_queue: queue.SimpleQueue[tuple[int, str, tuple[Any, ...], Any]] = (
+            queue.SimpleQueue()
+        )
+        self._log_lock = threading.Lock()
+        self._log_thread: threading.Thread | None = None
+
+    def _log_worker_loop(
+        self,
+        log_q: queue.SimpleQueue[tuple[int, str, tuple[Any, ...], Any]],
+    ) -> None:
+        while True:
+            level, msg, args, exc_info = log_q.get()
+            try:
+                logger.log(level, msg, *args, exc_info=exc_info)
+            except Exception:
+                pass
+
+    def _enqueue_log(
+        self,
+        level: int,
+        msg: str,
+        *args: Any,
+        exc_info: Any = None,
+    ) -> None:
+        self._log_queue.put_nowait((level, msg, args, exc_info))
+        with self._log_lock:
+            if self._log_thread is None or not self._log_thread.is_alive():
+                th = threading.Thread(
+                    target=self._log_worker_loop,
+                    args=(self._log_queue,),
+                    name="pyvar3-sigint-hub-log",
+                    daemon=True,
+                )
+                th.start()
+                self._log_thread = th
 
     @property
     def _c_wakeup_live(self) -> bool:
@@ -467,20 +502,29 @@ class _SigintWakeupHub:
                         with self._sub_lock:
                             self._sigint_wakeup_count += 1
                             callbacks = tuple(cb for _sid, cb in reversed(self._subscribers))
+                        cb_errors: list[tuple[Any, Any, Any]] = []
                         for cb in callbacks:
                             try:
                                 cb()
                             except Exception:
-                                logger.exception("SIGINT wakeup subscriber callback failed")
+                                cb_errors.append(sys.exc_info())
+                        for err_info in cb_errors:
+                            self._enqueue_log(
+                                logging.ERROR,
+                                "SIGINT wakeup subscriber callback failed",
+                                exc_info=err_info,
+                            )
         except BaseException as exc:
             fail_reason = f"SIGINT wakeup reader exited unexpectedly: {exc}"
             return
         finally:
             failure_callbacks: tuple[Callable[[str], None], ...] = ()
+            unexpected_exit = False
             with self._sub_lock:
                 while self._flush_waiters:
                     self._flush_waiters.popleft().set()
                 if not clean_stop and not self._stopping:
+                    unexpected_exit = True
                     self._watcher_failed = True
                     if self._wakeup_state == "live":
                         self._wakeup_state = "inactive"
@@ -489,14 +533,28 @@ class _SigintWakeupHub:
                         for _sid, cb in reversed(self._subscribers)
                         if callable(fail_cb := getattr(cb, "_pyvar3_on_reader_failure", None))
                     )
-            if failure_callbacks:
-                reason = fail_reason or "SIGINT wakeup reader exited unexpectedly"
-                logger.error("%s; aborting active protected runs", reason)
-                for fail_cb in failure_callbacks:
-                    try:
-                        fail_cb(reason)
-                    except Exception:
-                        logger.exception("SIGINT wakeup reader failure callback failed")
+            reason = fail_reason or "SIGINT wakeup reader exited unexpectedly"
+            fail_errors: list[tuple[Any, Any, Any]] = []
+            for fail_cb in failure_callbacks:
+                try:
+                    fail_cb(reason)
+                except Exception:
+                    fail_errors.append(sys.exc_info())
+            if unexpected_exit:
+                if failure_callbacks:
+                    self._enqueue_log(
+                        logging.ERROR,
+                        "%s; aborting active protected runs",
+                        reason,
+                    )
+                else:
+                    self._enqueue_log(logging.ERROR, "%s", reason)
+            for err_info in fail_errors:
+                self._enqueue_log(
+                    logging.ERROR,
+                    "SIGINT wakeup reader failure callback failed",
+                    exc_info=err_info,
+                )
 
     def _flush_watcher_locked(self, *, timeout: float = 2.0) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -939,7 +997,11 @@ class _WorkerSigintGuard:
             try:
                 self._on_abort("SIGINT")
             except Exception:
-                logger.exception("Worker SIGINT abort dispatch failed")
+                _SIGINT_WAKEUP_HUB._enqueue_log(
+                    logging.ERROR,
+                    "Worker SIGINT abort dispatch failed",
+                    exc_info=sys.exc_info(),
+                )
 
     def _on_wakeup_reader_failure(self, reason: str) -> None:
         self._reader_failed_reason = reason
@@ -950,7 +1012,11 @@ class _WorkerSigintGuard:
             try:
                 self._on_abort(reason)
             except Exception:
-                logger.exception("Worker SIGINT reader failure abort dispatch failed")
+                _SIGINT_WAKEUP_HUB._enqueue_log(
+                    logging.ERROR,
+                    "Worker SIGINT reader failure abort dispatch failed",
+                    exc_info=sys.exc_info(),
+                )
 
     def replay_deferred(self) -> None:
         """Replay captured SIGINT after prev_handler is restored outside the worker scope."""
@@ -1600,11 +1666,6 @@ class SigintCancellationBridge:
                             )
                             replay_sigint = enter_sigint
                         else:
-                            if enter_sigint.active and not enter_sigint.nested:
-                                _SIGINT_DEFER_DEPTH = 0
-                                _SIGINT_DEFER_PREV_HANDLER = None
-                                _SIGINT_DEFER_RECEIVED = False
-                                enter_sigint.ownership_transferred = True
                             with self._arm_lock:
                                 if (
                                     self._reader_failed_reason is not None
@@ -1620,6 +1681,11 @@ class SigintCancellationBridge:
                                 self._pending_arming_wakeups = 0
                                 for _ in range(pending):
                                     self._deliver_token_wakeup()
+                            if enter_sigint.active and not enter_sigint.nested:
+                                _SIGINT_DEFER_DEPTH = 0
+                                _SIGINT_DEFER_PREV_HANDLER = None
+                                _SIGINT_DEFER_RECEIVED = False
+                                enter_sigint.ownership_transferred = True
                             return self
                 except BaseException:
                     self._cleanup_resources(
@@ -1627,7 +1693,11 @@ class SigintCancellationBridge:
                         restore_signal=installed_bridge_handler,
                         restore_handler_override=(
                             defer_handler_during_entry
-                            if (enter_sigint.active and not enter_sigint.nested)
+                            if (
+                                enter_sigint.active
+                                and not enter_sigint.nested
+                                and not enter_sigint.ownership_transferred
+                            )
                             else None
                         ),
                     )
@@ -1821,13 +1891,47 @@ def _fsync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+_PENDING_DIR_SYNCS_LOCK = threading.Lock()
+_PENDING_DIR_SYNCS: dict[str, Path] = {}
+
+
+def _dir_sync_key(directory: Path) -> str:
+    return os.path.realpath(str(directory))
+
+
+def _mark_dir_sync_pending(directory: Path) -> None:
+    key = _dir_sync_key(directory)
+    with _PENDING_DIR_SYNCS_LOCK:
+        _PENDING_DIR_SYNCS.setdefault(key, Path(directory))
+
+
+def _clear_dir_sync_pending(directory: Path) -> None:
+    key = _dir_sync_key(directory)
+    with _PENDING_DIR_SYNCS_LOCK:
+        _PENDING_DIR_SYNCS.pop(key, None)
+
+
+def _has_pending_ancestor_dir_sync(directory: Path) -> bool:
+    cur = Path(directory)
+    with _PENDING_DIR_SYNCS_LOCK:
+        if not _PENDING_DIR_SYNCS:
+            return False
+        while True:
+            if _dir_sync_key(cur) in _PENDING_DIR_SYNCS:
+                return True
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+
+
 def _mkdir_durable(
     directory: Path,
     *,
     exist_ok: bool = True,
     fsync_dir: Callable[[Path], None] | None = None,
 ) -> None:
-    """Create a directory (and missing parents) and fsync each created directory's parent."""
+    """Create a directory and fsync every newly created or unconfirmed ancestor's parent."""
     sync = _fsync_directory if fsync_dir is None else fsync_dir
     target = Path(directory)
     missing: list[Path] = []
@@ -1838,13 +1942,41 @@ def _mkdir_durable(
         if parent == cur:
             break
         cur = parent
-    target.mkdir(parents=True, exist_ok=exist_ok)
-    synced: set[Path] = set()
+    try:
+        target.mkdir(parents=True, exist_ok=exist_ok)
+    except BaseException:
+        for created in reversed(missing):
+            if created.exists():
+                parent = created.parent
+                if parent != created:
+                    _mark_dir_sync_pending(parent)
+        raise
+
     for created in reversed(missing):
         parent = created.parent
-        if parent != created and parent not in synced:
-            sync(parent)
-            synced.add(parent)
+        if parent != created:
+            _mark_dir_sync_pending(parent)
+
+    ancestors: list[Path] = []
+    cur = target
+    while True:
+        ancestors.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+    synced_keys: set[str] = set()
+    for anc in reversed(ancestors):
+        key = _dir_sync_key(anc)
+        if key in synced_keys:
+            continue
+        with _PENDING_DIR_SYNCS_LOCK:
+            is_pending = key in _PENDING_DIR_SYNCS
+        if is_pending:
+            sync(anc)
+            _clear_dir_sync_pending(anc)
+            synced_keys.add(key)
 
 
 class SafetyLatch:
@@ -1888,6 +2020,9 @@ class SafetyLatch:
         self._last_report: ShutdownReport | None = None
         self._fault_reason: str | None = None
         self._unpersisted_fault_reason: str | None = None
+        self._energized_marker_durable = False
+        self._energized_marker_stat: tuple[int, int] | None = None
+        self._has_unconfirmed_energized_marker = False
         self._audit_log: list[str] = []
         self._sync_from_disk_locked()
 
@@ -1948,7 +2083,12 @@ class SafetyLatch:
             self._normalized_resource = canon
             self._aliases = frozenset(filtered)
             if self._persist and self._latch_root is not None:
-                self._latch_file = self._latch_root / f"{resource_digest(canon)}.json"
+                new_latch_file = self._latch_root / f"{resource_digest(canon)}.json"
+                if new_latch_file != self._latch_file:
+                    self._energized_marker_durable = False
+                    self._energized_marker_stat = None
+                    self._has_unconfirmed_energized_marker = False
+                self._latch_file = new_latch_file
             self._sync_from_disk_locked()
 
     def _matches_for_blocking_locked(
@@ -2094,6 +2234,9 @@ class SafetyLatch:
             )
             return
         if not markers:
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+            self._has_unconfirmed_energized_marker = False
             if self._unpersisted_fault_reason is not None:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = self._unpersisted_fault_reason
@@ -2174,13 +2317,26 @@ class SafetyLatch:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = self._unpersisted_fault_reason
                 return
-            self._state = SafetyState.ENERGIZED
-            self._fault_reason = None
+            if self._energized_marker_durable:
+                self._state = SafetyState.ENERGIZED
+                self._fault_reason = None
+            else:
+                self._has_unconfirmed_energized_marker = True
+                if self._state == SafetyState.ENERGIZED:
+                    self._state = SafetyState.SAFE
+                self._fault_reason = None
 
     def _persist_state_locked(self, state: SafetyState, reason: str | None) -> None:
         if not self._persist or self._latch_file is None:
             return
         tmp: Path | None = None
+        if state == SafetyState.ENERGIZED:
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+        else:
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+            self._has_unconfirmed_energized_marker = False
         try:
             _mkdir_durable(self._latch_file.parent, exist_ok=True)
             payload = {
@@ -2201,8 +2357,17 @@ class SafetyLatch:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self._latch_file)
-            _fsync_directory(self._latch_file.parent)
             tmp = None
+            if state == SafetyState.ENERGIZED:
+                self._has_unconfirmed_energized_marker = True
+            _mark_dir_sync_pending(self._latch_file.parent)
+            _fsync_directory(self._latch_file.parent)
+            _clear_dir_sync_pending(self._latch_file.parent)
+            if state == SafetyState.ENERGIZED:
+                st = os.stat(self._latch_file)
+                self._energized_marker_durable = True
+                self._energized_marker_stat = (st.st_dev, st.st_ino)
+                self._has_unconfirmed_energized_marker = False
         except OSError as exc:
             if tmp is not None:
                 try:
@@ -2257,11 +2422,17 @@ class SafetyLatch:
                 ) from exc
         for parent_dir in sorted(unlinked_parents):
             try:
+                _mark_dir_sync_pending(parent_dir)
                 _fsync_directory(parent_dir)
+                _clear_dir_sync_pending(parent_dir)
             except OSError as exc:
                 raise SafetyLatchError(
                     f"Failed syncing safety latch directory {parent_dir}: {exc}"
                 ) from exc
+        if not preserved:
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+            self._has_unconfirmed_energized_marker = False
         return preserved
 
     def snapshot(self) -> SafetyLatchSnapshot:
@@ -2311,20 +2482,33 @@ class SafetyLatch:
                     f"Cannot energize {self.resource!r} while latched in UNKNOWN_OUTPUT_STATE"
                 )
             marker_missing = False
+            marker_durable_ok = (
+                self._energized_marker_durable
+                and not self._has_unconfirmed_energized_marker
+            )
             if self._persist and self._latch_file is not None:
+                if _has_pending_ancestor_dir_sync(self._latch_file.parent):
+                    marker_durable_ok = False
                 try:
                     st = os.stat(self._latch_file)
                     if not stat.S_ISREG(st.st_mode):
                         raise SafetyLatchError(
                             f"Safety latch path {self._latch_file} is not a regular file"
                         )
+                    if (st.st_dev, st.st_ino) != self._energized_marker_stat:
+                        marker_durable_ok = False
                 except FileNotFoundError:
                     marker_missing = True
+                    marker_durable_ok = False
                 except OSError as exc:
                     raise SafetyLatchError(
                         f"Failed inspecting safety marker {self._latch_file}: {exc}"
                     ) from exc
-            needs_write = self._state != SafetyState.ENERGIZED or marker_missing
+            needs_write = (
+                self._state != SafetyState.ENERGIZED
+                or marker_missing
+                or not marker_durable_ok
+            )
             if needs_write:
                 self._persist_state_locked(
                     SafetyState.ENERGIZED,
@@ -2335,7 +2519,10 @@ class SafetyLatch:
     def clear_provisional_marker(self) -> None:
         """Remove a provisional current-owner ENERGIZED marker without altering last_report."""
         with self._lock:
-            if self._state != SafetyState.ENERGIZED:
+            if (
+                self._state != SafetyState.ENERGIZED
+                and not self._has_unconfirmed_energized_marker
+            ):
                 return
             if self._persist and self._latch_file is not None:
                 raw_text: str | None = None
@@ -2360,7 +2547,9 @@ class SafetyLatch:
                     ):
                         try:
                             self._latch_file.unlink()
+                            _mark_dir_sync_pending(self._latch_file.parent)
                             _fsync_directory(self._latch_file.parent)
+                            _clear_dir_sync_pending(self._latch_file.parent)
                         except FileNotFoundError:
                             pass
                         except OSError as exc:
@@ -2368,6 +2557,9 @@ class SafetyLatch:
                                 f"Failed clearing provisional safety marker "
                                 f"{self._latch_file}: {exc}"
                             ) from exc
+            self._energized_marker_durable = False
+            self._energized_marker_stat = None
+            self._has_unconfirmed_energized_marker = False
             self._state = SafetyState.SAFE
             self._fault_reason = None
             self._sync_from_disk_locked()

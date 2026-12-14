@@ -337,3 +337,95 @@ def test_inventory_rejects_duplicate_aliases_inner_slot_mismatch_and_invalid_asu
     with pytest.raises(ValueError, match="does not match capability slot"):
         SweepEngine(backend).run(plan_1pa, tmp_path / "bad_inv_run", inventory=forged_inv)
     assert discover_called["flag"] is False
+
+
+def test_manual_fallback_and_direct_inventory_reject_unverified_asu_with_stale_ranges(tmp_path):
+    """Inconsistent has_verified_asu=False with ASU ranges fails before enabling outputs."""
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import InstrumentTimeoutError, PlanValidationError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    stale_cap4 = replace(
+        build_slot_capability(4, SMUModuleType.E5287A, revision="0", has_verified_asu=True),
+        has_verified_asu=False,
+    )
+    stale_slots = {
+        4: stale_cap4,
+        5: build_slot_capability(5, SMUModuleType.E5287A, revision="0", has_verified_asu=False),
+    }
+    stale_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Agilent Technologies,E5270B,0,B.01.00",
+        raw_unt="",
+        slots=stale_slots,
+        verified_via_discovery=False,
+    )
+    plan_1pa = ExperimentPlan(
+        name="stale_asu_1pa",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True, current_range_code=-8),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=1e-6
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-3),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 1e-3, "Return": 1e-3},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 1. Direct PlanCompiler refuses inconsistent SDK capability struct.
+    with pytest.raises(PlanValidationError, match="unsupported range code"):
+        PlanCompiler.compile(plan_1pa, stale_inv)
+
+    # 2. Simulated UNT? timeout falling back to stale manual_slots refuses before CN/RI/WV/XE.
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    orig_query = tr.query
+
+    def _timeout_unt(cmd: str) -> str:
+        if cmd.strip().upper().startswith("UNT?"):
+            raise InstrumentTimeoutError("Simulated UNT? timeout")
+        return orig_query(cmd)
+
+    tr.query = _timeout_unt  # type: ignore[method-assign]
+    backend = E5270BBackend("MOCK::STALE_MANUAL", transport_factory=lambda _r, _t: tr)
+    with pytest.raises(ValueError, match="unsupported range code"):
+        SweepEngine(backend).run(plan_1pa, tmp_path / "manual_run", manual_slots=stale_slots)
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
+        for op, cmd in tr.history
+    )
+
+    # 3. Direct inconsistent MainframeInventory passed to SweepEngine.run also fails upfront.
+    tr2 = MockVisaTransport(emu)
+    backend2 = E5270BBackend("MOCK::STALE_INV", transport_factory=lambda _r, _t: tr2)
+    with pytest.raises(ValueError, match="unsupported range code"):
+        SweepEngine(backend2).run(plan_1pa, tmp_path / "inv_run", inventory=stale_inv)
+    assert not any(
+        op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
+        for op, cmd in tr2.history
+    )

@@ -26,6 +26,7 @@ from pyvar3.instruments.capabilities import (
     SMUSlotCapability,
     expected_slots_for_mainframe,
     max_sweep_steps_for_family,
+    validate_slot_capability,
     validate_slot_footprints,
 )
 from pyvar3.instruments.flex_parser import (
@@ -248,7 +249,10 @@ class PlanCompiler:
         safety_errors: list[str] = []
         warnings: list[str] = []
 
-        if plan.schema_version != EXPERIMENT_SCHEMA_VERSION:
+        if (
+            isinstance(plan.schema_version, bool)
+            or plan.schema_version != EXPERIMENT_SCHEMA_VERSION
+        ):
             errors.append(
                 f"Unsupported schema_version {plan.schema_version}; "
                 f"expected {EXPERIMENT_SCHEMA_VERSION}"
@@ -263,13 +267,23 @@ class PlanCompiler:
 
         max_slots = expected_slots_for_mainframe(inventory.family, inventory.model)
         compatible_modules = FAMILY_COMPATIBLE_MODULE_TYPES[inventory.family]
+        canon_slot_caps: dict[int, SMUSlotCapability] = {}
         for inv_slot, inv_cap in sorted(inventory.slots.items()):
+            if isinstance(inv_slot, bool) or not isinstance(inv_slot, int):
+                errors.append(f"Inventory slot key must be an integer, got {inv_slot!r}")
+                continue
             if not (1 <= inv_slot <= max_slots):
                 errors.append(
                     f"Inventory slot {inv_slot} is outside {inventory.family.value} "
                     f"({inventory.model or 'default'}) frame range 1..{max_slots}"
                 )
-            if inv_cap.slot != inv_slot:
+            if not isinstance(inv_cap, SMUSlotCapability):
+                errors.append(
+                    f"Inventory slot {inv_slot} must be SMUSlotCapability, "
+                    f"got {type(inv_cap).__name__}"
+                )
+                continue
+            if isinstance(inv_cap.slot, bool) or inv_cap.slot != inv_slot:
                 errors.append(
                     f"Inventory slot key {inv_slot} does not match capability slot {inv_cap.slot}"
                 )
@@ -278,6 +292,12 @@ class PlanCompiler:
                     f"Inventory slot {inv_slot} module {inv_cap.module_type.value} is "
                     f"incompatible with {inventory.family.value}"
                 )
+            try:
+                canon_slot_caps[inv_slot] = validate_slot_capability(
+                    inv_cap, slot_label=f"Inventory slot {inv_slot}"
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
         try:
             validate_slot_footprints(
                 inventory.slots,
@@ -310,6 +330,11 @@ class PlanCompiler:
             if term.role in role_to_term:
                 errors.append(f"Duplicate terminal role {term.role!r}")
                 continue
+            if isinstance(term.slot, bool) or not isinstance(term.slot, int):
+                errors.append(
+                    f"Terminal {term.role!r} slot must be an integer, got {term.slot!r}"
+                )
+                continue
             if term.slot in slot_to_role:
                 errors.append(
                     f"Duplicate physical slot {term.slot} assigned to {slot_to_role[term.slot]!r} "
@@ -323,6 +348,7 @@ class PlanCompiler:
                     f"inventory slots {sorted(inventory.slots)}"
                 )
                 continue
+            canon_cap = canon_slot_caps.get(term.slot, cap)
             if not isinstance(term.measure_current, bool):
                 errors.append(
                     f"Terminal {term.role!r} measure_current must be a bool, "
@@ -343,25 +369,60 @@ class PlanCompiler:
                     f"Terminal {term.role!r} cannot select both measure_current and "
                     "measure_voltage in a single MM pass"
                 )
-            if term.measure_current and term.current_range_code not in cap.valid_i_meas_ranges:
+            if isinstance(term.current_range_code, bool) or not isinstance(
+                term.current_range_code, int
+            ):
+                errors.append(
+                    f"Terminal {term.role!r} current_range_code must be an integer, "
+                    f"got {term.current_range_code!r}"
+                )
+            elif term.measure_current and term.current_range_code not in (
+                cap.valid_i_meas_ranges & canon_cap.valid_i_meas_ranges
+            ):
                 errors.append(
                     f"Slot {term.slot} ({cap.module_type.value}) does not support current range "
                     f"code {term.current_range_code} (has_verified_asu={cap.has_verified_asu})"
                 )
-            if term.measure_voltage and term.voltage_range_code not in cap.valid_v_meas_ranges:
+            if isinstance(term.voltage_range_code, bool) or not isinstance(
+                term.voltage_range_code, int
+            ):
+                errors.append(
+                    f"Terminal {term.role!r} voltage_range_code must be an integer, "
+                    f"got {term.voltage_range_code!r}"
+                )
+            elif term.measure_voltage and term.voltage_range_code not in (
+                cap.valid_v_meas_ranges & canon_cap.valid_v_meas_ranges
+            ):
                 errors.append(
                     f"Slot {term.slot} ({cap.module_type.value}) does not support voltage meas "
                     f"range code {term.voltage_range_code}"
                 )
-            if term.adc_type == ADCType.HRADC and not cap.supports_hradc:
-                errors.append(f"Slot {term.slot} ({cap.module_type.value}) does not support HRADC")
-            if term.adc_type == ADCType.HSADC and not cap.supports_hsadc:
-                errors.append(f"Slot {term.slot} ({cap.module_type.value}) does not support HSADC")
+            if (
+                isinstance(term.adc_type, bool)
+                or not isinstance(term.adc_type, int)
+                or term.adc_type not in (int(ADCType.HSADC), int(ADCType.HRADC))
+            ):
+                errors.append(
+                    f"Terminal {term.role!r} adc_type invalid: {term.adc_type!r}"
+                )
+            else:
+                if term.adc_type == ADCType.HRADC and not (
+                    cap.supports_hradc and canon_cap.supports_hradc
+                ):
+                    errors.append(
+                        f"Slot {term.slot} ({cap.module_type.value}) does not support HRADC"
+                    )
+                if term.adc_type == ADCType.HSADC and not (
+                    cap.supports_hsadc and canon_cap.supports_hsadc
+                ):
+                    errors.append(
+                        f"Slot {term.slot} ({cap.module_type.value}) does not support HSADC"
+                    )
 
             role_to_term[term.role] = term
             role_to_slot[term.role] = term.slot
             slot_to_role[term.slot] = term.role
-            slot_caps[term.slot] = cap
+            slot_caps[term.slot] = canon_cap
 
         measured_terms = [t for t in plan.terminals if t.measure_current or t.measure_voltage]
         if not measured_terms:
@@ -374,32 +435,50 @@ class PlanCompiler:
             errors.append(f"inner_sweep.role {inner.role!r} is not declared in terminals")
         assigned_roles.add(inner.role)
 
+        inner_bounds_ok = True
         if (
             isinstance(inner.start_v, bool)
             or isinstance(inner.stop_v, bool)
-            or not (math.isfinite(inner.start_v) and math.isfinite(inner.stop_v))
+            or not isinstance(inner.start_v, (int, float))
+            or not isinstance(inner.stop_v, (int, float))
+            or not (math.isfinite(float(inner.start_v)) and math.isfinite(float(inner.stop_v)))
         ):
             errors.append("inner_sweep start_v and stop_v must be finite")
+            inner_bounds_ok = False
         max_steps = max_sweep_steps_for_family(inventory.family)
-        if isinstance(inner.steps, bool) or inner.steps < 1 or inner.steps > max_steps:
+        if (
+            isinstance(inner.steps, bool)
+            or not isinstance(inner.steps, int)
+            or inner.steps < 1
+            or inner.steps > max_steps
+        ):
             errors.append(
                 f"inner_sweep.steps must be 1..{max_steps} for {inventory.family.value}, "
                 f"got {inner.steps}"
             )
-        if inner.mode.is_log and (
+        if isinstance(inner.mode, bool) or not hasattr(inner.mode, "is_log"):
+            errors.append(f"inner_sweep.mode must be a valid SweepMode, got {inner.mode!r}")
+        elif inner_bounds_ok and inner.mode.is_log and (
             inner.start_v == 0.0 or inner.stop_v == 0.0 or (inner.start_v * inner.stop_v) < 0
         ):
             errors.append(
                 "Log sweep start_v and stop_v must be non-zero and have identical polarity"
             )
-        if inner.source_range_code < 0:
+        if (
+            isinstance(inner.source_range_code, bool)
+            or not isinstance(inner.source_range_code, int)
+            or inner.source_range_code < 0
+        ):
             errors.append(
                 "inner_sweep.source_range_code must be non-negative (>= 0), "
-                f"got {inner.source_range_code}"
+                f"got {inner.source_range_code!r}"
             )
-        if inner.role in role_to_slot:
+        elif inner.role in role_to_slot:
             inner_cap = slot_caps[role_to_slot[inner.role]]
-            if inner.source_range_code not in inner_cap.valid_v_source_ranges:
+            raw_inner_cap = inventory.slots[role_to_slot[inner.role]]
+            if inner.source_range_code not in (
+                inner_cap.valid_v_source_ranges & raw_inner_cap.valid_v_source_ranges
+            ):
                 errors.append(
                     f"Slot {inner_cap.slot} ({inner_cap.module_type.value}) does not support "
                     f"source voltage range code {inner.source_range_code}"
@@ -412,12 +491,16 @@ class PlanCompiler:
             elif ax.role in assigned_roles:
                 errors.append(f"Role {ax.role!r} assigned multiple times across sweep/bias")
             assigned_roles.add(ax.role)
-            if ax.source_range_code < 0:
+            if (
+                isinstance(ax.source_range_code, bool)
+                or not isinstance(ax.source_range_code, int)
+                or ax.source_range_code < 0
+            ):
                 errors.append(f"outer axis {ax.role!r} source_range_code must be >= 0")
             try:
                 vals = ax.resolved_values()
                 outer_grids.append((ax.role, vals, ax.source_range_code, ax.current_compliance_a))
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 errors.append(str(exc))
 
         const_map: dict[str, tuple[float, int, float | None]] = {}
@@ -427,11 +510,28 @@ class PlanCompiler:
             elif cb.role in assigned_roles:
                 errors.append(f"Role {cb.role!r} assigned multiple times across sweep/bias")
             assigned_roles.add(cb.role)
-            if isinstance(cb.voltage_v, bool) or not math.isfinite(cb.voltage_v):
+            if (
+                isinstance(cb.voltage_v, bool)
+                or not isinstance(cb.voltage_v, (int, float))
+                or not math.isfinite(float(cb.voltage_v))
+            ):
                 errors.append(f"constant bias {cb.role!r} voltage_v must be finite")
-            if cb.source_range_code < 0:
+            if (
+                isinstance(cb.source_range_code, bool)
+                or not isinstance(cb.source_range_code, int)
+                or cb.source_range_code < 0
+            ):
                 errors.append(f"constant bias {cb.role!r} source_range_code must be >= 0")
-            const_map[cb.role] = (cb.voltage_v, cb.source_range_code, cb.current_compliance_a)
+            if (
+                not isinstance(cb.voltage_v, bool)
+                and isinstance(cb.voltage_v, (int, float))
+                and math.isfinite(float(cb.voltage_v))
+            ):
+                const_map[cb.role] = (
+                    float(cb.voltage_v),
+                    cb.source_range_code,
+                    cb.current_compliance_a,
+                )
 
         for role in role_to_term:
             if role not in assigned_roles:
@@ -638,7 +738,8 @@ class PlanCompiler:
         )
         for role, vals, src_rng, icomp in outer_grids:
             cap = slot_caps[role_to_slot[role]]
-            if src_rng not in cap.valid_v_source_ranges:
+            raw_cap = inventory.slots[role_to_slot[role]]
+            if src_rng not in (cap.valid_v_source_ranges & raw_cap.valid_v_source_ranges):
                 errors.append(
                     f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
                     f"source_range_code {src_rng}"
@@ -646,7 +747,8 @@ class PlanCompiler:
             role_specs.append((role, icomp, None, max(abs(v) for v in vals), src_rng))
         for role, (v, src_rng, icomp) in const_map.items():
             cap = slot_caps[role_to_slot[role]]
-            if src_rng not in cap.valid_v_source_ranges:
+            raw_cap = inventory.slots[role_to_slot[role]]
+            if src_rng not in (cap.valid_v_source_ranges & raw_cap.valid_v_source_ranges):
                 errors.append(
                     f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
                     f"source_range_code {src_rng}"

@@ -12428,3 +12428,348 @@ assert not any(
         check=False,
     )
     assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_failed_sigint_bridge_startup_restores_ctrl_c_handler_for_next_sigint():
+    """Failed SigintCancellationBridge startup restores original handler for next Ctrl-C."""
+    child_code = """
+import errno
+import os
+import signal
+import socket
+import sys
+import threading
+
+from pyvar3.instruments import safety as safety_mod
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+inject = {"mode": None}
+orig_os_read = os.read
+orig_socketpair = getattr(socket, "socketpair", None)
+orig_signal = signal.signal
+
+def _faulty_os_read(fd, n):
+    data = orig_os_read(fd, n)
+    if fd == _SIGINT_WAKEUP_HUB._r_fd and inject["mode"] is not None:
+        inject["mode"] = None
+        raise OSError(errno.EIO, "injected startup wakeup read error")
+    return data
+
+class _FaultyRecvSocket:
+    def __init__(self, inner):
+        self._inner = inner
+    def recv(self, bufsize):
+        data = self._inner.recv(bufsize)
+        if inject["mode"] is not None:
+            inject["mode"] = None
+            raise OSError(errno.EIO, "injected startup wakeup socket error")
+        return data
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+def _faulty_socketpair(*args, **kwargs):
+    rs, ws = orig_socketpair(*args, **kwargs)
+    return _FaultyRecvSocket(rs), ws
+
+def _kill_reader_now():
+    watcher = _SIGINT_WAKEUP_HUB._thread
+    assert watcher is not None and watcher.is_alive()
+    inject["mode"] = "eio"
+    if os.name == "nt":
+        ws = _SIGINT_WAKEUP_HUB._w_sock
+        assert ws is not None
+        ws.send(b"\\xfe")
+    else:
+        wfd = _SIGINT_WAKEUP_HUB._w_fd
+        assert wfd is not None
+        os.write(wfd, b"\\xfe")
+    watcher.join(timeout=2.0)
+    assert not watcher.is_alive()
+
+kill_armed = {"done": False}
+def _spy_signal(sig, handler):
+    res = orig_signal(sig, handler)
+    if (
+        sig == signal.SIGINT
+        and not kill_armed["done"]
+        and getattr(handler, "_pyvar3_sigint_bridge", False)
+    ):
+        kill_armed["done"] = True
+        _kill_reader_now()
+    return res
+
+if os.name == "nt" and orig_socketpair is not None:
+    socket.socketpair = _faulty_socketpair
+else:
+    os.read = _faulty_os_read
+signal.signal = _spy_signal
+
+tok = CancellationToken()
+startup_failed = False
+try:
+    try:
+        with SigintCancellationBridge(tok, stream=sys.stderr):
+            pass
+    except RuntimeError:
+        startup_failed = True
+finally:
+    signal.signal = orig_signal
+    os.read = orig_os_read
+    if orig_socketpair is not None:
+        socket.socketpair = orig_socketpair
+
+assert startup_failed is True
+assert kill_armed["done"] is True
+assert _SIGINT_WAKEUP_HUB._refcount == 0
+assert _SIGINT_WAKEUP_HUB._subscribers == []
+assert _ACTIVE_BRIDGE_TOKENS == []
+assert safety_mod._SIGINT_DEFER_DEPTH == 0
+assert safety_mod._SIGINT_DEFER_RECEIVED is False
+assert safety_mod._SIGINT_DEFER_PREV_HANDLER is None
+assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+assert signal.set_wakeup_fd(-1) == -1
+assert tok.mode == CancelMode.NONE
+
+next_ki = False
+try:
+    signal.raise_signal(signal.SIGINT)
+except KeyboardInterrupt:
+    next_ki = True
+assert next_ki is True
+assert tok.mode == CancelMode.NONE
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_sigint_reader_failure_aborts_before_blocked_logging_and_callback_errors():
+    """Blocked log sink and failing earlier subscriber never delay ACTIVE_ABORT."""
+    child_code = """
+import errno
+import logging
+import os
+import signal
+import socket
+import sys
+import threading
+
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+inject = {"mode": None}
+orig_os_read = os.read
+orig_socketpair = getattr(socket, "socketpair", None)
+
+def _faulty_os_read(fd, n):
+    data = orig_os_read(fd, n)
+    if fd == _SIGINT_WAKEUP_HUB._r_fd and inject["mode"] is not None:
+        inject["mode"] = None
+        raise OSError(errno.EIO, "injected blocked-log read error")
+    return data
+
+class _FaultyRecvSocket:
+    def __init__(self, inner):
+        self._inner = inner
+    def recv(self, bufsize):
+        data = self._inner.recv(bufsize)
+        if inject["mode"] is not None:
+            inject["mode"] = None
+            raise OSError(errno.EIO, "injected blocked-log socket error")
+        return data
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+def _faulty_socketpair(*args, **kwargs):
+    rs, ws = orig_socketpair(*args, **kwargs)
+    return _FaultyRecvSocket(rs), ws
+
+if os.name == "nt" and orig_socketpair is not None:
+    socket.socketpair = _faulty_socketpair
+else:
+    os.read = _faulty_os_read
+
+log_entered = threading.Event()
+release_log = threading.Event()
+
+class _BlockingHandler(logging.Handler):
+    def emit(self, record):
+        log_entered.set()
+        release_log.wait(timeout=10.0)
+
+safety_logger = logging.getLogger("pyvar3.instruments.safety")
+old_level = safety_logger.level
+blocker = _BlockingHandler(level=logging.ERROR)
+safety_logger.addHandler(blocker)
+
+tok = CancellationToken()
+aborted_ev = threading.Event()
+tok.add_listener(aborted_ev.set)
+
+bad_sub_id = None
+try:
+    with SigintCancellationBridge(tok, stream=sys.stderr):
+        def _bad_wakeup_cb():
+            raise RuntimeError("boom wakeup")
+        def _bad_failure_cb(_reason):
+            raise RuntimeError("boom failure cb")
+        _bad_wakeup_cb._pyvar3_on_reader_failure = _bad_failure_cb
+        bad_sub_id, _ = _SIGINT_WAKEUP_HUB.subscribe(_bad_wakeup_cb)
+
+        watcher = _SIGINT_WAKEUP_HUB._thread
+        assert watcher is not None and watcher.is_alive()
+        inject["mode"] = "eio"
+        if os.name == "nt":
+            _SIGINT_WAKEUP_HUB._w_sock.send(b"\\xfe")
+        else:
+            os.write(_SIGINT_WAKEUP_HUB._w_fd, b"\\xfe")
+
+        assert aborted_ev.wait(timeout=2.0) is True
+        assert tok.mode == CancelMode.ACTIVE_ABORT
+        assert not _SIGINT_WAKEUP_HUB.c_wakeup_live
+        watcher.join(timeout=2.0)
+        assert not watcher.is_alive()
+        assert log_entered.wait(timeout=2.0) is True
+        assert release_log.is_set() is False
+
+        release_log.set()
+        if bad_sub_id is not None:
+            _SIGINT_WAKEUP_HUB.unsubscribe(bad_sub_id, drain=False)
+            bad_sub_id = None
+finally:
+    release_log.set()
+    safety_logger.removeHandler(blocker)
+    safety_logger.setLevel(old_level)
+    os.read = orig_os_read
+    if orig_socketpair is not None:
+        socket.socketpair = orig_socketpair
+
+assert signal.set_wakeup_fd(-1) == -1
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_safety_latch_durability_across_lock_creation_ancestor_retry_and_post_rename_eio(
+    tmp_path, monkeypatch
+):
+    """Lock-created roots, ancestor sync retries, and post-rename EIOs publish durably."""
+    import errno
+
+    from pyvar3.instruments import safety as safety_mod
+    from pyvar3.instruments.session import CrossProcessResourceLock
+
+    if os.name == "nt":
+        pytest.skip("Directory fsync test applies on POSIX hosts")
+
+    synced: list[Path] = []
+    real_fsync_dir = safety_mod._fsync_directory
+
+    def _spy_fsync(directory: Path) -> None:
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync)
+
+    # (a) CrossProcessResourceLock creating state_root syncs its parents cleanly.
+    state_root = tmp_path / "lock_first_state"
+    lock_dir = state_root / "resource_locks"
+    latch_dir = state_root / "safety_latches"
+    lock = CrossProcessResourceLock("MOCK::LOCK_FIRST", lock_dir=lock_dir)
+    lock.acquire()
+    try:
+        assert synced[:2] == [tmp_path, state_root]
+    finally:
+        lock.release()
+
+    synced.clear()
+    latch_locked = SafetyLatch("MOCK::LOCK_FIRST", state_dir=latch_dir)
+    latch_locked.mark_energized()
+    assert state_root in synced
+    assert latch_dir in synced
+
+    # (b) One-shot EIO on ancestor dir sync keeps unconfirmed ancestors pending for retry.
+    retry_parent = tmp_path / "retry_parent"
+    retry_nested = retry_parent / "nested"
+    retry_latches = retry_nested / "latches"
+    injected_anc = {"done": False}
+
+    def _fail_once_anc(directory: Path) -> None:
+        if directory == retry_parent and not injected_anc["done"]:
+            injected_anc["done"] = True
+            raise OSError(errno.EIO, "one-shot ancestor sync failure")
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    synced.clear()
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _fail_once_anc)
+    latch_anc = SafetyLatch("MOCK::RETRY_ANC", state_dir=retry_latches)
+    with pytest.raises(safety_mod.SafetyLatchError):
+        latch_anc.mark_energized()
+    assert injected_anc["done"] is True
+
+    synced.clear()
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync)
+    latch_anc.mark_energized()
+    assert retry_parent in synced
+    assert retry_nested in synced
+    assert retry_latches in synced
+
+    # (c) Post-rename EIO after os.replace does not count marker as durable until retry syncs.
+    eio_latches = tmp_path / "post_rename_root" / "latches"
+    eio_latches.mkdir(parents=True, exist_ok=True)
+    latch_eio = SafetyLatch("MOCK::POST_RENAME", state_dir=eio_latches)
+    injected_post = {"done": False}
+
+    def _fail_once_post_rename(directory: Path) -> None:
+        if directory == eio_latches and not injected_post["done"]:
+            injected_post["done"] = True
+            raise OSError(errno.EIO, "one-shot post-rename dir sync failure")
+        synced.append(directory)
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _fail_once_post_rename)
+    with pytest.raises(safety_mod.SafetyLatchError):
+        latch_eio.mark_energized()
+    assert injected_post["done"] is True
+    assert latch_eio._latch_file is not None and latch_eio._latch_file.is_file()
+    assert latch_eio.state == SafetyState.SAFE
+    assert (
+        SafetyLatch("MOCK::POST_RENAME", state_dir=eio_latches).state
+        == SafetyState.UNKNOWN_OUTPUT_STATE
+    )
+
+    synced.clear()
+    monkeypatch.setattr(safety_mod, "_fsync_directory", _spy_fsync)
+    latch_eio.mark_energized()
+    assert eio_latches in synced
+    assert latch_eio.state == SafetyState.ENERGIZED
+    latch_eio.clear_provisional_marker()
+    assert latch_eio.state == SafetyState.SAFE

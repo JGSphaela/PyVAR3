@@ -914,3 +914,114 @@ def test_differential_keys_reject_ambiguous_separator_roles_and_require_strict_b
         )
         with pytest.raises(PlanValidationError):
             PlanCompiler.compile(sdk_bad_acq, default_lab_e5270b_inventory())
+
+
+def test_direct_sdk_outer_axis_rejects_booleans_and_non_numeric_before_enable(tmp_path):
+    """Direct SDK outer axes and compiler fields reject bool/non-numeric before enabling."""
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.plan import OuterVoltageAxis
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    inv = default_lab_e5270b_inventory()
+
+    bad_axes = (
+        OuterVoltageAxis(
+            role="Return",
+            values_v=(False, True),  # type: ignore[arg-type]
+            current_compliance_a=0.01,
+        ),
+        OuterVoltageAxis(
+            role="Return",
+            start_v=False,  # type: ignore[arg-type]
+            stop_v=True,  # type: ignore[arg-type]
+            steps=2,
+            current_compliance_a=0.01,
+        ),
+        OuterVoltageAxis(
+            role="Return",
+            values_v=("0.0", "0.5"),  # type: ignore[arg-type]
+            current_compliance_a=0.01,
+        ),
+        OuterVoltageAxis(
+            role="Return",
+            start_v="0.0",  # type: ignore[arg-type]
+            stop_v=0.5,
+            steps=2,
+            current_compliance_a=0.01,
+        ),
+        OuterVoltageAxis(
+            role="Return",
+            values_v=(0.0, 0.2),
+            source_range_code=False,  # type: ignore[arg-type]
+            current_compliance_a=0.01,
+        ),
+    )
+
+    for idx, bad_ax in enumerate(bad_axes):
+        if idx < 4:
+            with pytest.raises(ValueError):
+                bad_ax.resolved_values()
+        sdk_plan = ExperimentPlan(
+            name=f"bad_outer_sdk_{idx}",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=5, measure_current=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+            ),
+            outer_axes=(bad_ax,),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+        with pytest.raises(PlanValidationError):
+            PlanCompiler.compile(sdk_plan, inv)
+
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        backend = E5270BBackend(f"MOCK::BOOL_{idx}", transport_factory=lambda _r, _t: tr)
+        with pytest.raises(PlanValidationError):
+            SweepEngine(backend).run(sdk_plan, tmp_path / f"run_{idx}")
+        assert not any(
+            op == "WRITE" and cmd.startswith(("CN", "DV", "WV", "XE", "RI", "RV"))
+            for op, cmd in tr.history
+        )
+
+    # Direct SDK TerminalMapping bool slot / range codes must also fail PlanCompiler cleanly.
+    for bad_term in (
+        TerminalMapping(role="Force", slot=True, measure_current=True),  # type: ignore[arg-type]
+        TerminalMapping(
+            role="Force",
+            slot=4,
+            measure_current=True,
+            current_range_code=False,  # type: ignore[arg-type]
+        ),
+    ):
+        plan_bad_term = ExperimentPlan(
+            name="bad_sdk_term_bool",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(bad_term, TerminalMapping(role="Return", slot=5, measure_current=True)),
+            inner_sweep=InnerSweepAxis(
+                role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+                max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+        with pytest.raises(PlanValidationError):
+            PlanCompiler.compile(plan_bad_term, inv)

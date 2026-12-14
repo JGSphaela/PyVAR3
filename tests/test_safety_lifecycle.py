@@ -11438,3 +11438,495 @@ def test_monotonic_post_commit_verdict_and_cli_durability_disclosure(tmp_path, m
     sig_out = capsys.readouterr().err
     assert rc_sig == 130
     assert "COMPLETED" in sig_out and "durability" in sig_out.lower()
+
+
+def test_required_sigint_guard_fails_closed_when_wakeup_setup_fails(tmp_path):
+    """Protected runs fail before worker launch if C-level wakeup setup or hub health fails."""
+    child_code = f"""
+import os
+import signal
+import socket
+import sys
+import threading
+
+import pyvar3.instruments.safety as safety_mod
+from pyvar3.engine.sweep_engine import SweepCallbackQueue, SweepEngine
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.instruments.capabilities import InstrumentFamily
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+from pyvar3.sim.dut_models import ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+
+plan = ExperimentPlan(
+    name="fail_closed_guard",
+    instrument_family=InstrumentFamily.E5270B,
+    terminals=(
+        TerminalMapping(role="Force", slot=4, measure_current=True),
+        TerminalMapping(role="Return", slot=5, measure_current=True),
+    ),
+    inner_sweep=InnerSweepAxis(
+        role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+    ),
+    constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+    protection=ProtectionPolicy(
+        max_abs_voltage_by_role={{"Force": 1.0, "Return": 1.0}},
+        max_abs_current_by_role={{"Force": 0.02, "Return": 0.02}},
+    ),
+    acquisition=AcquisitionSettings(output_format=21),
+)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert _SIGINT_WAKEUP_HUB._c_wakeup_live is False
+    assert _ACTIVE_BRIDGE_TOKENS == []
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+
+# (a) Inject non-blocking setup failure during worker startup under default handler.
+worker_ran = {{"ran": False}}
+orig_run = SweepEngine.run
+def _mark_run(self, *args, **kwargs):
+    worker_ran["ran"] = True
+    return orig_run(self, *args, **kwargs)
+SweepEngine.run = _mark_run
+
+emu = FlexInstrumentEmulator(
+    family=InstrumentFamily.E5270B,
+    dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+)
+backend = E5270BBackend(
+    "MOCK::FAIL_NB", transport_factory=lambda _r, _t: MockVisaTransport(emu)
+)
+orig_set_blocking = os.set_blocking
+orig_socketpair = socket.socketpair
+
+class _FailingSetBlockingSock:
+    def __init__(self, inner):
+        self._inner = inner
+    def setblocking(self, _flag):
+        raise OSError("injected socketpair nonblocking failure")
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+def _fail_set_blocking(_fd, _flag):
+    raise OSError("injected pipe nonblocking failure")
+
+def _fail_socketpair(*args, **kwargs):
+    rs, ws = orig_socketpair(*args, **kwargs)
+    return rs, _FailingSetBlockingSock(ws)
+
+os.set_blocking = _fail_set_blocking
+socket.socketpair = _fail_socketpair
+try:
+    failed = False
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend), plan, r"{tmp_path / 'a'}"
+        )
+    except RuntimeError:
+        failed = True
+    assert failed is True
+    assert worker_ran["ran"] is False
+finally:
+    os.set_blocking = orig_set_blocking
+    socket.socketpair = orig_socketpair
+
+_assert_clean()
+
+# (b) Inject set_wakeup_fd failure under custom handler AND on bridge entry.
+def _custom_h(_s, _f):
+    return None
+prev_h = signal.signal(signal.SIGINT, _custom_h)
+orig_sw = signal.set_wakeup_fd
+def _fail_sw(fd, *args, **kwargs):
+    if fd != -1:
+        raise ValueError("injected set_wakeup_fd failure")
+    return orig_sw(fd, *args, **kwargs)
+signal.set_wakeup_fd = _fail_sw
+try:
+    failed_w = False
+    try:
+        SweepCallbackQueue().run_on_worker(
+            SweepEngine(backend), plan, r"{tmp_path / 'b'}"
+        )
+    except RuntimeError:
+        failed_w = True
+    assert failed_w is True
+    assert worker_ran["ran"] is False
+    assert signal.getsignal(signal.SIGINT) is _custom_h
+
+    failed_br = False
+    try:
+        with SigintCancellationBridge(CancellationToken(), stream=sys.stderr):
+            pass
+    except RuntimeError:
+        failed_br = True
+    assert failed_br is True
+    assert signal.getsignal(signal.SIGINT) is _custom_h
+finally:
+    signal.set_wakeup_fd = orig_sw
+    signal.signal(signal.SIGINT, prev_h)
+
+_assert_clean()
+
+# (c) Inherited bridge without live C-level wakeup also refuses worker launch before entry.
+tok_inh = CancellationToken()
+with SigintCancellationBridge(tok_inh, stream=sys.stderr):
+    _SIGINT_WAKEUP_HUB._c_wakeup_live = False
+    try:
+        failed_inh = False
+        try:
+            SweepCallbackQueue().run_on_worker(
+                SweepEngine(backend), plan, r"{tmp_path / 'c'}", cancel_token=tok_inh
+            )
+        except RuntimeError:
+            failed_inh = True
+        assert failed_inh is True
+        assert worker_ran["ran"] is False
+    finally:
+        _SIGINT_WAKEUP_HUB._c_wakeup_live = True
+
+_assert_clean()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_default_worker_guard_exit_preserves_sub_id_on_pre_defer_interrupt_and_cleans_on_retry():
+    """Pre-deferral KI in default _WorkerSigintGuard.__exit__ retains _sub_id for retry."""
+    child_code = """
+import signal
+import threading
+
+import pyvar3.instruments.safety as safety_mod
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancellationToken,
+)
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+guard = _WorkerSigintGuard(lambda _r: None, token=CancellationToken())
+guard.__enter__()
+assert guard.active is True and guard.wakeup_only is True
+assert guard._sub_id is not None and _SIGINT_WAKEUP_HUB._refcount == 1
+
+orig_defer = safety_mod._defer_sigint_during_shutdown
+state = {"raised": False}
+def _interrupt_once(*args, **kwargs):
+    if not state["raised"]:
+        state["raised"] = True
+        raise KeyboardInterrupt("injected pre-deferral interrupt")
+    return orig_defer(*args, **kwargs)
+
+safety_mod._defer_sigint_during_shutdown = _interrupt_once
+try:
+    got_ki = False
+    try:
+        guard.__exit__(None, None, None)
+    except KeyboardInterrupt:
+        got_ki = True
+    assert got_ki is True
+    assert guard._sub_id is not None
+    assert _SIGINT_WAKEUP_HUB._refcount == 1
+finally:
+    safety_mod._defer_sigint_during_shutdown = orig_defer
+
+guard.__exit__(None, None, None)
+assert guard.active is False and guard._sub_id is None
+assert _SIGINT_WAKEUP_HUB._refcount == 0
+assert _SIGINT_WAKEUP_HUB._subscribers == []
+assert signal.set_wakeup_fd(-1) == -1
+assert not any(
+    t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+    for t in threading.enumerate()
+)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_sigint_bridge_arming_and_post_restore_transitions_never_drop_signals():
+    """SIGINT right after handler install and right after set_wakeup_fd restore is never lost."""
+    child_code = """
+import os
+import signal
+import sys
+import threading
+import time
+
+from pyvar3.instruments.safety import (
+    _ACTIVE_BRIDGE_TOKENS,
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancelMode,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+def _assert_clean():
+    assert signal.set_wakeup_fd(-1) == -1
+    assert _SIGINT_WAKEUP_HUB._refcount == 0
+    assert _SIGINT_WAKEUP_HUB._subscribers == []
+    assert _SIGINT_WAKEUP_HUB._registered_wakeup_fd is None
+    assert _ACTIVE_BRIDGE_TOKENS == []
+    assert not any(
+        t.name == "pyvar3-sigint-wakeup-hub" and t.is_alive()
+        for t in threading.enumerate()
+    )
+
+# (a) Arming: SIGINT arriving right after installing _on_sigint while _phase == "arming".
+orig_signal = signal.signal
+arm_state = {"done": False}
+def _sig_during_arm(signum, handler):
+    res = orig_signal(signum, handler)
+    if (
+        signum == signal.SIGINT
+        and getattr(handler, "_pyvar3_sigint_bridge", False)
+        and not arm_state["done"]
+    ):
+        arm_state["done"] = True
+        _deliver_sigint()
+        _SIGINT_WAKEUP_HUB.flush()
+    return res
+
+tok_arm = CancellationToken()
+br_arm = SigintCancellationBridge(tok_arm, stream=sys.stderr)
+signal.signal = _sig_during_arm
+try:
+    br_arm.__enter__()
+finally:
+    signal.signal = orig_signal
+try:
+    assert arm_state["done"] is True
+    assert tok_arm.mode == CancelMode.STOP_AFTER_CURVE, tok_arm.mode
+    assert tok_arm.is_active_abort is False
+finally:
+    br_arm.__exit__(None, None, None)
+
+_assert_clean()
+
+# (b) Post-restore (refcount == 1): SIGINT right after set_wakeup_fd(-1) returns replays KI.
+orig_sw = signal.set_wakeup_fd
+post_restore = {"done": False}
+def _sig_after_restore(fd, *args, **kwargs):
+    res = orig_sw(fd, *args, **kwargs)
+    if fd == -1 and _SIGINT_WAKEUP_HUB._restoring_wakeup_fd and not post_restore["done"]:
+        post_restore["done"] = True
+        _deliver_sigint()
+    return res
+
+tok_post = CancellationToken()
+got_post_ki = False
+signal.set_wakeup_fd = _sig_after_restore
+try:
+    try:
+        with SigintCancellationBridge(tok_post, stream=sys.stderr):
+            pass
+    except KeyboardInterrupt:
+        got_post_ki = True
+finally:
+    signal.set_wakeup_fd = orig_sw
+assert post_restore["done"] is True
+assert got_post_ki is True
+assert tok_post.mode == CancelMode.NONE, tok_post.mode
+
+_assert_clean()
+
+# (c) Nested exit (refcount > 1): signal after _begin_nested_exit before restore replays KI.
+guard = _WorkerSigintGuard(lambda _r: None, token=CancellationToken())
+guard.__enter__()
+orig_unsub = _SIGINT_WAKEUP_HUB.unsubscribe
+nested_fired = {"done": False}
+def _sig_after_nested_begin(sub_id, *, drain=False, on_nested_before_remove=None):
+    res = orig_unsub(
+        sub_id, drain=drain, on_nested_before_remove=on_nested_before_remove
+    )
+    if on_nested_before_remove is not None and not nested_fired["done"]:
+        nested_fired["done"] = True
+        _deliver_sigint()
+    return res
+
+tok_nested = CancellationToken()
+got_nested_ki = False
+_SIGINT_WAKEUP_HUB.unsubscribe = _sig_after_nested_begin
+try:
+    try:
+        with SigintCancellationBridge(tok_nested, stream=sys.stderr):
+            pass
+    except KeyboardInterrupt:
+        got_nested_ki = True
+finally:
+    _SIGINT_WAKEUP_HUB.unsubscribe = orig_unsub
+    guard.__exit__(None, None, None)
+
+assert nested_fired["done"] is True
+assert got_nested_ki is True
+assert tok_nested.mode == CancelMode.NONE, tok_nested.mode
+
+_assert_clean()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"
+
+
+def test_wakeup_forwarding_and_custom_handler_replay_emit_single_prev_wakeup_byte():
+    """Forwarding + custom-handler replay delivers 1 custom call and 1 prev wakeup byte."""
+    child_code = """
+import os
+import signal
+import socket
+import sys
+import threading
+
+from pyvar3.instruments.safety import (
+    _SIGINT_WAKEUP_HUB,
+    _WorkerSigintGuard,
+    CancellationToken,
+    SigintCancellationBridge,
+)
+
+def _deliver_sigint():
+    if os.name == "nt":
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
+
+if os.name == "nt":
+    pre_r, pre_w = socket.socketpair()
+    pre_r.setblocking(False)
+    pre_w.setblocking(False)
+    pre_w_fd = pre_w.fileno()
+    def _drain_prev():
+        out = bytearray()
+        while True:
+            try:
+                chunk = pre_r.recv(64)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+    def _close_prev():
+        pre_r.close()
+        pre_w.close()
+else:
+    pre_r, pre_w = os.pipe()
+    os.set_blocking(pre_r, False)
+    os.set_blocking(pre_w, False)
+    pre_w_fd = pre_w
+    def _drain_prev():
+        out = bytearray()
+        while True:
+            try:
+                chunk = os.read(pre_r, 64)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+    def _close_prev():
+        os.close(pre_r)
+        os.close(pre_w)
+
+calls = []
+def _custom_prev(sig, _frame):
+    calls.append(sig)
+
+prev_h = signal.signal(signal.SIGINT, _custom_prev)
+signal.set_wakeup_fd(pre_w_fd, warn_on_full_buffer=False)
+try:
+    # (a) _WorkerSigintGuard forwarding + custom replay -> 1 handler call & 1 wakeup byte.
+    g = _WorkerSigintGuard(lambda _r: None, token=CancellationToken())
+    with g:
+        _deliver_sigint()
+        _SIGINT_WAKEUP_HUB.flush()
+    assert g.received is True
+    g.replay_deferred()
+    data1 = _drain_prev()
+    assert calls == [int(signal.SIGINT)], calls
+    assert data1 == bytes((int(signal.SIGINT),)), data1
+
+    # (b) SigintCancellationBridge boundary restore replay -> 1 handler call & 1 wakeup byte.
+    calls.clear()
+    orig_sw = signal.set_wakeup_fd
+    sent_b = {"done": False}
+    def _sig_post_restore(fd, *args, **kwargs):
+        res = orig_sw(fd, *args, **kwargs)
+        if fd == pre_w_fd and _SIGINT_WAKEUP_HUB._restoring_wakeup_fd and not sent_b["done"]:
+            sent_b["done"] = True
+            _deliver_sigint()
+        return res
+    signal.set_wakeup_fd = _sig_post_restore
+    try:
+        with SigintCancellationBridge(CancellationToken(), stream=sys.stderr):
+            pass
+    finally:
+        signal.set_wakeup_fd = orig_sw
+    assert sent_b["done"] is True
+    data2 = _drain_prev()
+    assert calls == [int(signal.SIGINT)], calls
+    assert data2 == bytes((int(signal.SIGINT),)), data2
+finally:
+    assert signal.set_wakeup_fd(-1) == pre_w_fd
+    signal.signal(signal.SIGINT, prev_h)
+    _close_prev()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr!r}"

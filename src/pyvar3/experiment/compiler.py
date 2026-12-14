@@ -519,7 +519,67 @@ class PlanCompiler:
                 return None
             return fval
 
-        for v_role, v_limit in pol.max_abs_voltage_by_role.items():
+        def _validate_policy_map_keys(
+            raw_map: Any,
+            *,
+            map_name: str,
+            check_diff_pairs: bool = False,
+        ) -> dict[str, Any]:
+            if not isinstance(raw_map, dict):
+                errors.append(f"protection.{map_name} must be a mapping")
+                return {}
+            seen_norm: dict[str, str] = {}
+            seen_pair: dict[tuple[str, str], str] = {}
+            validated: dict[str, Any] = {}
+            for raw_key, raw_val in raw_map.items():
+                if not isinstance(raw_key, str) or not raw_key.strip():
+                    errors.append(f"protection.{map_name} has invalid key {raw_key!r}")
+                    continue
+                norm = raw_key.strip()
+                if norm in seen_norm:
+                    errors.append(
+                        f"protection.{map_name} has duplicate normalized key {norm!r} "
+                        f"({seen_norm[norm]!r} vs {raw_key!r})"
+                    )
+                    continue
+                seen_norm[norm] = raw_key
+                if raw_key != norm:
+                    errors.append(
+                        f"protection.{map_name} key {raw_key!r} must not have leading or "
+                        "trailing whitespace"
+                    )
+                    continue
+                if check_diff_pairs:
+                    try:
+                        ra, rb = _parse_differential_key(raw_key)
+                    except ValueError as exc:
+                        errors.append(str(exc))
+                        continue
+                    a, b = sorted((ra, rb))
+                    pair = (a, b)
+                    if pair in seen_pair:
+                        errors.append(
+                            f"protection.{map_name} has duplicate differential pair "
+                            f"{pair[0]!r}-{pair[1]!r} ({seen_pair[pair]!r} vs {raw_key!r})"
+                        )
+                        continue
+                    seen_pair[pair] = raw_key
+                validated[raw_key] = raw_val
+            return validated
+
+        checked_max_v_map = _validate_policy_map_keys(
+            pol.max_abs_voltage_by_role, map_name="max_abs_voltage_by_role"
+        )
+        checked_max_i_map = _validate_policy_map_keys(
+            pol.max_abs_current_by_role, map_name="max_abs_current_by_role"
+        )
+        checked_diff_map = _validate_policy_map_keys(
+            pol.max_differential_voltage,
+            map_name="max_differential_voltage",
+            check_diff_pairs=True,
+        )
+
+        for v_role, v_limit in checked_max_v_map.items():
             checked_v = _check_policy_limit(
                 v_limit,
                 field_label=f"protection.max_abs_voltage_by_role[{v_role!r}]",
@@ -528,7 +588,7 @@ class PlanCompiler:
             if checked_v is not None:
                 valid_max_v[v_role] = checked_v
 
-        for i_role, i_limit in pol.max_abs_current_by_role.items():
+        for i_role, i_limit in checked_max_i_map.items():
             checked_i = _check_policy_limit(
                 i_limit,
                 field_label=f"protection.max_abs_current_by_role[{i_role!r}]",
@@ -537,7 +597,7 @@ class PlanCompiler:
             if checked_i is not None:
                 valid_max_i[i_role] = checked_i
 
-        for pair_key, d_limit in pol.max_differential_voltage.items():
+        for pair_key, d_limit in checked_diff_map.items():
             checked_d = _check_policy_limit(
                 d_limit,
                 field_label=f"protection.max_differential_voltage[{pair_key!r}]",
@@ -696,15 +756,11 @@ class PlanCompiler:
             dict.fromkeys([0.0, float(inner.start_v), float(inner.stop_v)] + list(inner_grid))
         )
 
-        for pair_key in pol.max_differential_voltage:
+        for pair_key in checked_diff_map:
             max_diff = valid_max_diff.get(pair_key)
             if max_diff is None:
                 continue
-            try:
-                role_a, role_b = _parse_differential_key(pair_key)
-            except ValueError as exc:
-                errors.append(str(exc))
-                continue
+            role_a, role_b = _parse_differential_key(pair_key)
             if role_a not in role_to_term or role_b not in role_to_term:
                 errors.append(
                     f"Differential limit {pair_key!r} references undeclared terminal role"

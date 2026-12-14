@@ -1708,3 +1708,237 @@ def test_historical_padded_terminal_role_archive_recovers_cleanly(tmp_path):
     assert rec_bad.manifest_valid is False
     assert rec_bad.status_valid is False
     assert rec_bad.is_clean is False
+
+
+def test_double_interrupt_during_completed_commit_never_demotes_and_guards_repeated_finalize(
+    tmp_path, monkeypatch
+):
+    """2nd KI during post-replace probe preserves COMPLETED; repeated finalize/checkpoint raises."""
+    import os
+
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.instruments.safety import SafetyLatch
+
+    plan = ExperimentPlan(
+        name="double_ki_uncertain_commit",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=10, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    orig_replace = os.replace
+    orig_read_text = Path.read_text
+
+    for idx, with_obs in enumerate((False, True)):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        backend = E5270BBackend(
+            f"MOCK::DBL_KI_{idx}",
+            safety_latch=SafetyLatch(f"MOCK::DBL_KI_{idx}", state_dir=tmp_path / f"latch_{idx}"),
+            transport_factory=lambda _r, _t, e=emu: MockVisaTransport(e),
+        )
+        state = {"renamed": False, "second_ki": False}
+        observed_chunks: list[int] = []
+
+        def _ki_after_replace(src, dst, st=state):
+            if Path(dst).name == "status.json":
+                txt = orig_read_text(Path(src), encoding="utf-8")
+                if '"COMPLETED"' in txt and not st["renamed"]:
+                    orig_replace(src, dst)
+                    st["renamed"] = True
+                    raise KeyboardInterrupt("1st interrupt post os.replace")
+            return orig_replace(src, dst)
+
+        def _ki_during_probe(self, *args, **kwargs):
+            if self.name == "status.json" and state["renamed"] and not state["second_ki"]:
+                state["second_ki"] = True
+                raise KeyboardInterrupt("2nd interrupt during commit probe")
+            return orig_read_text(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", _ki_after_replace)
+            mp.setattr(Path, "read_text", _ki_during_probe)
+            with pytest.raises(KeyboardInterrupt) as exc_info:
+                SweepEngine(backend).run(
+                    plan,
+                    tmp_path / f"runs_{idx}",
+                    on_chunk=(lambda ch: observed_chunks.append(ch.chunk_id)) if with_obs else None,
+                )
+
+        assert state == {"renamed": True, "second_ki": True}, state
+        exc = exc_info.value
+        assert getattr(exc, "commit_state_uncertain", False) is True
+        assert getattr(exc, "final_state", None) == "UNKNOWN"
+        run_dir = getattr(exc, "run_dir", None)
+        assert run_dir is not None
+        rec = RunStore.recover(run_dir)
+        assert rec.status["state"] == "COMPLETED"
+        assert rec.status_valid is True
+        assert rec.shutdown_verified is True
+        assert rec.is_clean is True
+        assert len(rec.dataframe) == 10
+
+    # Repeated SDK finalize/checkpoint on committed or uncertain store raises StorageError.
+    compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory())
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_clean = SweepEngine(
+        E5270BBackend("MOCK::REFINALIZE", transport_factory=lambda _r, _t: MockVisaTransport(emu2))
+    ).run(plan, tmp_path / "clean_sdk")
+    store_clean = RunStore.create_run(
+        tmp_path / "sdk_direct", compiled, default_lab_e5270b_inventory(), plan
+    )
+    # Copy chunk 0 from clean run to exercise full committed + uncertain transitions directly.
+    store_clean._committed_ids = {0}
+    store_clean._completed_chunks = 1
+    store_clean._incomplete_chunks = 0
+    store_clean._last_chunk_id = 0
+    (store_clean.raw_dir / "chunk_000000.txt").write_bytes(
+        (res_clean.run_dir / "raw" / "chunk_000000.txt").read_bytes()
+    )
+    store_clean.data_csv_path.write_bytes((res_clean.run_dir / "data.csv").read_bytes())
+    store_clean.chunks_path.write_bytes((res_clean.run_dir / "chunks.jsonl").read_bytes())
+    ok_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="verified",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        err_response="0,0,0,0",
+    )
+    assert store_clean.finalize("COMPLETED", shutdown_report=ok_sd) == "COMPLETED"
+    with pytest.raises(StorageError, match="completed_commit_state='committed'"):
+        store_clean.finalize("FAILED", shutdown_report=ok_sd, error="late")
+    with pytest.raises(StorageError, match="completed_commit_state='committed'"):
+        store_clean.checkpoint_shutdown(shutdown_report=ok_sd)
+    assert json.loads(store_clean.status_path.read_text(encoding="utf-8"))["state"] == "COMPLETED"
+
+    store_clean._completed_commit_state = "uncertain"
+    with pytest.raises(StorageError, match="completed_commit_state='uncertain'"):
+        store_clean.finalize("FAILED", shutdown_report=ok_sd, error="late")
+    with pytest.raises(StorageError, match="completed_commit_state='uncertain'"):
+        store_clean.checkpoint_shutdown(shutdown_report=ok_sd)
+    assert json.loads(store_clean.status_path.read_text(encoding="utf-8"))["state"] == "COMPLETED"
+
+
+def test_successful_finalization_fails_on_missing_or_torn_journal_while_failed_run_preserves_counts(
+    tmp_path,
+):
+    """Completed sweeps fail exit=2 on torn/missing chunks.jsonl; already-failed keeps counts."""
+    from pyvar3.cli import main as cli_main
+    from pyvar3.experiment.plan import OuterVoltageAxis
+
+    plan = ExperimentPlan(
+        name="journal_evidence_strict",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Return", values_v=(0.0, 0.1), current_compliance_a=0.01
+            ),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # (a) Torn chunks.jsonl on a healthy sweep fails with StorageError / CLI exit 2 (not 0).
+    plan_file = tmp_path / "journal_plan.json"
+    plan_file.write_bytes(json.dumps(plan.to_dict(), indent=2).encode("utf-8"))
+    orig_finalize = RunStore.finalize
+
+    def _corrupt_journal_before_finalize(mode: str):
+        seen = {"done": False}
+
+        def _hook(self, req_state, **kwargs):
+            if not seen["done"] and req_state == "COMPLETED":
+                seen["done"] = True
+                if mode == "torn":
+                    lines = self.chunks_path.read_bytes().splitlines()
+                    self.chunks_path.write_bytes(lines[0] + b'\n{"chunk_id": 1, "truncated')
+                elif mode == "missing":
+                    self.chunks_path.unlink()
+            return orig_finalize(self, req_state, **kwargs)
+
+        return _hook
+
+    orig_run_finalize = SweepEngine
+    del orig_run_finalize
+    import unittest.mock as mock
+
+    for mode, expected_cnt in (("torn", 1), ("missing", 0)):
+        out_dir = tmp_path / f"cli_{mode}"
+        with mock.patch.object(
+            RunStore, "finalize", _corrupt_journal_before_finalize(mode)
+        ):
+            rc = cli_main(
+                [
+                    "run",
+                    str(plan_file),
+                    "--resource",
+                    "sim://e5270b-resistor",
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+        assert rc == 2
+        run_dir = next(p for p in out_dir.iterdir() if p.is_dir())
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        assert st["state"] == "FAILED", st
+        assert st["completed_chunks"] == expected_cnt, st
+        rec = RunStore.recover(run_dir)
+        assert rec.shutdown_verified is True
+
+    # (b) Already-failed run with torn or missing journal keeps FAILED + best-effort counts.
+    for fail_mode, exp_fail_cnt in (("torn", 1), ("missing", 0)):
+        compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory())
+        store = RunStore.create_run(
+            tmp_path / f"already_failed_{fail_mode}",
+            compiled,
+            default_lab_e5270b_inventory(),
+            plan,
+        )
+        emu_f = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        res_good = SweepEngine(
+            E5270BBackend(
+                f"MOCK::FAIL_{fail_mode}", transport_factory=lambda _r, _t: MockVisaTransport(emu_f)
+            )
+        ).run(plan, tmp_path / f"seed_{fail_mode}")
+        good_lines = (res_good.run_dir / "chunks.jsonl").read_bytes().splitlines()
+        if fail_mode == "torn":
+            store.chunks_path.write_bytes(good_lines[0] + b'\n{"chunk_id": 1, "truncated')
+        sd = ShutdownReport(
+            confirmed_safe=True,
+            reason="verified",
+            steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+            err_response="0,0,0,0",
+        )
+        st_name = store.finalize("FAILED", shutdown_report=sd, error="primary sweep error")
+        assert st_name == "FAILED"
+        disk_st = json.loads(store.status_path.read_text(encoding="utf-8"))
+        assert disk_st["state"] == "FAILED"
+        assert disk_st["completed_chunks"] == exp_fail_cnt

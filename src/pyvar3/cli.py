@@ -6,10 +6,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError, PyVARError
+from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError, PyVARError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import ExperimentPlan
 from pyvar3.hil.bringup import (
@@ -39,7 +39,18 @@ from pyvar3.storage.run_store import RunStore
 
 
 def _load_plan(path: str) -> ExperimentPlan:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise PlanValidationError([f"Duplicate JSON key {k!r} in plan {path}"])
+            out[k] = v
+        return out
+
+    raw = json.loads(
+        Path(path).read_text(encoding="utf-8"),
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
     return ExperimentPlan.from_dict(raw)
 
 

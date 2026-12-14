@@ -403,6 +403,16 @@ class ConstantBias:
         )
 
 
+def _canonical_differential_pair(pair_key: str) -> tuple[str, str] | None:
+    for sep in ("-", "/"):
+        if sep in pair_key:
+            left, right = (p.strip() for p in pair_key.split(sep, 1))
+            if left and right:
+                a, b = sorted((left, right))
+                return (a, b)
+    return None
+
+
 @dataclass(frozen=True)
 class ProtectionPolicy:
     """DUT-specific electrical safety envelopes enforced prior to energizing."""
@@ -427,7 +437,9 @@ class ProtectionPolicy:
         ctx = "protection"
         _reject_unknown_keys(d, _PROTECTION_ALLOWED_KEYS, ctx)
 
-        def _float_map(key: str, *, required: bool) -> dict[str, float]:
+        def _float_map(
+            key: str, *, required: bool, check_diff_pairs: bool = False
+        ) -> dict[str, float]:
             if key not in d:
                 if required:
                     raise PlanValidationError([f"{ctx} missing required field {key!r}"])
@@ -436,6 +448,8 @@ class ProtectionPolicy:
             if not isinstance(raw, dict):
                 raise PlanValidationError([f"{ctx}.{key} must be an object"])
             out: dict[str, float] = {}
+            seen_raw_by_norm: dict[str, str] = {}
+            seen_raw_by_pair: dict[tuple[str, str], str] = {}
             for k, v in raw.items():
                 if not isinstance(k, str) or not k.strip():
                     raise PlanValidationError([f"{ctx}.{key} has invalid key {k!r}"])
@@ -445,13 +459,36 @@ class ProtectionPolicy:
                     or not math.isfinite(float(v))
                 ):
                     raise PlanValidationError([f"{ctx}.{key}[{k!r}] must be finite number"])
-                out[k.strip()] = float(v)
+                norm = k.strip()
+                if norm in seen_raw_by_norm:
+                    raise PlanValidationError(
+                        [
+                            f"{ctx}.{key} has duplicate normalized key {norm!r} "
+                            f"({seen_raw_by_norm[norm]!r} vs {k!r})"
+                        ]
+                    )
+                if check_diff_pairs:
+                    pair = _canonical_differential_pair(norm)
+                    if pair is not None and pair in seen_raw_by_pair:
+                        raise PlanValidationError(
+                            [
+                                f"{ctx}.{key} has duplicate differential pair "
+                                f"{pair[0]!r}-{pair[1]!r} "
+                                f"({seen_raw_by_pair[pair]!r} vs {k!r})"
+                            ]
+                        )
+                    if pair is not None:
+                        seen_raw_by_pair[pair] = k
+                seen_raw_by_norm[norm] = k
+                out[norm] = float(v)
             return out
 
         return cls(
             max_abs_voltage_by_role=_float_map("max_abs_voltage_by_role", required=True),
             max_abs_current_by_role=_float_map("max_abs_current_by_role", required=True),
-            max_differential_voltage=_float_map("max_differential_voltage", required=False),
+            max_differential_voltage=_float_map(
+                "max_differential_voltage", required=False, check_diff_pairs=True
+            ),
             require_explicit_compliance=_req_bool(
                 d, "require_explicit_compliance", ctx, default=True
             ),

@@ -445,6 +445,23 @@ def _detect_pyvar3_git_commit() -> str:
     return "unknown"
 
 
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class _JournalAudit:
+    """Non-mutating snapshot of chunks.jsonl integrity and record counts."""
+
+    exists: bool
+    unreadable_error: str | None
+    corrupt_lines: int
+    duplicate_ids: int
+    committed_ids: set[int]
+    completed: int
+    incomplete: int
+    last_cid: int | None
+
+
 def _detect_working_dir_git_commit() -> str | None:
     """Return short HEAD SHA of the current working directory if inside a git repo."""
     try:
@@ -2051,18 +2068,49 @@ class RunStore:
         )
         self._manifest_sha256: str | None = None
 
-    def _reconcile_counters_from_journal(self) -> None:
-        """Reconcile committed counters from chunks.jsonl so status stays consistent."""
+    def _audit_journal(self) -> _JournalAudit:
+        """Inspect chunks.jsonl without mutating in-memory RunStore state."""
+        if not self.chunks_path.exists():
+            return _JournalAudit(
+                exists=False,
+                unreadable_error=None,
+                corrupt_lines=0,
+                duplicate_ids=0,
+                committed_ids=set(),
+                completed=0,
+                incomplete=0,
+                last_cid=None,
+            )
+        if not self.chunks_path.is_file():
+            return _JournalAudit(
+                exists=True,
+                unreadable_error="chunks.jsonl is not a regular file",
+                corrupt_lines=0,
+                duplicate_ids=0,
+                committed_ids=set(),
+                completed=0,
+                incomplete=0,
+                last_cid=None,
+            )
         try:
-            if not self.chunks_path.is_file():
-                return
             raw_lines = self.chunks_path.read_bytes().splitlines()
-        except OSError:
-            return
+        except OSError as exc:
+            return _JournalAudit(
+                exists=True,
+                unreadable_error=str(exc),
+                corrupt_lines=0,
+                duplicate_ids=0,
+                committed_ids=set(),
+                completed=0,
+                incomplete=0,
+                last_cid=None,
+            )
 
         committed_ids: set[int] = set()
         completed = 0
         incomplete = 0
+        corrupt_lines = 0
+        duplicate_ids = 0
         last_cid: int | None = None
         for raw_line in raw_lines:
             if not raw_line.strip():
@@ -2070,13 +2118,17 @@ class RunStore:
             try:
                 rec = json.loads(raw_line.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
+                corrupt_lines += 1
                 continue
             if not isinstance(rec, dict):
+                corrupt_lines += 1
                 continue
             cid = rec.get("chunk_id")
             if isinstance(cid, bool) or not isinstance(cid, int) or cid < 0:
+                corrupt_lines += 1
                 continue
             if cid in committed_ids:
+                duplicate_ids += 1
                 continue
             raw_rel = rec.get("raw_file")
             if (
@@ -2086,11 +2138,14 @@ class RunStore:
                 or Path(raw_rel).is_absolute()
                 or ".." in raw_rel.replace("\\", "/").split("/")
             ):
+                corrupt_lines += 1
                 continue
             row_count = rec.get("row_count", 0)
             if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
+                corrupt_lines += 1
                 continue
             if "is_complete" in rec and not isinstance(rec["is_complete"], bool):
+                corrupt_lines += 1
                 continue
             committed_ids.add(cid)
             last_cid = cid
@@ -2099,10 +2154,23 @@ class RunStore:
             else:
                 incomplete += 1
 
-        self._committed_ids = committed_ids
-        self._completed_chunks = completed
-        self._incomplete_chunks = incomplete
-        self._last_chunk_id = last_cid
+        return _JournalAudit(
+            exists=True,
+            unreadable_error=None,
+            corrupt_lines=corrupt_lines,
+            duplicate_ids=duplicate_ids,
+            committed_ids=committed_ids,
+            completed=completed,
+            incomplete=incomplete,
+            last_cid=last_cid,
+        )
+
+    def _best_effort_counts_from_audit(
+        self, audit: _JournalAudit
+    ) -> tuple[int, int, int | None]:
+        if audit.unreadable_error is not None:
+            return self._completed_chunks, self._incomplete_chunks, self._last_chunk_id
+        return audit.completed, audit.incomplete, audit.last_cid
 
     @property
     def completed_commit_state(self) -> Literal["not_committed", "committed", "uncertain"]:
@@ -2169,6 +2237,9 @@ class RunStore:
         shutdown_report: ShutdownReport | None,
         error: str | None,
         close_errors: Sequence[str] = (),
+        completed_chunks: int | None = None,
+        incomplete_chunks: int | None = None,
+        last_chunk_id: Any = _UNSET,
         on_replace_attempted: Callable[[], None] | None = None,
         on_replaced: Callable[[], None] | None = None,
     ) -> None:
@@ -2177,9 +2248,15 @@ class RunStore:
             "state": state,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
             "expected_chunks": self.expected_chunks,
-            "completed_chunks": self._completed_chunks,
-            "incomplete_chunks": self._incomplete_chunks,
-            "last_chunk_id": self._last_chunk_id,
+            "completed_chunks": (
+                self._completed_chunks if completed_chunks is None else completed_chunks
+            ),
+            "incomplete_chunks": (
+                self._incomplete_chunks if incomplete_chunks is None else incomplete_chunks
+            ),
+            "last_chunk_id": (
+                self._last_chunk_id if last_chunk_id is _UNSET else last_chunk_id
+            ),
             "manifest_sha256": self._manifest_sha256,
             "error": error,
             "close_errors": list(close_errors),
@@ -2278,7 +2355,12 @@ class RunStore:
                 self._incomplete_chunks += 1
             _fsync_directory(self.run_dir)
         except OSError as exc:
-            self._reconcile_counters_from_journal()
+            audit = self._audit_journal()
+            if audit.unreadable_error is None:
+                self._committed_ids = set(audit.committed_ids)
+                self._completed_chunks = audit.completed
+                self._incomplete_chunks = audit.incomplete
+                self._last_chunk_id = audit.last_cid
             raise StorageError(
                 f"Failed committing chunk {chunk.chunk_id} to chunks.jsonl: {exc}"
             ) from exc
@@ -2301,7 +2383,13 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Record verified electrical shutdown state before blocking on user callbacks."""
-        self._reconcile_counters_from_journal()
+        if self._completed_commit_state in ("committed", "uncertain"):
+            raise StorageError(
+                "Cannot checkpoint shutdown on RunStore with "
+                f"completed_commit_state={self._completed_commit_state!r}"
+            )
+        audit = self._audit_journal()
+        completed_cnt, incomplete_cnt, last_cid = self._best_effort_counts_from_audit(audit)
         if not shutdown_report.confirmed_safe:
             err_msg = "; ".join(shutdown_report.errors) or shutdown_report.reason
             self._write_status(
@@ -2309,6 +2397,9 @@ class RunStore:
                 shutdown_report=shutdown_report,
                 error=err_msg,
                 close_errors=close_errors,
+                completed_chunks=completed_cnt,
+                incomplete_chunks=incomplete_cnt,
+                last_chunk_id=last_cid,
             )
             return "UNKNOWN_OUTPUT_STATE"
         if close_errors:
@@ -2321,6 +2412,9 @@ class RunStore:
                 shutdown_report=shutdown_report,
                 error=close_msg,
                 close_errors=close_errors,
+                completed_chunks=completed_cnt,
+                incomplete_chunks=incomplete_cnt,
+                last_chunk_id=last_cid,
             )
             return "FAILED"
         self._write_status(
@@ -2328,6 +2422,9 @@ class RunStore:
             shutdown_report=shutdown_report,
             error=None,
             close_errors=(),
+            completed_chunks=completed_cnt,
+            incomplete_chunks=incomplete_cnt,
+            last_chunk_id=last_cid,
         )
         return "FINALIZING"
 
@@ -2358,10 +2455,16 @@ class RunStore:
             self._completed_commit_state = "uncertain"
             self._finalized = True
             return "uncertain"
-        if isinstance(payload, dict) and payload.get("state") == "COMPLETED":
+        if not isinstance(payload, dict):
+            self._completed_commit_state = "uncertain"
+            self._finalized = True
+            return "uncertain"
+        if payload.get("state") == "COMPLETED":
             self._completed_commit_state = "committed"
             self._finalized = True
             return "committed"
+        self._completed_commit_state = "not_committed"
+        self._finalized = False
         return "not_committed"
 
     def finalize(
@@ -2373,14 +2476,64 @@ class RunStore:
         close_errors: Sequence[str] = (),
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
-        self._reconcile_counters_from_journal()
+        if self._completed_commit_state in ("committed", "uncertain"):
+            raise StorageError(
+                "Cannot finalize RunStore with "
+                f"completed_commit_state={self._completed_commit_state!r}"
+            )
+        is_successful_completion = (
+            requested_state == "COMPLETED"
+            and shutdown_report.confirmed_safe
+            and error is None
+            and not close_errors
+        )
+        audit = self._audit_journal()
+        if is_successful_completion:
+            if audit.unreadable_error is not None:
+                raise StorageError(
+                    "Cannot finalize COMPLETED: unreadable chunks.jsonl: "
+                    f"{audit.unreadable_error}"
+                )
+            if audit.corrupt_lines > 0 or audit.duplicate_ids > 0:
+                raise StorageError(
+                    "Cannot finalize COMPLETED: chunks.jsonl has "
+                    f"{audit.corrupt_lines} corrupt and "
+                    f"{audit.duplicate_ids} duplicate record(s)"
+                )
+            if not audit.exists and (self._committed_ids or self.expected_chunks > 0):
+                raise StorageError("Cannot finalize COMPLETED: chunks.jsonl is missing")
+            if (
+                audit.committed_ids != self._committed_ids
+                or audit.completed != self._completed_chunks
+                or audit.incomplete != self._incomplete_chunks
+            ):
+                raise StorageError(
+                    "Cannot finalize COMPLETED: chunks.jsonl evidence "
+                    f"({audit.completed} complete, {audit.incomplete} incomplete, "
+                    f"{len(audit.committed_ids)} ids) disagrees with in-memory committed state "
+                    f"({self._completed_chunks} complete, {self._incomplete_chunks} incomplete, "
+                    f"{len(self._committed_ids)} ids)"
+                )
+            out_completed = audit.completed
+            out_incomplete = audit.incomplete
+            out_last_cid = audit.last_cid
+        else:
+            out_completed, out_incomplete, out_last_cid = self._best_effort_counts_from_audit(
+                audit
+            )
+            if audit.unreadable_error is None:
+                self._committed_ids = set(audit.committed_ids)
+                self._completed_chunks = audit.completed
+                self._incomplete_chunks = audit.incomplete
+                self._last_chunk_id = audit.last_cid
+
         if not shutdown_report.confirmed_safe:
             final_state = "UNKNOWN_OUTPUT_STATE"
         elif requested_state == "FAILED":
             final_state = "FAILED"
         elif (
-            self._incomplete_chunks > 0
-            or self._completed_chunks < self.expected_chunks
+            out_incomplete > 0
+            or out_completed < self.expected_chunks
             or requested_state == "ABORTED"
         ):
             final_state = "ABORTED"
@@ -2396,6 +2549,9 @@ class RunStore:
         def _mark_replace_attempted() -> None:
             nonlocal replace_attempted
             replace_attempted = True
+            if final_state == "COMPLETED":
+                self._completed_commit_state = "uncertain"
+                self._finalized = True
 
         def _mark_completed_replaced() -> None:
             if final_state == "COMPLETED":
@@ -2408,6 +2564,9 @@ class RunStore:
                 shutdown_report=shutdown_report,
                 error=error,
                 close_errors=close_errors,
+                completed_chunks=out_completed,
+                incomplete_chunks=out_incomplete,
+                last_chunk_id=out_last_cid,
                 on_replace_attempted=(
                     _mark_replace_attempted if final_state == "COMPLETED" else None
                 ),
@@ -2416,7 +2575,7 @@ class RunStore:
         except BaseException:
             if (
                 final_state == "COMPLETED"
-                and self._completed_commit_state != "committed"
+                and self._completed_commit_state == "uncertain"
                 and replace_attempted
             ):
                 self._probe_completed_commit_once()

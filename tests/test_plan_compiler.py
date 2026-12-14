@@ -1,6 +1,7 @@
 """Tests for ExperimentPlan schema validation and PlanCompiler safety gates (Issues #6, #12)."""
 
 import copy
+import json
 import math
 
 import pytest
@@ -684,3 +685,86 @@ def test_compiler_rejects_padded_sdk_terminal_roles():
     )
     with pytest.raises(PlanValidationError, match="leading or trailing whitespace"):
         PlanCompiler.compile(padded_plan, default_lab_e5270b_inventory())
+
+
+def test_protection_maps_reject_duplicate_normalized_keys_and_json_duplicates(tmp_path):
+    """Duplicate normalized or unordered differential protection keys are rejected."""
+    import copy
+
+    from pyvar3.cli import _load_plan
+    from pyvar3.cli import main as cli_main
+
+    base_dict = _base_plan_dict()
+
+    for map_key in ("max_abs_voltage_by_role", "max_abs_current_by_role"):
+        for pair in (
+            {"Gate": 0.5, " Gate ": 5.0, "Drain": 5.0, "Source": 1.0, "Bulk": 1.0},
+            {" Gate ": 5.0, "Gate": 0.5, "Drain": 5.0, "Source": 1.0, "Bulk": 1.0},
+        ):
+            bad_dict = copy.deepcopy(base_dict)
+            bad_dict["protection"][map_key] = pair
+            with pytest.raises(PlanValidationError, match="duplicate normalized key"):
+                ExperimentPlan.from_dict(bad_dict)
+
+    for diff_map in (
+        {"Gate-Source": 0.5, " Gate - Source ": 5.0},
+        {"Gate-Source": 0.5, "Source-Gate": 5.0},
+        {"Gate-Source": 0.5, "Gate/Source": 5.0},
+    ):
+        bad_dict = copy.deepcopy(base_dict)
+        bad_dict["protection"]["max_differential_voltage"] = diff_map
+        with pytest.raises(PlanValidationError, match="duplicate"):
+            ExperimentPlan.from_dict(bad_dict)
+
+    # Direct Python SDK ProtectionPolicy instances are also rejected by PlanCompiler.compile().
+    sdk_padded_map = ExperimentPlan(
+        name="sdk_padded_prot",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 0.5, " Force ": 5.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+    )
+    with pytest.raises(PlanValidationError, match="duplicate normalized key"):
+        PlanCompiler.compile(sdk_padded_map, default_lab_e5270b_inventory())
+
+    sdk_dup_diff = ExperimentPlan(
+        name="sdk_dup_diff",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=9, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            max_differential_voltage={"Force-Return": 0.5, "Return-Force": 5.0},
+        ),
+    )
+    with pytest.raises(PlanValidationError, match="duplicate differential pair"):
+        PlanCompiler.compile(sdk_dup_diff, default_lab_e5270b_inventory())
+
+    # CLI _load_plan rejects duplicate literal JSON keys before overwriting earlier limits.
+    dup_json = tmp_path / "dup_keys.json"
+    txt = json.dumps(base_dict, indent=2)
+    txt = txt.replace(
+        '"Gate": 2.0,',
+        '"Gate": 0.5,\n      "Gate": 5.0,',
+        1,
+    )
+    dup_json.write_bytes(txt.encode("utf-8"))
+    with pytest.raises(PlanValidationError, match="Duplicate JSON key"):
+        _load_plan(str(dup_json))
+    assert cli_main(["validate", str(dup_json)]) == 2

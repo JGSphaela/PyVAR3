@@ -39,6 +39,7 @@ from pyvar3.instruments.safety import (
     _WorkerSigintGuard,
     assert_bridge_cancellation_healthy,
     attach_exception_note,
+    attest_bridge_wakeup_ownership,
 )
 from pyvar3.storage.dataframe import build_chunk_dataframe
 from pyvar3.storage.run_store import RunStore, SweepChunk
@@ -460,7 +461,8 @@ class SweepCallbackQueue:
                         "Worker SIGINT guard failed to arm before VISA worker launch"
                     )
                 try:
-                    caller_ctx = contextvars.copy_context()
+                    with attest_bridge_wakeup_ownership(token):
+                        caller_ctx = contextvars.copy_context()
                     run_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
                     worker_entered = threading.Event()
                     worker_started = False
@@ -1025,6 +1027,7 @@ class SweepEngine:
             last_auto_aborted_by_instrument = False
             last_instrument_errors: tuple[int, ...] = ()
             shutdown_report: ShutdownReport | None = None
+            shutdown_report_gen: tuple[int, int] | None = None
             run_t0 = time.monotonic()
             _max_shutdown_attempts = 2
             shutdown_attempts = 0
@@ -1125,7 +1128,7 @@ class SweepEngine:
                 *,
                 max_attempts: int = _max_shutdown_attempts,
             ) -> ShutdownReport:
-                nonlocal primary_exc
+                nonlocal primary_exc, shutdown_report_gen
                 attempts_here = 0
                 report: ShutdownReport | None = None
                 last_exc: Exception | None = None
@@ -1133,7 +1136,12 @@ class SweepEngine:
                     attempts_here += 1
                     report, last_exc = _attempt_verified_shutdown(sd_reason)
                     if report.confirmed_safe:
+                        shutdown_report_gen = (
+                            self.backend.session_generation,
+                            self.backend.energization_generation,
+                        )
                         return report
+                    shutdown_report_gen = None
                     if (
                         not self.backend.session.is_open
                         or attempts_here >= max_attempts
@@ -1648,8 +1656,31 @@ class SweepEngine:
             )
             close_errors: tuple[str, ...] = ()
 
+            def _is_shutdown_report_fresh() -> bool:
+                return (
+                    shutdown_report is not None
+                    and shutdown_report.confirmed_safe
+                    and shutdown_report_gen
+                    == (
+                        self.backend.session_generation,
+                        self.backend.energization_generation,
+                    )
+                    and not self.backend.outputs_may_be_energized
+                    and not self.backend._acquisition_active
+                    and self.backend.session_unconfirmed_shutdown is None
+                    and not self.backend.safety_latch.has_in_memory_energized_state()
+                )
+
             def _run_electrical_teardown() -> None:
-                nonlocal shutdown_report, primary_exc, teardown_interrupt, teardown_sigint_state
+                nonlocal shutdown_report, shutdown_report_gen, primary_exc
+                nonlocal teardown_interrupt, teardown_sigint_state
+                if (
+                    shutdown_report is not None
+                    and shutdown_report.confirmed_safe
+                    and not _is_shutdown_report_fresh()
+                ):
+                    shutdown_report = None
+                    shutdown_report_gen = None
                 if shutdown_report is None:
                     if self.backend.outputs_may_be_energized:
                         shutdown_report = _ensure_verified_shutdown(reason)
@@ -1804,6 +1835,22 @@ class SweepEngine:
                         self.backend._close_if_generation(run_session_gen)
                     )
                 run_session_closed = True
+                if (
+                    shutdown_report is not None
+                    and shutdown_report.confirmed_safe
+                    and self.backend.safety_latch.in_memory_state
+                    == SafetyState.UNKNOWN_OUTPUT_STATE
+                ):
+                    extra_err = (
+                        self.backend.safety_latch._fault_reason
+                        or "Safety latch entered UNKNOWN_OUTPUT_STATE on session close"
+                    )
+                    shutdown_report = replace(
+                        shutdown_report,
+                        confirmed_safe=False,
+                        errors=tuple(dict.fromkeys((*shutdown_report.errors, extra_err))),
+                    )
+                    shutdown_report_gen = None
 
                 # Outputs are safe and VISA is closed: flush RunStore worker and commit
                 # status.json STILL under deferred SIGINT before joining user callbacks/hooks.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import json
 import logging
@@ -13,6 +14,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections import deque
 from contextlib import contextmanager
@@ -350,6 +352,7 @@ class _SigintWakeupHub:
         self._stopping = False
         self._watcher_failed = False
         self._wakeup_fd_displaced = False
+        self._hub_epoch = 0
         self._registered_wakeup_fd: int | None = None
         self._prev_wakeup_fd = -1
         self._r_fd: int | None = None
@@ -394,6 +397,10 @@ class _SigintWakeupHub:
                 )
                 th.start()
                 self._log_thread = th
+
+    @property
+    def hub_epoch(self) -> int:
+        return self._hub_epoch
 
     @property
     def _c_wakeup_live(self) -> bool:
@@ -789,6 +796,7 @@ class _SigintWakeupHub:
                 self._stopping = False
                 self._thread = None
                 self._close_transport_locked()
+                self._hub_epoch += 1
         return restore_hub_wakeups
 
     def _start_locked(self) -> None:
@@ -887,6 +895,8 @@ class _SigintWakeupHub:
                     self._registered_wakeup_fd = registered_fd
                     self._prev_wakeup_fd = prev_fd
                     self._wakeup_state = "live" if c_live else "inactive"
+                    if c_live:
+                        self._hub_epoch += 1
 
                 thread = threading.Thread(
                     target=self._watcher_loop,
@@ -1044,11 +1054,59 @@ _ACTIVE_BRIDGE_TOKENS_LOCK = threading.Lock()
 _ACTIVE_BRIDGE_TOKENS: list[tuple[Any, CancellationToken]] = []
 
 
+@dataclass(frozen=True)
+class _MainThreadWakeupAttestation:
+    token: CancellationToken
+    hub_epoch: int
+    bridge_ids: frozenset[int]
+    attested_monotonic: float
+
+
+_MAIN_THREAD_WAKEUP_ATTESTATION: contextvars.ContextVar[
+    _MainThreadWakeupAttestation | None
+] = contextvars.ContextVar("pyvar3_main_thread_wakeup_attestation", default=None)
+
+
 def _is_token_covered_by_bridge(token: CancellationToken | None) -> bool:
     if token is None:
         return False
     with _ACTIVE_BRIDGE_TOKENS_LOCK:
         return any(t is token for _bridge, t in _ACTIVE_BRIDGE_TOKENS)
+
+
+@contextmanager
+def attest_bridge_wakeup_ownership(token: CancellationToken | None) -> Iterator[None]:
+    """Attest live main-thread SIGINT wakeup ownership for worker inheritance."""
+    if token is None:
+        yield
+        return
+    with _ACTIVE_BRIDGE_TOKENS_LOCK:
+        covering_ids = frozenset(
+            id(bridge) for bridge, t in _ACTIVE_BRIDGE_TOKENS if t is token
+        )
+    if not covering_ids:
+        yield
+        return
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError(
+            "Worker thread cannot attest SIGINT wakeup FD ownership without the main thread"
+        )
+    assert_bridge_cancellation_healthy(token)
+    with _ACTIVE_BRIDGE_TOKENS_LOCK:
+        covering_ids = frozenset(
+            id(bridge) for bridge, t in _ACTIVE_BRIDGE_TOKENS if t is token
+        )
+    att = _MainThreadWakeupAttestation(
+        token=token,
+        hub_epoch=_SIGINT_WAKEUP_HUB.hub_epoch,
+        bridge_ids=covering_ids,
+        attested_monotonic=time.monotonic(),
+    )
+    ctx_tok = _MAIN_THREAD_WAKEUP_ATTESTATION.set(att)
+    try:
+        yield
+    finally:
+        _MAIN_THREAD_WAKEUP_ATTESTATION.reset(ctx_tok)
 
 
 def assert_bridge_cancellation_healthy(token: CancellationToken | None) -> None:
@@ -1072,6 +1130,19 @@ def assert_bridge_cancellation_healthy(token: CancellationToken | None) -> None:
         raise RuntimeError(
             "Inherited SigintCancellationBridge lacks healthy C-level SIGINT wakeup"
         )
+    if threading.current_thread() is not threading.main_thread():
+        att = _MAIN_THREAD_WAKEUP_ATTESTATION.get()
+        expected_ids = frozenset(id(bridge) for bridge in covering)
+        if (
+            att is None
+            or att.token is not token
+            or att.hub_epoch != _SIGINT_WAKEUP_HUB.hub_epoch
+            or att.bridge_ids != expected_ids
+        ):
+            raise RuntimeError(
+                "Worker thread cannot verify SIGINT wakeup FD ownership without a current "
+                "main-thread attestation"
+            )
 
 
 class _WorkerSigintGuard:
@@ -1234,6 +1305,8 @@ class _WorkerSigintGuard:
     def __enter__(self) -> _WorkerSigintGuard:
         global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_RECEIVED, _SIGINT_DEFER_PREV_HANDLER
         if threading.current_thread() is not threading.main_thread():
+            if _is_token_covered_by_bridge(self._token):
+                assert_bridge_cancellation_healthy(self._token)
             return self
 
         self._reader_failed_reason = None

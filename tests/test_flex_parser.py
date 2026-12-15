@@ -878,27 +878,92 @@ def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mi
     from pyvar3.sim.transport import MockVisaTransport
     from pyvar3.storage.run_store import RunStore
 
-    assert pcomp_dynamic_range_active(power_compliance_w=1.0) is True
+    # Keysight WV pp. 4-147–4-148: Pcomp only switches >= 20 V when BOTH
+    # Icomp > max_i(normal_range) AND Pcomp/|V_step| > max_i(normal_range).
     assert pcomp_dynamic_range_active(power_compliance_w=None) is False
-    # WV with Pcomp switches dynamically >= 20 V (1 mV resolution even on range=11 or 0.1 V).
+    assert (
+        pcomp_dynamic_range_active(
+            0.1,
+            source_range_code=11,
+            source_module_type=SMUModuleType.E5287A,
+            sweep_peak_v=0.1005,
+            power_compliance_w=1.0,
+            current_compliance_a=0.05,
+        )
+        is False
+    )
+    assert (
+        pcomp_dynamic_range_active(
+            10.0,
+            source_range_code=0,
+            source_module_type=SMUModuleType.E5287A,
+            sweep_peak_v=100.0,
+            power_compliance_w=2.0,
+            current_compliance_a=0.1,
+        )
+        is True
+    )
+    assert (
+        pcomp_dynamic_range_active(
+            100.0,
+            source_range_code=0,
+            source_module_type=SMUModuleType.E5287A,
+            sweep_peak_v=100.0,
+            power_compliance_w=2.0,
+            current_compliance_a=0.1,
+        )
+        is False
+    )
+    assert (
+        pcomp_dynamic_range_active(
+            10.0,
+            source_range_code=0,
+            source_module_type=SMUModuleType.E5287A,
+            sweep_peak_v=100.0,
+            power_compliance_w=2.0,
+            current_compliance_a=0.015,
+        )
+        is False
+    )
+
+    # 100.0 -> 100.5 mV on 2 V range stays 100 uV resolution even with Pcomp=1 W, 50 mA!
     assert source_dac_resolution_v(
         0.1,
         source_range_code=11,
         source_module_type=SMUModuleType.E5287A,
+        sweep_peak_v=0.1005,
         power_compliance_w=1.0,
         current_compliance_a=0.05,
-    ) == pytest.approx(1e-3)
+    ) == pytest.approx(100e-6)
+    # 0 -> 100 V sweep at 100 mA and 2 W Pcomp switches >= 20 V on lower voltage steps.
     assert source_dac_resolution_v(
-        50.0,
+        10.0,
         source_range_code=0,
         source_module_type=SMUModuleType.E5287A,
-        power_compliance_w=1.0,
-        current_compliance_a=0.05,
+        sweep_peak_v=100.0,
+        power_compliance_w=2.0,
+        current_compliance_a=0.1,
+    ) == pytest.approx(1e-3)
+    assert source_dac_resolution_v(
+        30.0,
+        source_range_code=0,
+        source_module_type=SMUModuleType.E5287A,
+        sweep_peak_v=100.0,
+        power_compliance_w=2.0,
+        current_compliance_a=0.1,
+    ) == pytest.approx(2e-3)
+    assert source_dac_resolution_v(
+        100.0,
+        source_range_code=0,
+        source_module_type=SMUModuleType.E5287A,
+        sweep_peak_v=100.0,
+        power_compliance_w=2.0,
+        current_compliance_a=0.1,
     ) == pytest.approx(5e-3)
 
     inv = default_lab_e5270b_inventory()
-    plan_pcomp_fine = ExperimentPlan(
-        name="pcomp_500uv_unverifiable",
+    plan_2v_pcomp = ExperimentPlan(
+        name="pcomp_500uv_stays_2v",
         instrument_family=InstrumentFamily.E5270B,
         terminals=(
             TerminalMapping(role="Force", slot=4, measure_current=True),
@@ -920,7 +985,50 @@ def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mi
         ),
         acquisition=AcquisitionSettings(output_format=21),
     )
-    comp = PlanCompiler.compile(plan_pcomp_fine, inv)
+    comp_ok = PlanCompiler.compile(plan_2v_pcomp, inv)
+    assert not any("cannot be distinguished" in w for w in comp_ok.warnings)
+    emu_ok = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_ok = SweepEngine(
+        E5270BBackend(
+            "MOCK::PCOMP_2V_OK",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu_ok),
+        )
+    ).run(plan_2v_pcomp, tmp_path / "pcomp_2v_ok")
+    assert res_ok.final_state == "COMPLETED"
+    rec_ok = RunStore.recover(res_ok.run_dir)
+    assert rec_ok.is_clean is True
+    assert rec_ok.dataframe["reported_Force_V"].tolist() == pytest.approx([0.1000, 0.1005])
+
+    # Unverifiable 500 uV step when Pcomp dynamic >= 20 V ranging IS active (10->10.0005 V
+    # inside a 0..100 V style condition: range=14, 100 mA, 2 W).
+    plan_pcomp_unv = ExperimentPlan(
+        name="pcomp_500uv_unverifiable_hv",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=10.0000,
+            stop_v=10.0005,
+            steps=2,
+            source_range_code=14,
+            current_compliance_a=0.1,
+            power_compliance_w=2.0,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.1),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 20.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.11, "Return": 0.11},
+            max_differential_voltage={"Force-Return": 20.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    comp = PlanCompiler.compile(plan_pcomp_unv, inv)
     assert any("cannot be distinguished" in w for w in comp.warnings)
 
     emu = FlexInstrumentEmulator(
@@ -933,7 +1041,7 @@ def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mi
                 "MOCK::PCOMP_UNVERIFIABLE",
                 transport_factory=lambda _r, _t: MockVisaTransport(emu),
             )
-        ).run(plan_pcomp_fine, tmp_path / "pcomp_unv")
+        ).run(plan_pcomp_unv, tmp_path / "pcomp_unv")
     assert exc_pc.value.mode == "unverifiable_source_grid_resolution"
     assert RunStore.recover(exc_pc.value.run_dir).is_clean is False
 

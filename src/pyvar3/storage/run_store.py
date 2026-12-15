@@ -140,6 +140,25 @@ def _is_forensic_only_record(rec: dict[str, Any]) -> bool:
     )
 
 
+def _validate_forensic_only_record(rec: dict[str, Any]) -> str | None:
+    """Return error description when a forensic-only record violates zero-row contract."""
+    if not _is_forensic_only_record(rec):
+        return None
+    cid = rec.get("chunk_id")
+    rec_rows = rec.get("row_count", 0)
+    if (
+        rec_rows != 0
+        or rec.get("is_complete") is not False
+        or rec.get("incomplete_reason") != "abort_readback_error"
+    ):
+        return (
+            f"Forensic-only chunk {cid} has invalid row_count={rec_rows!r}, "
+            f"is_complete={rec.get('is_complete')!r}, "
+            f"or incomplete_reason={rec.get('incomplete_reason')!r}"
+        )
+    return None
+
+
 def _csv_col_dtypes(cols: Sequence[str]) -> dict[str, Any]:
     return {
         col: str for col in cols if col.startswith("status_") or col == "timestamp_utc"
@@ -2432,16 +2451,9 @@ def _validate_committed_chunks_against_spec(
 
         if cid in raw_map:
             if _is_forensic_only_record(rec):
-                if (
-                    rec_rows != 0
-                    or rec.get("is_complete") is not False
-                    or rec.get("incomplete_reason") != "abort_readback_error"
-                ):
-                    errors.append(
-                        f"Forensic-only chunk {cid} has invalid row_count={rec_rows!r}, "
-                        f"is_complete={rec.get('is_complete')!r}, "
-                        f"or incomplete_reason={rec.get('incomplete_reason')!r}"
-                    )
+                f_err = _validate_forensic_only_record(rec)
+                if f_err is not None:
+                    errors.append(f_err)
                 row_offset += rec_rows
                 continue
             rebuilt_df, raw_errs = _rebuild_single_chunk_from_raw(
@@ -4009,6 +4021,18 @@ class RunStore:
         else:
             integrity_errors.append("Missing chunks.jsonl")
 
+        forensic_cids: set[int] = set()
+        has_contradictory_forensic_rows = False
+        for rec in committed_records:
+            if _is_forensic_only_record(rec):
+                cid = int(rec["chunk_id"])
+                forensic_cids.add(cid)
+                f_err = _validate_forensic_only_record(rec)
+                if f_err is not None and f_err not in integrity_errors:
+                    integrity_errors.append(f_err)
+                if int(rec.get("row_count", 0)) > 0:
+                    has_contradictory_forensic_rows = True
+
         spec: RecoverySpec | None = None
         spec_error: str | None = None
         try:
@@ -4117,7 +4141,7 @@ class RunStore:
                             f"expected {expected_csv_sha}, got {actual_csv_sha}"
                         )
                         csv_checksums_ok = False
-                    elif cid in valid_domain_cids:
+                    elif cid in valid_domain_cids and cid not in forensic_cids:
                         verified_csv_slices[cid] = data_only_slice
                         verified_csv_row_counts[cid] = rec_rows
                         if idx == 0 and header_parse_ok:
@@ -4131,7 +4155,11 @@ class RunStore:
                 first_cols = [_csv_first_field(rec_b) for rec_b in raw_csv_records]
                 for rec in committed_records:
                     cid = int(rec["chunk_id"])
-                    if cid not in valid_domain_cids or cid in verified_csv_slices:
+                    if (
+                        cid not in valid_domain_cids
+                        or cid in verified_csv_slices
+                        or cid in forensic_cids
+                    ):
                         continue
                     rec_rows = int(rec.get("row_count", 0))
                     expected_csv_sha = rec.get("csv_sha256")
@@ -4191,6 +4219,7 @@ class RunStore:
                     for rec in committed_records
                     if (
                         int(rec["chunk_id"]) in valid_domain_cids
+                        and int(rec["chunk_id"]) not in forensic_cids
                         and int(rec["chunk_id"]) not in verified_csv_slices
                         and isinstance(rec.get("csv_sha256"), str)
                         and bool(rec.get("csv_sha256"))
@@ -4332,14 +4361,23 @@ class RunStore:
                                     check_coords=False,
                                     check_raw_name=False,
                                 )
-                            if any(
+                            if has_contradictory_forensic_rows:
+                                for f_err in fast_spec_errors:
+                                    if f_err not in integrity_errors:
+                                        integrity_errors.append(f_err)
+                                csv_prefix_ok = False
+                            elif any(
                                 "disagrees with verified raw" in err
                                 for err in fast_spec_errors
                             ) and spec is not None:
-                                integrity_errors.extend(fast_spec_errors)
+                                for f_err in fast_spec_errors:
+                                    if f_err not in integrity_errors:
+                                        integrity_errors.append(f_err)
                                 csv_prefix_ok = False
                             else:
-                                integrity_errors.extend(fast_spec_errors)
+                                for f_err in fast_spec_errors:
+                                    if f_err not in integrity_errors:
+                                        integrity_errors.append(f_err)
                                 df = prefix_df
                                 csv_prefix_ok = True
                     else:
@@ -4371,15 +4409,10 @@ class RunStore:
                 rec_rows = int(rec.get("row_count", 0))
                 if cid not in valid_domain_cids:
                     continue
-                if _is_forensic_only_record(rec):
-                    if (
-                        rec_rows != 0
-                        or rec.get("is_complete") is not False
-                        or rec.get("incomplete_reason") != "abort_readback_error"
-                    ):
-                        integrity_errors.append(
-                            f"Forensic-only chunk {cid} has invalid row_count/is_complete/reason"
-                        )
+                if cid in forensic_cids or _is_forensic_only_record(rec):
+                    f_err = _validate_forensic_only_record(rec)
+                    if f_err is not None and f_err not in integrity_errors:
+                        integrity_errors.append(f_err)
                     continue
                 if (
                     rec_rows == 0

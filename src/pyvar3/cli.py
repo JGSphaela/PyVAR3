@@ -26,7 +26,6 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
-from pyvar3.instruments.resource_id import resolve_visa_identity
 from pyvar3.instruments.safety import (
     CancellationToken,
     SafetyLatch,
@@ -253,8 +252,10 @@ def _cmd_recover(args: argparse.Namespace) -> int:
 
 def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
     if args.acknowledge_offline_note:
-        with exclusive_resource_guard(args.resource, allow_open_rm=True):
-            resolved_canon, aliases = resolve_visa_identity(args.resource, allow_open_rm=True)
+        with exclusive_resource_guard(args.resource, allow_open_rm=True) as (
+            resolved_canon,
+            aliases,
+        ):
             latch = SafetyLatch(args.resource)
             latch.bind_canonical_resource(resolved_canon, aliases=aliases)
             latch.acknowledge_recovery(args.acknowledge_offline_note)

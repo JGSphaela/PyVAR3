@@ -32,6 +32,7 @@ from pyvar3.instruments.capabilities import (
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
     check_source_grid_distinguishable,
+    possible_dac_voltages_v,
 )
 
 _MAX_BUFFER_ITEMS_E5270B = 34034  # E5260-90010 Error 260 limit
@@ -726,13 +727,16 @@ class PlanCompiler:
                 valid_max_diff[pair_key] = checked_d
 
         # Per-terminal voltage, compliance, power, and interlock validation.
-        role_specs: list[tuple[str, float | None, float | None, float, int]] = []
+        role_specs: list[tuple[str, float | None, float | None, tuple[float, ...], int]] = []
+        inner_raw_voltages = tuple(
+            dict.fromkeys([float(inner.start_v), float(inner.stop_v)] + list(inner_grid))
+        )
         role_specs.append(
             (
                 inner.role,
                 inner.current_compliance_a,
                 inner.power_compliance_w,
-                max(abs(inner.start_v), abs(inner.stop_v)),
+                inner_raw_voltages,
                 inner.source_range_code,
             )
         )
@@ -744,7 +748,7 @@ class PlanCompiler:
                     f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
                     f"source_range_code {src_rng}"
                 )
-            role_specs.append((role, icomp, None, max(abs(v) for v in vals), src_rng))
+            role_specs.append((role, icomp, None, tuple(float(v) for v in vals), src_rng))
         for role, (v, src_rng, icomp) in const_map.items():
             cap = slot_caps[role_to_slot[role]]
             raw_cap = inventory.slots[role_to_slot[role]]
@@ -753,30 +757,14 @@ class PlanCompiler:
                     f"Slot {cap.slot} ({cap.module_type.value}) cannot use "
                     f"source_range_code {src_rng}"
                 )
-            role_specs.append((role, icomp, None, abs(v), src_rng))
+            role_specs.append((role, icomp, None, (float(v),), src_rng))
 
         effective_icomp_by_role: dict[str, float] = {}
-        for role, raw_icomp, pcomp, peak_v, src_rng in role_specs:
+        role_zero_rng_by_role: dict[str, int] = {}
+        role_quantized_candidates: dict[str, tuple[float, ...]] = {}
+        for role, raw_icomp, pcomp, raw_voltages, src_rng in role_specs:
             cap = slot_caps[role_to_slot[role]]
-            if peak_v > cap.max_voltage_v:
-                safety_errors.append(
-                    f"{role}: peak voltage {peak_v} V exceeds {cap.module_type.value} hardware "
-                    f"limit {cap.max_voltage_v} V"
-                )
-            if peak_v > 42.0 and not allow_hv_confirmed:
-                safety_errors.append(
-                    f"{role}: peak voltage {peak_v} V exceeds 42 V interlock threshold "
-                    "(set allow_high_voltage_above_42v=true after verifying interlock)"
-                )
-            if role not in pol.max_abs_voltage_by_role:
-                safety_errors.append(
-                    f"Protection policy missing max_abs_voltage_by_role for {role!r}"
-                )
-            elif role in valid_max_v and peak_v > valid_max_v[role]:
-                safety_errors.append(
-                    f"{role}: peak voltage {peak_v} V exceeds protection limit "
-                    f"{valid_max_v[role]} V"
-                )
+            raw_cap = inventory.slots[role_to_slot[role]]
 
             pcomp_valid = False
             if pcomp is not None:
@@ -811,6 +799,7 @@ class PlanCompiler:
                 " (resolved default when omitted)" if raw_icomp is None else ""
             )
 
+            icomp_valid = False
             if raw_icomp is not None or not require_explicit_confirmed:
                 if (
                     isinstance(effective_icomp, bool)
@@ -824,97 +813,168 @@ class PlanCompiler:
                 else:
                     effective_icomp = float(effective_icomp)
                     effective_icomp_by_role[role] = effective_icomp
-                    if not pcomp_valid and pcomp is None:
-                        available_power_w = peak_v * effective_icomp
-                        if available_power_w > cap.max_power_w + 1e-12:
-                            safety_errors.append(
-                                f"{role}: available power {available_power_w:.6g} W "
-                                f"({peak_v:g} V * {effective_icomp:g} A){src_note} exceeds "
-                                f"{cap.module_type.value} max {cap.max_power_w:g} W"
-                            )
-                    if role not in pol.max_abs_current_by_role:
-                        safety_errors.append(
-                            f"Protection policy missing max_abs_current_by_role for {role!r}"
-                        )
-                    elif role in valid_max_i:
-                        cov_range_a = cap.covering_current_range_a(effective_icomp)
-                        opp_pol_i = cap.opposite_polarity_compliance_a(effective_icomp)
-                        if effective_icomp > valid_max_i[role]:
-                            safety_errors.append(
-                                f"{role}: compliance {effective_icomp} A{src_note} exceeds "
-                                f"protection limit {valid_max_i[role]} A"
-                            )
-                        elif opp_pol_i > valid_max_i[role] + 1e-15:
-                            safety_errors.append(
-                                f"{role}: opposite-polarity compliance ceiling {opp_pol_i:g} A "
-                                f"(programmed {effective_icomp:g} A{src_note} on "
-                                f"{cov_range_a:g} A range, Keysight 9018-01855) exceeds "
-                                f"protection limit {valid_max_i[role]} A"
-                            )
-                    try:
-                        if pcomp_valid:
-                            # E5260-90010 p. 4-148: setting Pcomp allows module max Icomp
-                            # regardless of output range setting (instrument switches dynamically).
-                            hw_max_i = cap.max_icomp_for_voltage(0.0)
-                            limit_desc = f"with Pcomp={float(pcomp):g} W"
-                        else:
-                            range_floor_v = (
-                                VOLTAGE_RANGE_FULLSCALE_V.get(src_rng)
-                                if src_rng > 0
-                                else None
-                            )
-                            hw_max_i = cap.max_icomp_for_voltage(
-                                peak_v, output_range_v=range_floor_v
-                            )
-                            is_hpsmu = cap.module_type in (
-                                SMUModuleType.E5280B,
-                                SMUModuleType.B1510A,
-                            )
-                            limit_desc = (
-                                f"at limited-auto range floor {range_floor_v} V (peak {peak_v} V)"
-                                if (
-                                    is_hpsmu
-                                    and range_floor_v is not None
-                                    and range_floor_v > peak_v
-                                )
-                                else f"at {peak_v} V"
-                            )
-                        if effective_icomp > hw_max_i + 1e-15:
-                            safety_errors.append(
-                                f"{role}: compliance {effective_icomp} A{src_note} exceeds "
-                                f"{cap.module_type.value} max {hw_max_i} A {limit_desc}"
-                            )
-                    except ValueError as exc:
-                        safety_errors.append(str(exc))
+                    icomp_valid = True
+
             if role not in effective_icomp_by_role:
                 effective_icomp_by_role[role] = _DEFAULT_UNSPECIFIED_ICOMP_A
 
-        # 5. Cross-terminal differential stress check across full trajectory + transitions from 0 V.
-        # Enumerate inner endpoints + 0V transition state, outer grid values, and constants.
-        inner_check_states = tuple(
-            dict.fromkeys([0.0, float(inner.start_v), float(inner.stop_v)] + list(inner_grid))
-        )
+            is_inner_role = role == inner.role
+            req_peak_v = max((abs(v) for v in raw_voltages), default=0.0)
+            allowed_v_src = cap.valid_v_source_ranges & raw_cap.valid_v_source_ranges
+            if src_rng in allowed_v_src:
+                role_q_vals: list[float] = []
+                for rv in raw_voltages:
+                    role_q_vals.extend(
+                        possible_dac_voltages_v(
+                            rv,
+                            source_range_code=src_rng,
+                            source_module_type=cap.module_type,
+                            sweep_peak_v=(req_peak_v if is_inner_role else abs(rv)),
+                            power_compliance_w=(
+                                float(pcomp) if (is_inner_role and pcomp_valid) else None
+                            ),
+                            current_compliance_a=(
+                                float(effective_icomp_by_role[role]) if icomp_valid else None
+                            ),
+                        )
+                    )
+                role_quantized_candidates[role] = tuple(dict.fromkeys([0.0] + role_q_vals))
+                quant_peak_v = max((abs(q) for q in role_q_vals), default=0.0)
+            else:
+                role_quantized_candidates[role] = tuple(dict.fromkeys([0.0] + list(raw_voltages)))
+                quant_peak_v = req_peak_v
+            eff_peak_v = max(req_peak_v, quant_peak_v)
+            if abs(quant_peak_v - req_peak_v) > 1e-12:
+                peak_desc = f"{quant_peak_v:g} V (DAC-quantized from {req_peak_v:g} V)"
+            else:
+                peak_desc = f"{req_peak_v:g} V"
 
+            if req_peak_v > cap.max_voltage_v or quant_peak_v > cap.max_voltage_v + 1e-12:
+                safety_errors.append(
+                    f"{role}: peak voltage {peak_desc} exceeds {cap.module_type.value} hardware "
+                    f"limit {cap.max_voltage_v} V"
+                )
+            if req_peak_v > 42.0 or quant_peak_v > 42.0 + 1e-12:
+                if not allow_hv_confirmed:
+                    safety_errors.append(
+                        f"{role}: peak voltage {peak_desc} exceeds 42 V interlock threshold "
+                        "(set allow_high_voltage_above_42v=true after verifying interlock)"
+                    )
+            if role not in pol.max_abs_voltage_by_role:
+                safety_errors.append(
+                    f"Protection policy missing max_abs_voltage_by_role for {role!r}"
+                )
+            elif role in valid_max_v and (
+                req_peak_v > valid_max_v[role] or quant_peak_v > valid_max_v[role] + 1e-12
+            ):
+                safety_errors.append(
+                    f"{role}: peak voltage {peak_desc} exceeds protection limit "
+                    f"{valid_max_v[role]} V"
+                )
+
+            if icomp_valid:
+                eff_icomp = effective_icomp_by_role[role]
+                cov_range_a = cap.covering_current_range_a(eff_icomp)
+                opp_pol_i = cap.opposite_polarity_compliance_a(eff_icomp)
+                worst_dir_i = max(eff_icomp, opp_pol_i)
+                if not pcomp_valid and pcomp is None:
+                    available_power_w = eff_peak_v * worst_dir_i
+                    if available_power_w > cap.max_power_w + 1e-12:
+                        safety_errors.append(
+                            f"{role}: available power {available_power_w:.6g} W "
+                            f"({eff_peak_v:g} V * {worst_dir_i:g} A worst-polarity ceiling for "
+                            f"{eff_icomp:g} A on {cov_range_a:g} A range){src_note} exceeds "
+                            f"{cap.module_type.value} max {cap.max_power_w:g} W"
+                        )
+                if role not in pol.max_abs_current_by_role:
+                    safety_errors.append(
+                        f"Protection policy missing max_abs_current_by_role for {role!r}"
+                    )
+                elif role in valid_max_i:
+                    if eff_icomp > valid_max_i[role]:
+                        safety_errors.append(
+                            f"{role}: compliance {eff_icomp} A{src_note} exceeds "
+                            f"protection limit {valid_max_i[role]} A"
+                        )
+                    elif opp_pol_i > valid_max_i[role] + 1e-15:
+                        safety_errors.append(
+                            f"{role}: opposite-polarity compliance ceiling {opp_pol_i:g} A "
+                            f"(programmed {eff_icomp:g} A{src_note} on "
+                            f"{cov_range_a:g} A range, Keysight 9018-01855) exceeds "
+                            f"protection limit {valid_max_i[role]} A"
+                        )
+                try:
+                    if pcomp_valid:
+                        # E5260-90010 p. 4-148: setting Pcomp allows module max Icomp
+                        # regardless of output range setting (instrument switches dynamically).
+                        hw_max_i = cap.max_icomp_for_voltage(0.0)
+                        limit_desc = f"with Pcomp={float(pcomp):g} W"
+                    else:
+                        range_floor_v = (
+                            VOLTAGE_RANGE_FULLSCALE_V.get(src_rng)
+                            if src_rng > 0
+                            else None
+                        )
+                        hw_check_v = (
+                            min(eff_peak_v, cap.max_voltage_v)
+                            if (
+                                req_peak_v <= cap.max_voltage_v
+                                and quant_peak_v <= cap.max_voltage_v + 1e-12
+                            )
+                            else req_peak_v
+                        )
+                        hw_max_i = cap.max_icomp_for_voltage(
+                            hw_check_v, output_range_v=range_floor_v
+                        )
+                        is_hpsmu = cap.module_type in (
+                            SMUModuleType.E5280B,
+                            SMUModuleType.B1510A,
+                        )
+                        limit_desc = (
+                            f"at limited-auto range floor {range_floor_v} V (peak {eff_peak_v} V)"
+                            if (
+                                is_hpsmu
+                                and range_floor_v is not None
+                                and range_floor_v > eff_peak_v
+                            )
+                            else f"at {eff_peak_v} V"
+                        )
+                    if eff_icomp > hw_max_i + 1e-15:
+                        safety_errors.append(
+                            f"{role}: compliance {eff_icomp} A{src_note} exceeds "
+                            f"{cap.module_type.value} max {hw_max_i} A {limit_desc}"
+                        )
+                except ValueError as exc:
+                    safety_errors.append(str(exc))
+
+            if 0 in allowed_v_src:
+                role_zero_rng_by_role[role] = 0
+            else:
+                z_rng = src_rng
+                eff_ic = effective_icomp_by_role[role]
+                for cand_rng in sorted(
+                    (c for c in allowed_v_src if c > 0 and c in VOLTAGE_RANGE_FULLSCALE_V),
+                    key=lambda c: VOLTAGE_RANGE_FULLSCALE_V[c],
+                ):
+                    fs = VOLTAGE_RANGE_FULLSCALE_V[cand_rng]
+                    if cap.max_icomp_for_voltage(0.0, output_range_v=fs) >= eff_ic - 1e-15:
+                        z_rng = cand_rng
+                        break
+                role_zero_rng_by_role[role] = z_rng
+
+        # 5. Cross-terminal differential stress check across full quantized DAC trajectory + 0 V.
         for pair_key in checked_diff_map:
             max_diff = valid_max_diff.get(pair_key)
             if max_diff is None or pair_key not in resolved_diff_pairs:
                 continue
             role_a, role_b = resolved_diff_pairs[pair_key]
-
-            # Evaluate worst-case difference across all active + 0V transition combinations.
-            def _candidates(r: str) -> tuple[float, ...]:
-                if r == inner.role:
-                    return inner_check_states
-                for ax_role, vals, _, _ in outer_grids:
-                    if ax_role == r:
-                        return tuple(dict.fromkeys([0.0] + list(vals)))
-                cb_v = const_map[r][0]
-                return (0.0, cb_v)
+            cands_a = role_quantized_candidates[role_a]
+            cands_b = role_quantized_candidates[role_b]
 
             worst_diff = 0.0
             worst_pair = (0.0, 0.0)
-            for va in _candidates(role_a):
-                for vb in _candidates(role_b):
+            for va in cands_a:
+                for vb in cands_b:
                     diff = abs(va - vb)
                     if diff > worst_diff:
                         worst_diff = diff
@@ -970,6 +1030,8 @@ class PlanCompiler:
                 current_range_code=t.current_range_code,
                 voltage_range_code=t.voltage_range_code,
                 filter_enabled=t.filter_enabled,
+                initial_icomp_a=effective_icomp_by_role.get(t.role),
+                zero_bias_v_range=role_zero_rng_by_role.get(t.role, 0),
             )
             for t in plan.terminals
         )
@@ -1171,6 +1233,16 @@ def _build_preview_commands(
     cmds.append(fc.cmd_sweep_timing(setup.hold_s, setup.delay_s, setup.step_delay_s))
     cmds.append(fc.cmd_auto_abort(setup.auto_abort, setup.post_sweep_state))
     cmds.append(fc.cmd_enable_channels(setup.enabled_slots))
+    for spec in setup.channel_setups:
+        if spec.initial_icomp_a is not None:
+            cmds.append(
+                fc.cmd_force_voltage(
+                    channel=spec.slot,
+                    v_range=spec.zero_bias_v_range,
+                    voltage=0.0,
+                    icomp=spec.initial_icomp_a,
+                )
+            )
     cmds.append(
         fc.cmd_voltage_sweep(
             channel=setup.inner_slot,

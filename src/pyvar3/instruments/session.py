@@ -19,6 +19,7 @@ import pyvisa
 from pyvar3.exceptions import (
     CommunicationLostError,
     DeviceNotConnectedError,
+    IncompleteVisaWriteError,
     InstrumentTimeoutError,
     ResourceBusyError,
     TransportError,
@@ -151,7 +152,7 @@ def exclusive_resource_guard(
     lock_dir: str | Path | None = None,
     resource_manager: pyvisa.ResourceManager | None = None,
     allow_open_rm: bool = False,
-) -> Iterator[None]:
+) -> Iterator[tuple[str, frozenset[str]]]:
     """Acquire both in-process and cross-process exclusive ownership for ``resource``."""
     canon, aliases = resolve_visa_identity(
         resource,
@@ -173,7 +174,7 @@ def exclusive_resource_guard(
             plock = CrossProcessResourceLock(key, lock_dir=lock_dir)
             plock.acquire()
             proc_locks.append(plock)
-        yield
+        yield (canon, aliases)
     finally:
         for plock in reversed(proc_locks):
             try:
@@ -276,7 +277,7 @@ class PyVisaTransport:
             or not isinstance(written, int)
             or written != expected_bytes
         ):
-            raise CommunicationLostError(
+            raise IncompleteVisaWriteError(
                 f"Incomplete VISA write({command!r}): wrote {written!r} of "
                 f"{expected_bytes} byte(s)"
             )
@@ -348,6 +349,7 @@ class VisaSessionOwner:
         resource_manager: pyvisa.ResourceManager | None = None,
         lock_dir: str | Path | None = None,
         sim_asu_slots: frozenset[int] = frozenset(),
+        on_before_close: Callable[[int | None], list[str]] | None = None,
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
@@ -360,6 +362,7 @@ class VisaSessionOwner:
         self._external_rm = resource_manager
         self._lock_dir = lock_dir
         self._sim_asu_slots: frozenset[int] = frozenset(sim_asu_slots)
+        self._on_before_close = on_before_close
         self._transport: VisaTransport | None = None
         self._generation: int = 0
         self._held_registry_keys: list[str] = []
@@ -556,6 +559,13 @@ class VisaSessionOwner:
             if expected_generation is not None and self._generation != expected_generation:
                 return []
             errors: list[str] = []
+            if self._on_before_close is not None:
+                try:
+                    errors.extend(self._on_before_close(expected_generation))
+                except ResourceBusyError:
+                    raise
+                except Exception as exc:
+                    errors.append(f"session before-close error: {exc}")
             transport = self._transport
             self._transport = None
 

@@ -2402,3 +2402,135 @@ def test_sim_uri_asu_slots_propagation_and_pcomp_dynamic_range_e2e(tmp_path):
         b1500_1pa, tmp_path / "sim_b1500_asu", asu_slots=frozenset({1})
     )
     assert res_b.final_state == "COMPLETED"
+
+
+def test_offline_ack_uses_locked_identity_snapshot_once(tmp_path, monkeypatch, capsys):
+    """Finding 9a: safe-shutdown offline ack uses exclusive_resource_guard's locked identity."""
+    from pyvar3 import cli as cli_mod
+    from pyvar3.instruments import session as session_mod
+    from pyvar3.instruments.safety import SafetyLatch, SafetyState
+
+    monkeypatch.setenv("PYVAR3_STATE_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    canon_gpib = "GPIB0::17::INSTR"
+    latch_concrete = SafetyLatch(canon_gpib)
+    latch_concrete.bind_canonical_resource(canon_gpib)
+    latch_concrete.mark_energized()
+    latch_concrete.invalidate_owner_session(mark_unknown_reason="concrete gpib still unverified")
+
+    latch_alias = SafetyLatch("LAB_SMU")
+    latch_alias._persist_state_locked  # type: ignore[attr-defined]
+    latch_alias.bind_canonical_resource("LAB_SMU")
+    with latch_alias._lock:
+        latch_alias._persist_state_locked(
+            SafetyState.UNKNOWN_OUTPUT_STATE, "alias latch before reboot"
+        )
+
+    calls = {"n": 0}
+
+    def _shifting_resolve(resource: str, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ("LAB_SMU", frozenset())
+        return (canon_gpib, frozenset({"LAB_SMU"}))
+
+    monkeypatch.setattr(session_mod, "resolve_visa_identity", _shifting_resolve)
+    rc = cli_mod.main(
+        [
+            "safe-shutdown",
+            "--resource",
+            "LAB_SMU",
+            "--acknowledge-offline-note",
+            "verified physically off",
+        ]
+    )
+    assert rc == 0
+    assert calls["n"] == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["canonical_resource"] == "LAB_SMU"
+    assert SafetyLatch(canon_gpib).state == SafetyState.UNKNOWN_OUTPUT_STATE
+    SafetyLatch(canon_gpib).acknowledge_recovery("clean test state")
+
+
+def test_emulator_compliant_voltage_measurement_and_indeterminate_dual_compliance(tmp_path):
+    """Finding 10: Emulator reports compliant terminal voltage, never unclamped setpoint."""
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    # 1. 1 kOhm resistor, Force=1.0 V with 100 uA compliance, Return=0 V (10 mA) -> V_Force = 0.1 V!
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    plan_v = ExperimentPlan(
+        name="compliant_v_resistor",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(
+                role="Force",
+                slot=4,
+                measure_current=False,
+                measure_voltage=True,
+                voltage_range_code=0,
+            ),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=2, current_compliance_a=1e-4
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 2e-4, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    res_v = SweepEngine(
+        E5270BBackend("MOCK::COMP_V", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan_v, tmp_path / "comp_v_run")
+    df_v = RunStore.recover(res_v.run_dir).dataframe
+    assert float(df_v.iloc[-1]["meas_Force_V_V"]) == pytest.approx(0.1)
+    assert float(df_v.iloc[-1]["reported_Force_V"]) == pytest.approx(1.0)
+
+    # 2. Both terminals at compliant ceiling across ideal resistor -> indeterminate -> INVALID_DATA.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    # 102.5 uA Force vs 100 uA Return (+2.5% opposite polarity = 102.5 uA exact tie!)
+    plan_tie = ExperimentPlan(
+        name="dual_compliant_tie",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(
+                role="Force",
+                slot=4,
+                measure_current=False,
+                measure_voltage=True,
+                voltage_range_code=0,
+            ),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=1.0, stop_v=1.0, steps=1, current_compliance_a=1.025e-4
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=1e-4),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 2e-4, "Return": 2e-4},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    with pytest.raises(MeasurementAbortedError) as exc_tie:
+        SweepEngine(
+            E5270BBackend(
+                "MOCK::COMP_TIE",
+                transport_factory=lambda _r, _t: MockVisaTransport(emu2),
+            )
+        ).run(plan_tie, tmp_path / "comp_tie_run")
+    assert exc_tie.value.mode == "auto_aborted_sentinel"

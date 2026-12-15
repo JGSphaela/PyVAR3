@@ -13,6 +13,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Sequence
 
 from pyvar3.exceptions import (
+    CommunicationLostError,
+    DeviceNotConnectedError,
+    IncompleteVisaWriteError,
     InstrumentError,
     InstrumentTimeoutError,
     ProtocolError,
@@ -79,6 +82,36 @@ def _parse_error_query_response(raw: str, *, mode: int = 0) -> tuple[int, ...]:
     return tuple(codes)
 
 
+def _check_idn_e5270_model_error(raw_idn: str) -> tuple[str | None, str | None]:
+    idn_parts = [p.strip() for p in raw_idn.split(",")]
+    if len(idn_parts) == 4 and idn_parts[0] and idn_parts[1]:
+        model_candidate = idn_parts[1]
+        if "E5270" in model_candidate.upper() or "E526" in model_candidate.upper():
+            return model_candidate, None
+        return None, f"Shutdown *IDN? {raw_idn!r} does not identify as E5270/E5260 family"
+    return None, f"Malformed shutdown *IDN? response: {raw_idn!r}"
+
+
+def _check_lop_off_error(lop_resp: str, expected_lop_slots: int) -> str | None:
+    if not lop_resp.startswith("LOP"):
+        return f"Unexpected LOP? response {lop_resp!r}"
+    body = lop_resp[3:].strip()
+    slot_codes = [s.strip() for s in body.split(",")] if body else []
+    if len(slot_codes) != expected_lop_slots:
+        return (
+            f"Incomplete LOP? response {lop_resp!r}: expected "
+            f"{expected_lop_slots} slot statuses, got {len(slot_codes)}"
+        )
+    if any(not re.fullmatch(r"\d{2}", code) for code in slot_codes):
+        return f"Malformed LOP? status code in {lop_resp!r}"
+    nonzero = [
+        f"slot{idx + 1}={code}" for idx, code in enumerate(slot_codes) if code != "00"
+    ]
+    if nonzero:
+        return f"LOP? reports active/faulted modules: {', '.join(nonzero)}"
+    return None
+
+
 @dataclass(frozen=True)
 class BiasCommandSpec:
     """Compiled constant DC voltage bias setting for one slot."""
@@ -101,6 +134,8 @@ class ChannelSetupSpec:
     current_range_code: int
     voltage_range_code: int
     filter_enabled: bool = False
+    initial_icomp_a: float | None = None
+    zero_bias_v_range: int = 0
 
 
 @dataclass(frozen=True)
@@ -228,10 +263,28 @@ class SMUInstrumentBackend(ABC):
         self._deferred_shutdown_depth: int = 0
         self._active_run_lock = threading.Lock()
         self._active_run: bool = False
+        self._active_run_owner_tid: int | None = None
+        self._in_before_close_hook: bool = False
+        self._armed_session_generation: int | None = None
+        self._energization_generation: int = 0
+        self._channel_programmed_state: dict[int, tuple[int, float, float]] = {}
+        self.session._on_before_close = self._handle_session_before_close
 
     @property
     def session_generation(self) -> int:
         return self.session.session_generation
+
+    @property
+    def energization_generation(self) -> int:
+        return self._energization_generation
+
+    def _assert_run_lease_owner(self, op_name: str) -> None:
+        with self._active_run_lock:
+            if self._active_run and self._active_run_owner_tid != threading.get_ident():
+                raise ResourceBusyError(
+                    f"Instrumentation backend for {self.resource!r} holds an active run lease; "
+                    f"{op_name}() is forbidden from another thread"
+                )
 
     @contextmanager
     def _acquire_run_lease(self) -> Iterator[None]:
@@ -241,11 +294,13 @@ class SMUInstrumentBackend(ABC):
                     f"Instrumentation backend for {self.resource!r} already has an active run"
                 )
             self._active_run = True
+            self._active_run_owner_tid = threading.get_ident()
         try:
             yield
         finally:
             with self._active_run_lock:
                 self._active_run = False
+                self._active_run_owner_tid = None
 
     @contextmanager
     def _deferred_shutdown_scope(self) -> Iterator[None]:
@@ -312,6 +367,9 @@ class SMUInstrumentBackend(ABC):
         return self.session.transport
 
     def connect(self, *, sim_asu_slots: frozenset[int] | None = None) -> None:
+        self._assert_run_lease_owner("connect")
+        self._armed_session_generation = None
+        self._channel_programmed_state.clear()
         self.session.open(sim_asu_slots=sim_asu_slots)
         try:
             self.safety_latch.bind_canonical_resource(
@@ -344,26 +402,25 @@ class SMUInstrumentBackend(ABC):
         self._last_shutdown_interrupted = None
         self._last_shutdown_sigint_state = None
 
-    def _close_if_generation(self, expected_generation: int) -> list[str]:
-        with self.session._op_lock:
-            if self.session.session_generation != expected_generation:
-                return []
-            return self.close()
-
-    def close(self, *, expected_generation: int | None = None) -> list[str]:
-        with self.session._op_lock:
-            if (
-                expected_generation is not None
-                and self.session.session_generation != expected_generation
-            ):
-                return []
+    def _handle_session_before_close(self, expected_generation: int | None) -> list[str]:
+        del expected_generation
+        self._assert_run_lease_owner("close")
+        if self._in_before_close_hook:
+            return []
+        self._in_before_close_hook = True
+        try:
             was_open = self.session.is_open
             latch_was_energized = self.safety_latch.has_in_memory_energized_state()
             needs_unknown = (
                 self._outputs_may_be_energized
+                or self._acquisition_active
                 or self._session_unconfirmed_shutdown is not None
                 or latch_was_energized
             )
+            self._armed_session_generation = None
+            self._channel_programmed_state.clear()
+            if was_open or needs_unknown:
+                self._energization_generation += 1
             latch_errors: list[str] = []
             if needs_unknown:
                 try:
@@ -382,8 +439,36 @@ class SMUInstrumentBackend(ABC):
                     self.safety_latch.invalidate_owner_session(mark_unknown_reason=None)
                 except Exception as exc:
                     latch_errors.append(f"safety latch close error: {exc}")
-            session_errors = self.session.close(expected_generation=expected_generation)
-            return latch_errors + session_errors
+            return latch_errors
+        finally:
+            self._in_before_close_hook = False
+
+    def _close_if_generation(self, expected_generation: int) -> list[str]:
+        self._assert_run_lease_owner("close")
+        with self.session._op_lock:
+            if self.session.session_generation != expected_generation:
+                return []
+            return self.close()
+
+    def close(self, *, expected_generation: int | None = None) -> list[str]:
+        self._assert_run_lease_owner("close")
+        return self.session.close(expected_generation=expected_generation)
+
+    def _latch_unknown_on_short_write(
+        self,
+        exc: IncompleteVisaWriteError,
+        context: str,
+    ) -> None:
+        self._energization_generation += 1
+        try:
+            self.safety_latch.invalidate_owner_session(
+                mark_unknown_reason=f"Confirmed short VISA write during {context}: {exc}"
+            )
+        except Exception as latch_exc:
+            attach_exception_note(
+                exc,
+                f"Safety latch persistence also failed during {context}: {latch_exc}",
+            )
 
     @abstractmethod
     def discover_inventory(
@@ -408,6 +493,11 @@ class SMUInstrumentBackend(ABC):
             raw_unt = self.transport.query(fc.cmd_unt(1)).strip()
             if not raw_unt:
                 raise ProtocolError(f"Empty {self.family.value} UNT? 1 response")
+        except IncompleteVisaWriteError as short_exc:
+            self._latch_unknown_on_short_write(short_exc, "UNT? 1 discovery")
+            raise
+        except (CommunicationLostError, ResourceBusyError, DeviceNotConnectedError):
+            raise
         except Exception as exc:
             unt_unavailable_exc = exc
 
@@ -428,7 +518,11 @@ class SMUInstrumentBackend(ABC):
             raise unt_unavailable_exc
 
         # Fail closed on subsequent ERR? errors without discarding valid live UNT? 1 evidence.
-        codes = self._query_errors()
+        try:
+            codes = self._query_errors()
+        except IncompleteVisaWriteError as short_exc:
+            self._latch_unknown_on_short_write(short_exc, "UNT? 1 ERR? discovery check")
+            raise
         if codes:
             raise InstrumentError(
                 f"{self.family.value} reported errors during inventory query: {codes}",
@@ -514,6 +608,37 @@ class SMUInstrumentBackend(ABC):
             )
         return codes
 
+    def _verify_outputs_off_readonly(self) -> None:
+        inv = self._inventory
+        check_lop = True if inv is None else inv.supports_lop_query
+        check_wz = True if inv is None else inv.supports_wz_query
+        if not check_lop and not check_wz:
+            raise InstrumentError(
+                f"Cannot verify OFF state for {self.family.value} without *RST when "
+                "inventory disables both LOP? and WZ?"
+            )
+        detected_model = inv.model if inv is not None else None
+        if detected_model is None and self.family == InstrumentFamily.E5270B and check_lop:
+            raw_idn = self.transport.query(fc.cmd_idn()).strip()
+            detected_model, idn_err = _check_idn_e5270_model_error(raw_idn)
+            if idn_err is not None:
+                raise ProtocolError(idn_err)
+        expected_lop_slots = expected_slots_for_mainframe(self.family, detected_model or "")
+        if check_lop:
+            lop_resp = self.transport.query(fc.cmd_query_lop()).strip()
+            lop_err = _check_lop_off_error(lop_resp, expected_lop_slots)
+            if lop_err is not None:
+                raise InstrumentError(
+                    f"Cannot initialize session without *RST: {lop_err}"
+                )
+        if check_wz:
+            wz_resp = self.transport.query(fc.cmd_query_wz(2.0)).strip()
+            if wz_resp != "0":
+                raise InstrumentError(
+                    f"Cannot initialize session without *RST: WZ? reported {wz_resp!r}"
+                )
+        self._raise_if_errors()
+
     def initialize_session(
         self,
         *,
@@ -523,8 +648,11 @@ class SMUInstrumentBackend(ABC):
         disable_auto_cal: bool = True,
     ) -> None:
         """Establish a deterministic, clean session state before configuring channels."""
+        self._assert_run_lease_owner("initialize_session")
         self.safety_latch.assert_can_energize()
         self.session.set_deadline_s(self.timeouts.command_s)
+        self._armed_session_generation = None
+        self._channel_programmed_state.clear()
 
         def _configure_init_state() -> None:
             self.transport.write(fc.cmd_clear_buffer())
@@ -540,6 +668,7 @@ class SMUInstrumentBackend(ABC):
             # runs verified_safe_shutdown() to verify CM 0 rather than leaving CM 1 behind.
             self.safety_latch.mark_energized()
             self._outputs_may_be_energized = True
+            self._energization_generation += 1
             try:
                 self.transport.write(fc.cmd_reset())
                 _configure_init_state()
@@ -593,6 +722,14 @@ class SMUInstrumentBackend(ABC):
                     self._outputs_may_be_energized = False
             return
 
+        # No-reset session: verify OFF (LOP?/WZ?), clear any stale ACH channel map, then init.
+        self._verify_outputs_off_readonly()
+        self.transport.write(fc.cmd_clear_channel_mapping())
+        opc_resp = self.transport.query(fc.cmd_query_opc()).strip()
+        if opc_resp != "1":
+            raise ProtocolError(
+                f"Expected *OPC? == '1' after clearing channel mapping (ACH), got {opc_resp!r}"
+            )
         _configure_init_state()
 
     def configure_sweep(
@@ -602,6 +739,8 @@ class SMUInstrumentBackend(ABC):
         cancel_token: CancellationToken | None = None,
     ) -> None:
         """Configure ADC, filters, ranges, timing, channels, and primary WV sweep."""
+        self._assert_run_lease_owner("configure_sweep")
+        self._armed_session_generation = None
 
         def _cancelled() -> bool:
             return cancel_token is not None and cancel_token.is_cancelled
@@ -686,12 +825,41 @@ class SMUInstrumentBackend(ABC):
         if _cancelled():
             return
 
-        # Enable channels and program primary staircase sweep source only after pre-setup validates.
+        # Enable channels, establish compliant 0 V biases, and program WV sweep source.
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
+        self._energization_generation += 1
         if _cancelled():
             return
         self.transport.write(fc.cmd_enable_channels(setup.enabled_slots))
+        for enabled_slot in setup.enabled_slots:
+            self._channel_programmed_state.setdefault(enabled_slot, (12, 0.0, 100e-6))
+        zero_applied = False
+        for spec in setup.channel_setups:
+            if _cancelled():
+                return
+            target_icomp = spec.initial_icomp_a
+            if target_icomp is None and spec.slot == setup.inner_slot:
+                target_icomp = setup.inner_icomp_a
+            if target_icomp is not None:
+                self.transport.write(
+                    fc.cmd_force_voltage(
+                        channel=spec.slot,
+                        v_range=spec.zero_bias_v_range,
+                        voltage=0.0,
+                        icomp=target_icomp,
+                    )
+                )
+                self._channel_programmed_state[spec.slot] = (
+                    spec.zero_bias_v_range,
+                    0.0,
+                    float(target_icomp),
+                )
+                zero_applied = True
+        if _cancelled():
+            return
+        if zero_applied:
+            self._raise_if_errors()
         if _cancelled():
             return
         self.transport.write(
@@ -710,6 +878,7 @@ class SMUInstrumentBackend(ABC):
         if _cancelled():
             return
         self._raise_if_errors()
+        self._armed_session_generation = self.session.session_generation
 
     def set_constant_biases(
         self,
@@ -717,7 +886,8 @@ class SMUInstrumentBackend(ABC):
         *,
         cancel_token: CancellationToken | None = None,
     ) -> None:
-        """Apply outer/constant DV voltages and verify ERR? == 0 before triggering XE."""
+        """Apply outer/constant DV voltages safely, establishing 0 V compliance first."""
+        self._assert_run_lease_owner("set_constant_biases")
 
         def _cancelled() -> bool:
             return cancel_token is not None and cancel_token.is_cancelled
@@ -730,9 +900,59 @@ class SMUInstrumentBackend(ABC):
             return
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
+        self._energization_generation += 1
         if _cancelled():
             return
+        pre_zero_sent = False
+        nonzero_biases: list[BiasCommandSpec] = []
         for bias in biases:
+            if _cancelled():
+                return
+            if bias.voltage_v == 0.0:
+                self.transport.write(
+                    fc.cmd_force_voltage(
+                        channel=bias.slot,
+                        v_range=bias.source_range_code,
+                        voltage=0.0,
+                        icomp=bias.current_compliance_a,
+                        comp_polarity=bias.comp_polarity,
+                        i_range=bias.i_comp_range,
+                    )
+                )
+                self._channel_programmed_state[bias.slot] = (
+                    bias.source_range_code,
+                    0.0,
+                    float(bias.current_compliance_a),
+                )
+                pre_zero_sent = True
+            else:
+                cur_state = self._channel_programmed_state.get(bias.slot)
+                if cur_state is None or (
+                    cur_state[1] == 0.0
+                    and cur_state[2] > bias.current_compliance_a + 1e-15
+                ):
+                    self.transport.write(
+                        fc.cmd_force_voltage(
+                            channel=bias.slot,
+                            v_range=bias.source_range_code,
+                            voltage=0.0,
+                            icomp=bias.current_compliance_a,
+                            comp_polarity=bias.comp_polarity,
+                            i_range=bias.i_comp_range,
+                        )
+                    )
+                    self._channel_programmed_state[bias.slot] = (
+                        bias.source_range_code,
+                        0.0,
+                        float(bias.current_compliance_a),
+                    )
+                    pre_zero_sent = True
+                nonzero_biases.append(bias)
+        if _cancelled():
+            return
+        if pre_zero_sent and nonzero_biases:
+            self._raise_if_errors()
+        for bias in nonzero_biases:
             if _cancelled():
                 return
             self.transport.write(
@@ -744,6 +964,11 @@ class SMUInstrumentBackend(ABC):
                     comp_polarity=bias.comp_polarity,
                     i_range=bias.i_comp_range,
                 )
+            )
+            self._channel_programmed_state[bias.slot] = (
+                bias.source_range_code,
+                float(bias.voltage_v),
+                float(bias.current_compliance_a),
             )
         if _cancelled():
             return
@@ -757,7 +982,17 @@ class SMUInstrumentBackend(ABC):
         on_xe_in_flight: Callable[[], None] | None = None,
     ) -> SweepExecutionOutcome:
         """Trigger `XE` standalone and wait via bounded out-of-band serial polling."""
+        self._assert_run_lease_owner("execute_inner_sweep")
         self.safety_latch.assert_can_energize()
+        if (
+            not self.session.is_open
+            or self._armed_session_generation is None
+            or self._armed_session_generation != self.session.session_generation
+        ):
+            raise InstrumentError(
+                "Cannot execute_inner_sweep(): current session generation does not own an "
+                "armed sweep configuration"
+            )
         token = cancel_token or CancellationToken()
         self._last_abort_escalated = False
         self._last_abort_latency_s = None
@@ -787,6 +1022,19 @@ class SMUInstrumentBackend(ABC):
         if token.is_cancelled:
             return _pre_xe_cancel_outcome()
 
+        # Latch BEFORE XE so an interrupted/ambiguous XE never leaves outputs untracked.
+        self.safety_latch.mark_energized()
+        self._outputs_may_be_energized = True
+        self._energization_generation += 1
+        if schema.source_channel is not None:
+            prev_z_rng, prev_v, prev_ic = self._channel_programmed_state.get(
+                schema.source_channel, (0, 0.0, 100e-6)
+            )
+            self._channel_programmed_state[schema.source_channel] = (
+                prev_z_rng,
+                prev_v if prev_v != 0.0 else 1.0,
+                prev_ic,
+            )
         # CRITICAL (E5260-90010 p. 4-19): Send XE alone; NEVER queue *OPC? behind XE.
         self._acquisition_active = True
         self.transport.write(fc.cmd_execute())
@@ -1288,6 +1536,8 @@ class SMUInstrumentBackend(ABC):
         during execution so electrical disconnect and latch verification complete before
         interrupts unwind, and defers diagnostic logging until after electrical shutdown.
         """
+        self._assert_run_lease_owner("verified_safe_shutdown")
+        self._armed_session_generation = None
         defer_side_effects = self._deferred_shutdown_depth > 0
         flush_logs = not defer_side_effects
         reraise_interrupt = not defer_side_effects
@@ -1313,6 +1563,7 @@ class SMUInstrumentBackend(ABC):
                 if not self.session.is_open:
                     if (
                         self._outputs_may_be_energized
+                        or self._acquisition_active
                         or self._session_unconfirmed_shutdown is not None
                     ):
                         was_safe = False
@@ -1405,6 +1656,42 @@ class SMUInstrumentBackend(ABC):
                     except Exception as exc:
                         errors.append(f"Failed to set shutdown deadline: {exc}")
 
+                    nonzero_tracked = sorted(
+                        (
+                            (slot, z_rng, v, icomp)
+                            for slot, (z_rng, v, icomp) in self._channel_programmed_state.items()
+                            if v != 0.0
+                        ),
+                        key=lambda item: (-abs(item[2]), item[0]),
+                    )
+                    self._channel_programmed_state.clear()
+                    if nonzero_tracked and not self._last_abort_escalated:
+                        for z_slot, z_rng, _z_v, z_icomp in nonzero_tracked:
+                            try:
+                                _run_step_with_ki_retry(
+                                    lambda s=z_slot, r=z_rng, ic=z_icomp: self.transport.write(
+                                        fc.cmd_force_voltage(
+                                            channel=s,
+                                            v_range=r,
+                                            voltage=0.0,
+                                            icomp=ic,
+                                        )
+                                    )
+                                )
+                            except KeyboardInterrupt as ki:
+                                _note_ki(ki)
+                                break
+                            except Exception as zero_exc:
+                                self._deferred_shutdown_logs.append(
+                                    (
+                                        logging.WARNING,
+                                        "Pre-IN compliant zeroing failed on slot %s (%s); "
+                                        "continuing with emergency IN/CL shutdown",
+                                        (z_slot, zero_exc),
+                                    )
+                                )
+                                break
+
                     try:
                         _run_step_with_ki_retry(lambda: self.transport.write(fc.cmd_zero_outputs()))
                         steps.append("IN")
@@ -1461,21 +1748,11 @@ class SMUInstrumentBackend(ABC):
                                 lambda: self.transport.query(fc.cmd_idn()).strip()
                             )
                             steps.append("*IDN?")
-                            idn_parts = [p.strip() for p in raw_idn.split(",")]
-                            if len(idn_parts) == 4 and idn_parts[0] and idn_parts[1]:
-                                model_candidate = idn_parts[1]
-                                if (
-                                    "E5270" in model_candidate.upper()
-                                    or "E526" in model_candidate.upper()
-                                ):
-                                    detected_model = model_candidate
-                                else:
-                                    errors.append(
-                                        f"Shutdown *IDN? {raw_idn!r} does not identify as "
-                                        "E5270/E5260 family"
-                                    )
-                            else:
-                                errors.append(f"Malformed shutdown *IDN? response: {raw_idn!r}")
+                            model_candidate, idn_err = _check_idn_e5270_model_error(raw_idn)
+                            if model_candidate is not None:
+                                detected_model = model_candidate
+                            elif idn_err is not None:
+                                errors.append(idn_err)
                         except (Exception, KeyboardInterrupt) as exc:
                             if isinstance(exc, KeyboardInterrupt):
                                 _note_ki(exc)
@@ -1491,29 +1768,9 @@ class SMUInstrumentBackend(ABC):
                                 lambda: self.transport.query(fc.cmd_query_lop()).strip()
                             )
                             steps.append("LOP?")
-                            if not lop_resp.startswith("LOP"):
-                                errors.append(f"Unexpected LOP? response {lop_resp!r}")
-                            else:
-                                body = lop_resp[3:].strip()
-                                slot_codes = [s.strip() for s in body.split(",")] if body else []
-                                if len(slot_codes) != expected_lop_slots:
-                                    errors.append(
-                                        f"Incomplete LOP? response {lop_resp!r}: expected "
-                                        f"{expected_lop_slots} slot statuses, got {len(slot_codes)}"
-                                    )
-                                elif any(not re.fullmatch(r"\d{2}", code) for code in slot_codes):
-                                    errors.append(f"Malformed LOP? status code in {lop_resp!r}")
-                                else:
-                                    nonzero = [
-                                        f"slot{idx + 1}={code}"
-                                        for idx, code in enumerate(slot_codes)
-                                        if code != "00"
-                                    ]
-                                    if nonzero:
-                                        errors.append(
-                                            "LOP? reports active/faulted modules: "
-                                            f"{', '.join(nonzero)}"
-                                        )
+                            lop_err = _check_lop_off_error(lop_resp, expected_lop_slots)
+                            if lop_err is not None:
+                                errors.append(lop_err)
                         except (Exception, KeyboardInterrupt) as exc:
                             if isinstance(exc, KeyboardInterrupt):
                                 _note_ki(exc)
@@ -1667,6 +1924,7 @@ class SMUInstrumentBackend(ABC):
                 try:
                     need_shutdown = (
                         self._outputs_may_be_energized
+                        or self._acquisition_active
                         or (self._session_unconfirmed_shutdown is not None)
                     )
                     latch_read_exc: Exception | None = None

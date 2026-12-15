@@ -74,6 +74,20 @@ def cmd_clear_buffer() -> str:
     return "BC"
 
 
+def cmd_clear_channel_mapping() -> str:
+    """Clear any active FLEX program-to-slot channel mappings (`ACH`, p. 4-20)."""
+    return "ACH"
+
+
+def cmd_assign_channel(actual: int, program: int | None = None) -> str:
+    """Map program channel to actual slot (`ACH actual[,program]`, p. 4-20)."""
+    act_slot = _require_slot(actual, "actual")
+    if program is None:
+        return f"ACH {act_slot}"
+    prog_slot = _require_slot(program, "program")
+    return f"ACH {act_slot},{prog_slot}"
+
+
 def cmd_output_format(fmt: int, mode: int = 0) -> str:
     """Format command (`FMT`, p. 4-59). Must be sent standalone (never in `;` chains)."""
     if fmt not in VALID_ALL_FORMATS:

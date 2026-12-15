@@ -19,6 +19,8 @@ from pyvar3.instruments.capabilities import (
     VOLTAGE_RESOLUTIONS_BY_MODULE,
     SMUModuleType,
     SweepMode,
+    max_current_for_output_range,
+    normal_voltage_range_fullscale_v,
     voltage_resolutions_for_module,
 )
 
@@ -192,6 +194,7 @@ class ParsedToken:
 
 
 def pcomp_dynamic_range_active(
+    abs_voltage_v: float | None = None,
     *,
     source_range_code: int = 0,
     source_module_type: SMUModuleType | str | None = None,
@@ -199,9 +202,38 @@ def pcomp_dynamic_range_active(
     power_compliance_w: float | None = None,
     current_compliance_a: float | None = None,
 ) -> bool:
-    """Return True when WV power compliance activates dynamic >=20 V step ranging."""
-    del source_range_code, source_module_type, sweep_peak_v, current_compliance_a
-    return power_compliance_w is not None
+    """Return True when WV Pcomp satisfies Keysight pp. 4-147–4-148 dynamic >=20 V criteria."""
+    if power_compliance_w is None:
+        return False
+    pcomp_f = float(power_compliance_w)
+    if not math.isfinite(pcomp_f) or pcomp_f <= 0.0:
+        return False
+    peak_ref = (
+        abs(float(sweep_peak_v))
+        if sweep_peak_v is not None
+        else (abs(float(abs_voltage_v)) if abs_voltage_v is not None else 0.0)
+    )
+    normal_fs_v, _ = normal_voltage_range_fullscale_v(
+        peak_ref,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+    )
+    if normal_fs_v <= 20.0:
+        return False
+    range_max_i = max_current_for_output_range(source_module_type, normal_fs_v)
+    if range_max_i is None:
+        if normal_fs_v <= 40.0:
+            range_max_i = 0.05
+        elif normal_fs_v <= 100.0:
+            range_max_i = 0.02
+        else:
+            range_max_i = 0.05
+    if current_compliance_a is not None and abs(float(current_compliance_a)) <= range_max_i + 1e-15:
+        return False
+    step_v = abs(float(abs_voltage_v)) if abs_voltage_v is not None else 0.0
+    if step_v <= 0.0:
+        return True
+    return (pcomp_f / step_v) > (range_max_i + 1e-15)
 
 
 def source_dac_resolution_v(
@@ -220,13 +252,15 @@ def source_dac_resolution_v(
         if source_range_code != 0
         else 0.0
     )
-    if pcomp_dynamic_range_active(
+    dyn_active = pcomp_dynamic_range_active(
+        abs_voltage_v,
         source_range_code=source_range_code,
         source_module_type=source_module_type,
         sweep_peak_v=sweep_peak_v,
         power_compliance_w=power_compliance_w,
         current_compliance_a=current_compliance_a,
-    ):
+    )
+    if dyn_active:
         # Keysight 9018-05181 WV pp. 4-147–4-148: uses lowest range (>= 20 V) covering step value.
         eff_fs = max(abs(float(abs_voltage_v)), 20.0, range_floor_v)
     else:
@@ -234,13 +268,7 @@ def source_dac_resolution_v(
         eff_fs = max(ref_v, range_floor_v)
     table = voltage_resolutions_for_module(source_module_type)
     if table is None:
-        if abs(source_range_code) in (5, 50) and not pcomp_dynamic_range_active(
-            source_range_code=source_range_code,
-            source_module_type=source_module_type,
-            sweep_peak_v=sweep_peak_v,
-            power_compliance_w=power_compliance_w,
-            current_compliance_a=current_compliance_a,
-        ):
+        if abs(source_range_code) in (5, 50) and not dyn_active:
             table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5281B]
         elif source_range_code == 0 and conservative_unknown_auto:
             table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5280B]
@@ -250,6 +278,62 @@ def source_dac_resolution_v(
         if eff_fs <= full_scale:
             return res
     return table[-1][1]
+
+
+def possible_dac_voltages_v(
+    voltage_v: float,
+    *,
+    source_range_code: int = 0,
+    source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
+    conservative_unknown_auto: bool = False,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
+) -> tuple[float, ...]:
+    """Return physical DAC output voltage candidate(s) (V) representable for ``voltage_v``."""
+    v = float(voltage_v)
+    res_v = source_dac_resolution_v(
+        v,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=sweep_peak_v,
+        conservative_unknown_auto=conservative_unknown_auto,
+        power_compliance_w=power_compliance_w,
+        current_compliance_a=current_compliance_a,
+    )
+    ratio = v / res_v
+    nearest = round(ratio)
+    if abs(ratio - nearest) <= 1e-9:
+        q = 0.0 if nearest == 0 else nearest * res_v
+        return (0.0 if abs(q) <= 1e-18 else q,)
+    lo_i = math.floor(ratio)
+    hi_i = math.ceil(ratio)
+    lo = 0.0 if lo_i == 0 else lo_i * res_v
+    hi = 0.0 if hi_i == 0 else hi_i * res_v
+    return (lo,) if lo == hi else (lo, hi)
+
+
+def quantize_dac_voltage_v(
+    voltage_v: float,
+    *,
+    source_range_code: int = 0,
+    source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
+    power_compliance_w: float | None = None,
+    current_compliance_a: float | None = None,
+) -> float:
+    """Quantize ``voltage_v`` to nearest Table 4-6 DAC code for emulator simulation."""
+    v = float(voltage_v)
+    res_v = source_dac_resolution_v(
+        v,
+        source_range_code=source_range_code,
+        source_module_type=source_module_type,
+        sweep_peak_v=sweep_peak_v,
+        power_compliance_w=power_compliance_w,
+        current_compliance_a=current_compliance_a,
+    )
+    q = round(v / res_v) * res_v
+    return 0.0 if abs(q) <= 1e-18 else q
 
 
 def fmt_voltage_half_ulp_v(abs_voltage_v: float, *, fmt: int = 21) -> float:

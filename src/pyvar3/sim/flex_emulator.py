@@ -25,11 +25,13 @@ from pyvar3.instruments.capabilities import (
     default_b1500_inventory,
     default_lab_e5270b_inventory,
     max_sweep_steps_for_family,
+    normal_voltage_range_fullscale_v,
     worst_case_compliance_current_a,
 )
 from pyvar3.instruments.flex_parser import (
     SLOT_TO_CHANNEL_CHAR,
     StatusFlag,
+    quantize_dac_voltage_v,
     source_dac_resolution_v,
 )
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, ResistorDUT
@@ -59,6 +61,17 @@ _ERROR_MESSAGES: dict[int, str] = {
 }
 
 
+_FULLSCALE_V_TO_RANGE_CODE: dict[float, int] = {
+    0.5: 5,
+    2.0: 11,
+    5.0: 50,
+    20.0: 12,
+    40.0: 13,
+    100.0: 14,
+    200.0: 15,
+}
+
+
 @dataclass
 class _SweepConfig:
     channel: int
@@ -69,6 +82,7 @@ class _SweepConfig:
     steps: int
     icomp_a: float
     pcomp_w: float | None = None
+    program_channel: int | None = None
 
 
 class FlexInstrumentEmulator:
@@ -114,12 +128,16 @@ class FlexInstrumentEmulator:
         self.auto_cal_enabled: bool = True  # E5260-90010 p. 2-42 / p. 4-44 initial setting is ON!
         self.enabled_channels: set[int] = set()
         self.forced_voltages: dict[int, float] = {}
+        self.forced_v_range: dict[int, int] = {}
         self.forced_icomp: dict[int, float] = {}
         self.dz_saved: dict[int, tuple[float, float]] = {}
+        self.channel_map: dict[int, int] = {}
+        self.transient_current_trace: list[dict[int, float]] = []
         self.fmt: int = 1
         self.fmt_mode: int = 0
         self.mm_mode: int | None = None
         self.mm_channels: list[int] = []
+        self.mm_program_channels: list[int] = []
         self.cmm: dict[int, int] = {s: 0 for s in self.inventory.slots}
         self.ri: dict[int, int] = {s: 0 for s in self.inventory.slots}
         self.rv: dict[int, int] = {s: 0 for s in self.inventory.slots}
@@ -416,21 +434,58 @@ class FlexInstrumentEmulator:
             self.fmt_mode = mode
             self.data_buffer.clear()
             return
+        if upper == "ACH" or upper.startswith("ACH "):
+            arg = cmd[3:].strip()
+            if not arg:
+                self.channel_map.clear()
+                return
+            try:
+                parts = [int(x.strip()) for x in arg.split(",")]
+            except ValueError:
+                self._push_error(102)
+                return
+            if len(parts) == 1:
+                actual = parts[0]
+                if actual not in self.inventory.slots:
+                    self._push_error(153)
+                    return
+                self.channel_map.pop(actual, None)
+                return
+            if len(parts) == 2:
+                actual, program = parts
+                if actual not in self.inventory.slots:
+                    self._push_error(153)
+                    return
+                if not (1 <= program <= 10):
+                    self._push_error(120)
+                    return
+                self.channel_map[program] = actual
+                return
+            self._push_error(102)
+            return
         if upper == "CN" or upper.startswith("CN "):
             if self._any_high_voltage() and not self.interlock_closed:
                 self.interlock_tripped_bit = True
                 self._push_error(202)
                 return
             arg = cmd[2:].strip()
-            chs = [int(x) for x in arg.split(",")] if arg else sorted(self.inventory.slots)
+            raw_chs = [int(x) for x in arg.split(",")] if arg else sorted(self.inventory.slots)
+            chs = [self._resolve_slot(x) for x in raw_chs]
             for ch in chs:
                 if ch not in self.inventory.slots:
                     self._push_error(153)
                     return
+            changed = False
             for ch in chs:
+                if ch in self.enabled_channels:
+                    continue
                 self.enabled_channels.add(ch)
-                self.forced_voltages.setdefault(ch, 0.0)
-                self.forced_icomp.setdefault(ch, 100e-6)
+                self.forced_voltages[ch] = 0.0
+                self.forced_v_range[ch] = 12
+                self.forced_icomp[ch] = 100e-6
+                changed = True
+            if changed:
+                self._record_dc_transition_locked()
             return
         if upper == "CL" or upper.startswith("CL "):
             arg = cmd[2:].strip()
@@ -438,12 +493,13 @@ class FlexInstrumentEmulator:
                 # Bare CL disables all channels even in high voltage state (p. 4-43).
                 self.enabled_channels.clear()
                 self.forced_voltages.clear()
+                self.forced_v_range.clear()
                 self.dz_saved.clear()
                 return
             if self._any_high_voltage():
                 self._push_error(204)
                 return
-            chs = [int(x) for x in arg.split(",")]
+            chs = [self._resolve_slot(int(x)) for x in arg.split(",")]
             for ch in chs:
                 if ch not in self.inventory.slots:
                     self._push_error(153)
@@ -451,18 +507,34 @@ class FlexInstrumentEmulator:
             for ch in chs:
                 self.enabled_channels.discard(ch)
                 self.forced_voltages.pop(ch, None)
+                self.forced_v_range.pop(ch, None)
                 self.dz_saved.pop(ch, None)
             return
         if upper == "IN" or upper.startswith("IN "):
             arg = cmd[2:].strip()
-            chs = [int(x) for x in arg.split(",")] if arg else list(self.enabled_channels)
+            if arg:
+                chs = [self._resolve_slot(int(x)) for x in arg.split(",")]
+            else:
+                def _in_order_key(s: int) -> tuple[float, int]:
+                    vr_fs = VOLTAGE_RANGE_FULLSCALE_V.get(abs(self.forced_v_range.get(s, 12)), 20.0)
+                    rv_fs = VOLTAGE_RANGE_FULLSCALE_V.get(abs(self.rv.get(s, 0)), 0.0)
+                    return (-max(vr_fs, rv_fs), s)
+
+                chs = sorted(self.enabled_channels, key=_in_order_key)
             for ch in chs:
                 if ch in self.enabled_channels:
                     self.forced_voltages[ch] = 0.0
+                    self.forced_v_range[ch] = 12
+                    self.forced_icomp[ch] = 100e-6
+                    self._record_dc_transition_locked()
             return
         if upper == "DZ" or upper.startswith("DZ "):
             arg = cmd[2:].strip()
-            chs = [int(x) for x in arg.split(",")] if arg else list(self.enabled_channels)
+            chs = (
+                [self._resolve_slot(int(x)) for x in arg.split(",")]
+                if arg
+                else list(self.enabled_channels)
+            )
             for ch in chs:
                 if ch in self.enabled_channels:
                     self.dz_saved[ch] = (
@@ -470,6 +542,7 @@ class FlexInstrumentEmulator:
                         self.forced_icomp.get(ch, 100e-6),
                     )
                     self.forced_voltages[ch] = 0.0
+                    self._record_dc_transition_locked()
             return
         if upper.startswith("FL"):
             rest = cmd[2:].strip()
@@ -482,7 +555,11 @@ class FlexInstrumentEmulator:
                 self._push_error(120)
                 return
             en = bool(parts[0])
-            targets = parts[1:] if len(parts) > 1 else sorted(self.inventory.slots)
+            targets = (
+                [self._resolve_slot(x) for x in parts[1:]]
+                if len(parts) > 1
+                else sorted(self.inventory.slots)
+            )
             for ch in targets:
                 if ch not in self.inventory.slots:
                     self._push_error(153)
@@ -490,7 +567,8 @@ class FlexInstrumentEmulator:
                 self.fl_enabled[ch] = en
             return
         if upper.startswith("AAD "):
-            ch, adc = [int(x.strip()) for x in cmd[4:].split(",")]
+            raw_ch, adc = [int(x.strip()) for x in cmd[4:].split(",")]
+            ch = self._resolve_slot(raw_ch)
             if ch not in self.inventory.slots:
                 self._push_error(153)
                 return
@@ -528,21 +606,24 @@ class FlexInstrumentEmulator:
         if upper.startswith("MM "):
             parts = [int(x.strip()) for x in cmd[3:].split(",")]
             self.mm_mode = parts[0]
-            self.mm_channels = parts[1:]
+            self.mm_program_channels = parts[1:]
+            self.mm_channels = [self._resolve_slot(c) for c in self.mm_program_channels]
             for ch in self.mm_channels:
                 if ch not in self.inventory.slots:
                     self._push_error(153)
                     return
             return
         if upper.startswith("CMM "):
-            ch, mode = [int(x.strip()) for x in cmd[4:].split(",")]
+            raw_ch, mode = [int(x.strip()) for x in cmd[4:].split(",")]
+            ch = self._resolve_slot(raw_ch)
             if ch not in self.inventory.slots:
                 self._push_error(153)
                 return
             self.cmm[ch] = mode
             return
         if upper.startswith("RI "):
-            ch, rng = [int(x.strip()) for x in cmd[3:].split(",")]
+            raw_ch, rng = [int(x.strip()) for x in cmd[3:].split(",")]
+            ch = self._resolve_slot(raw_ch)
             cap = self.inventory.slots.get(ch)
             if cap is None:
                 self._push_error(153)
@@ -553,7 +634,8 @@ class FlexInstrumentEmulator:
             self.ri[ch] = rng
             return
         if upper.startswith("RV "):
-            ch, rng = [int(x.strip()) for x in cmd[3:].split(",")]
+            raw_ch, rng = [int(x.strip()) for x in cmd[3:].split(",")]
+            ch = self._resolve_slot(raw_ch)
             cap = self.inventory.slots.get(ch)
             if cap is None:
                 self._push_error(153)
@@ -578,7 +660,8 @@ class FlexInstrumentEmulator:
             return
         if upper.startswith("DV "):
             parts = [x.strip() for x in cmd[3:].split(",")]
-            ch = int(parts[0])
+            prog_ch = int(parts[0])
+            ch = self._resolve_slot(prog_ch)
             v_range = int(parts[1])
             voltage = float(parts[2])
             icomp = float(parts[3]) if len(parts) >= 4 else self.forced_icomp.get(ch, 100e-6)
@@ -600,12 +683,30 @@ class FlexInstrumentEmulator:
             if abs(icomp) > cap.max_icomp_for_voltage(abs(voltage), output_range_v=range_floor_v):
                 self._push_error(123)
                 return
-            self.forced_voltages[ch] = voltage
+            v_actual = quantize_dac_voltage_v(
+                voltage,
+                source_range_code=v_range,
+                source_module_type=cap.module_type,
+                sweep_peak_v=abs(voltage),
+            )
+            eff_fs, _ = normal_voltage_range_fullscale_v(
+                abs(voltage),
+                source_range_code=v_range,
+                source_module_type=cap.module_type,
+            )
+            self.forced_voltages[ch] = v_actual
+            self.forced_v_range[ch] = (
+                v_range
+                if v_range != 0
+                else _FULLSCALE_V_TO_RANGE_CODE.get(eff_fs, 12)
+            )
             self.forced_icomp[ch] = abs(icomp)
+            self._record_dc_transition_locked()
             return
         if upper.startswith("WV "):
             parts = [x.strip() for x in cmd[3:].split(",")]
-            ch = int(parts[0])
+            prog_ch = int(parts[0])
+            ch = self._resolve_slot(prog_ch)
             mode = SweepMode(int(parts[1]))
             v_range = int(parts[2])
             start_v = float(parts[3])
@@ -648,6 +749,7 @@ class FlexInstrumentEmulator:
                 steps=steps,
                 icomp_a=abs(icomp),
                 pcomp_w=pcomp,
+                program_channel=prog_ch,
             )
             return
         if upper == "AB":
@@ -777,6 +879,170 @@ class FlexInstrumentEmulator:
             )
             self._sweep_thread.start()
 
+    def _resolve_slot(self, program_ch: int) -> int:
+        return self.channel_map.get(program_ch, program_ch)
+
+    def _compute_clamped_currents_locked(
+        self,
+        voltages: dict[int, float],
+        raw_currents: dict[int, float],
+        *,
+        sweep_cfg: _SweepConfig | None = None,
+    ) -> tuple[dict[int, float], dict[int, bool]]:
+        clamped: dict[int, float] = {}
+        ch_comp_hit: dict[int, bool] = {}
+
+        def _icomp_for(ch: int) -> float:
+            if sweep_cfg is not None and ch == sweep_cfg.channel:
+                return sweep_cfg.icomp_a
+            return self.forced_icomp.get(ch, 100e-6)
+
+        candidate_pair: tuple[int, int] | None = None
+        if (
+            isinstance(self.dut, ResistorDUT)
+            and self.dut.slot_b is not None
+            and self.dut.slot_a in self.enabled_channels
+            and self.dut.slot_b in self.enabled_channels
+        ):
+            candidate_pair = (self.dut.slot_a, self.dut.slot_b)
+        elif len(self.enabled_channels) == 2:
+            ch_a, ch_b = sorted(self.enabled_channels)
+            if math.isclose(
+                raw_currents.get(ch_a, 0.0),
+                -raw_currents.get(ch_b, 0.0),
+                rel_tol=1e-9,
+                abs_tol=1e-15,
+            ):
+                candidate_pair = (ch_a, ch_b)
+
+        series_resistor_pair: tuple[int, int] | None = None
+        if candidate_pair is not None:
+            slot_a, slot_b = candidate_pair
+            i_raw_a = raw_currents.get(slot_a, 0.0)
+            i_raw_b = raw_currents.get(slot_b, 0.0)
+            eff_icomp_a = self._effective_polarity_icomp(
+                slot_a, _icomp_for(slot_a), voltages.get(slot_a, 0.0), i_raw_a
+            )
+            eff_icomp_b = self._effective_polarity_icomp(
+                slot_b, _icomp_for(slot_b), voltages.get(slot_b, 0.0), i_raw_b
+            )
+            i_lim = min(eff_icomp_a, eff_icomp_b)
+            if abs(i_raw_a) >= i_lim and i_raw_a != 0.0:
+                i_c = math.copysign(i_lim, i_raw_a)
+                clamped[slot_a] = i_c
+                clamped[slot_b] = -i_c
+                ch_comp_hit[slot_a] = eff_icomp_a <= eff_icomp_b + 1e-18
+                ch_comp_hit[slot_b] = eff_icomp_b <= eff_icomp_a + 1e-18
+                series_resistor_pair = (slot_a, slot_b)
+
+        for ch in self.enabled_channels:
+            if series_resistor_pair is not None and ch in series_resistor_pair:
+                continue
+            i_raw = raw_currents.get(ch, 0.0)
+            eff_icomp = self._effective_polarity_icomp(
+                ch, _icomp_for(ch), voltages.get(ch, 0.0), i_raw
+            )
+            hit = abs(i_raw) >= eff_icomp
+            i_meas = math.copysign(eff_icomp, i_raw) if hit and i_raw != 0.0 else i_raw
+            clamped[ch] = i_meas
+            ch_comp_hit[ch] = hit
+
+        return clamped, ch_comp_hit
+
+    def _record_dc_transition_locked(self) -> None:
+        if not self.enabled_channels:
+            return
+        voltages = {ch: self.forced_voltages.get(ch, 0.0) for ch in sorted(self.enabled_channels)}
+        raw_currents = self.dut.evaluate(voltages, temperature_k=self.temperature_k)
+        clamped, _ = self._compute_clamped_currents_locked(voltages, raw_currents, sweep_cfg=None)
+        self.transient_current_trace.append(clamped)
+
+    def _solve_compliant_measured_voltages(
+        self,
+        voltages: dict[int, float],
+        clamped: dict[int, float],
+        ch_comp_hit: dict[int, bool],
+    ) -> tuple[dict[int, float], set[int]]:
+        """Solve actual terminal voltage(s) when a channel operates in current compliance."""
+        meas_v = dict(voltages)
+        unavail: set[int] = set()
+        compliant_chs = [ch for ch, hit in ch_comp_hit.items() if hit]
+        if not compliant_chs:
+            return meas_v, unavail
+
+        if isinstance(self.dut, ResistorDUT):
+            r = self.dut.resistance_ohm
+            if self.dut.slot_b is None:
+                if ch_comp_hit.get(self.dut.slot_a, False):
+                    meas_v[self.dut.slot_a] = clamped.get(self.dut.slot_a, 0.0) * r
+                unsolved = [ch for ch in compliant_chs if ch != self.dut.slot_a]
+                if not unsolved:
+                    return meas_v, unavail
+            else:
+                sa, sb = self.dut.slot_a, self.dut.slot_b
+                hit_a = ch_comp_hit.get(sa, False)
+                hit_b = ch_comp_hit.get(sb, False)
+                if hit_a and hit_b:
+                    unavail.update((sa, sb))
+                elif hit_a:
+                    meas_v[sa] = voltages.get(sb, 0.0) + clamped.get(sa, 0.0) * r
+                elif hit_b:
+                    meas_v[sb] = voltages.get(sa, 0.0) - clamped.get(sa, 0.0) * r
+                unsolved = [ch for ch in compliant_chs if ch not in (sa, sb)]
+                if not unsolved:
+                    return meas_v, unavail
+            unavail.update(unsolved)
+            return meas_v, unavail
+
+        if len(compliant_chs) > 1:
+            unavail.update(compliant_chs)
+            return meas_v, unavail
+
+        ch = compliant_chs[0]
+        target_i = clamped.get(ch, 0.0)
+        v_hi = voltages.get(ch, 0.0)
+
+        def _f(v_trial: float) -> float:
+            probe_v = dict(voltages)
+            probe_v[ch] = v_trial
+            eval_i = self.dut.evaluate(probe_v, temperature_k=self.temperature_k).get(ch, 0.0)
+            return eval_i - target_i
+
+        f_hi = _f(v_hi)
+        tol = 1e-6 * max(abs(target_i), 1e-12) + 1e-15
+        if abs(f_hi) <= tol:
+            meas_v[ch] = v_hi
+            return meas_v, unavail
+
+        cand_refs = list(dict.fromkeys([0.0] + [voltages[o] for o in sorted(voltages) if o != ch]))
+        bracket: tuple[float, float, float, float] | None = None
+        for ref_v in cand_refs:
+            f_ref = _f(ref_v)
+            if abs(f_ref) <= tol:
+                meas_v[ch] = ref_v
+                return meas_v, unavail
+            if (f_ref < 0.0 < f_hi) or (f_hi < 0.0 < f_ref):
+                bracket = (ref_v, v_hi, f_ref, f_hi)
+                break
+        if bracket is None:
+            unavail.add(ch)
+            return meas_v, unavail
+
+        a_v, b_v, f_a, _f_b = bracket
+        for _ in range(64):
+            mid = 0.5 * (a_v + b_v)
+            f_m = _f(mid)
+            if abs(f_m) <= tol:
+                a_v = b_v = mid
+                break
+            if (f_a < 0.0 < f_m) or (f_m < 0.0 < f_a):
+                b_v = mid
+            else:
+                a_v = mid
+                f_a = f_m
+        meas_v[ch] = 0.5 * (a_v + b_v)
+        return meas_v, unavail
+
     def _effective_polarity_icomp(
         self,
         slot: int,
@@ -856,80 +1122,24 @@ class FlexInstrumentEmulator:
                 self.forced_voltages[cfg.channel] = v_actual
                 voltages = dict(self.forced_voltages)
                 raw_currents = self.dut.evaluate(voltages, temperature_k=self.temperature_k)
-
-            # Check compliance / power compliance / fixed-range overflow across enabled channels.
-            clamped: dict[int, float] = {}
-            ch_comp_hit: dict[int, bool] = {}
-            ch_overrange: dict[int, bool] = {}
-
-            candidate_pair: tuple[int, int] | None = None
-            if (
-                isinstance(self.dut, ResistorDUT)
-                and self.dut.slot_b is not None
-                and self.dut.slot_a in self.enabled_channels
-                and self.dut.slot_b in self.enabled_channels
-            ):
-                candidate_pair = (self.dut.slot_a, self.dut.slot_b)
-            elif len(self.enabled_channels) == 2:
-                ch_a, ch_b = sorted(self.enabled_channels)
-                if math.isclose(
-                    raw_currents.get(ch_a, 0.0),
-                    -raw_currents.get(ch_b, 0.0),
-                    rel_tol=1e-9,
-                    abs_tol=1e-15,
-                ):
-                    candidate_pair = (ch_a, ch_b)
-
-            series_resistor_pair: tuple[int, int] | None = None
-            if candidate_pair is not None:
-                slot_a, slot_b = candidate_pair
-                cfg_icomp_a = (
-                    cfg.icomp_a if slot_a == cfg.channel else self.forced_icomp.get(slot_a, 100e-6)
+                clamped, ch_comp_hit = self._compute_clamped_currents_locked(
+                    voltages, raw_currents, sweep_cfg=cfg
                 )
-                cfg_icomp_b = (
-                    cfg.icomp_a if slot_b == cfg.channel else self.forced_icomp.get(slot_b, 100e-6)
-                )
-                i_raw_a = raw_currents.get(slot_a, 0.0)
-                i_raw_b = raw_currents.get(slot_b, 0.0)
-                eff_icomp_a = self._effective_polarity_icomp(
-                    slot_a, cfg_icomp_a, voltages.get(slot_a, 0.0), i_raw_a
-                )
-                eff_icomp_b = self._effective_polarity_icomp(
-                    slot_b, cfg_icomp_b, voltages.get(slot_b, 0.0), i_raw_b
-                )
-                i_lim = min(eff_icomp_a, eff_icomp_b)
-                if abs(i_raw_a) >= i_lim and i_raw_a != 0.0:
-                    i_c = math.copysign(i_lim, i_raw_a)
-                    clamped[slot_a] = i_c
-                    clamped[slot_b] = -i_c
-                    ch_comp_hit[slot_a] = eff_icomp_a <= eff_icomp_b + 1e-18
-                    ch_comp_hit[slot_b] = eff_icomp_b <= eff_icomp_a + 1e-18
-                    series_resistor_pair = (slot_a, slot_b)
-
-            for ch in self.enabled_channels:
-                if series_resistor_pair is not None and ch in series_resistor_pair:
-                    i_meas = clamped[ch]
-                else:
-                    i_raw = raw_currents.get(ch, 0.0)
-                    icomp = self.forced_icomp.get(ch, 100e-6)
-                    if ch == cfg.channel:
-                        icomp = cfg.icomp_a
-                    eff_icomp = self._effective_polarity_icomp(
-                        ch, icomp, voltages.get(ch, 0.0), i_raw
-                    )
-                    hit = abs(i_raw) >= eff_icomp
-                    i_meas = math.copysign(eff_icomp, i_raw) if hit and i_raw != 0.0 else i_raw
-                    clamped[ch] = i_meas
-                    ch_comp_hit[ch] = hit
 
                 # Fixed current range overflow check (RI < 0).
-                ri_code = self.ri.get(ch, 0)
-                overrange = False
-                if ri_code < 0:
-                    fs = CURRENT_RANGE_FULLSCALE_A[abs(ri_code)]
-                    if abs(i_meas) > fs * 1.15:
-                        overrange = True
-                ch_overrange[ch] = overrange
+                ch_overrange: dict[int, bool] = {}
+                for ch in self.enabled_channels:
+                    ri_code = self.ri.get(ch, 0)
+                    overrange = False
+                    if ri_code < 0:
+                        fs = CURRENT_RANGE_FULLSCALE_A[abs(ri_code)]
+                        if abs(clamped.get(ch, 0.0)) > fs * 1.15:
+                            overrange = True
+                    ch_overrange[ch] = overrange
+
+                meas_voltages, unavail_v_chs = self._solve_compliant_measured_voltages(
+                    voltages, clamped, ch_comp_hit
+                )
 
             any_comp = any(ch_comp_hit.values())
             any_overrange = any(ch_overrange.values())
@@ -946,36 +1156,47 @@ class FlexInstrumentEmulator:
             is_last = (idx == len(grid) - 1) or auto_aborted
 
             t_step += 0.002
-            for ch in self.mm_channels:
+            prog_chs = (
+                self.mm_program_channels
+                if len(self.mm_program_channels) == len(self.mm_channels)
+                else self.mm_channels
+            )
+            src_prog_ch = cfg.program_channel if cfg.program_channel is not None else cfg.channel
+            for prog_ch, ch in zip(prog_chs, self.mm_channels):
                 if self.tsc_enabled:
                     t_str = self._format_num(t_step, digits=13 if self.fmt >= 11 else 12)
                     prefix = "000" if self.fmt in (21, 25) else "N"
-                    ch_c = SLOT_TO_CHANNEL_CHAR[ch]
+                    ch_c = SLOT_TO_CHANNEL_CHAR[prog_ch]
                     tokens.append(f"{prefix}{ch_c}T{t_str}")
 
                 cmm_mode = self.cmm.get(ch, 0)
                 meas_dtype = "V" if cmm_mode in (2, 3) else "I"
+                v_unavail = meas_dtype == "V" and ch in unavail_v_chs
                 flags = StatusFlag.NONE
                 if ch_comp_hit.get(ch, False):
                     flags |= StatusFlag.THIS_COMPLIANCE
                 elif any_comp:
                     flags |= StatusFlag.OTHER_COMPLIANCE
-                if ch_overrange.get(ch, False) or auto_aborted:
+                if ch_overrange.get(ch, False) or auto_aborted or v_unavail:
                     flags |= StatusFlag.ADC_OVERFLOW | StatusFlag.INVALID_DATA
 
-                val = voltages.get(ch, 0.0) if meas_dtype == "V" else clamped.get(ch, 0.0)
+                val = (
+                    meas_voltages.get(ch, 0.0)
+                    if meas_dtype == "V"
+                    else clamped.get(ch, 0.0)
+                )
                 tokens.append(
                     self._encode_meas_token(
-                        ch,
+                        prog_ch,
                         meas_dtype,
                         val,
                         flags,
-                        is_sentinel=auto_aborted,
+                        is_sentinel=(auto_aborted or v_unavail),
                     )
                 )
 
             if self.fmt_mode == 1:
-                tokens.append(self._encode_source_token(cfg.channel, v_actual, is_last=is_last))
+                tokens.append(self._encode_source_token(src_prog_ch, v_actual, is_last=is_last))
 
             if auto_aborted:
                 with self._lock:

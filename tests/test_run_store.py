@@ -2811,3 +2811,44 @@ def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_pat
         "chunk 1" in e.lower() and e != "Chunk 1 marked incomplete (abort_readback_error)"
         for e in rec_raw.integrity_errors
     )
+
+    # Finding 8: Forensic-only chunk tampered with nonzero row_count & matching CSV rows/hash
+    # must NEVER leak rows via CSV fast path (with/without manifest or export_derivative_csv).
+    from pyvar3.storage.exporters import export_derivative_csv
+
+    for corrupt_manifest in (False, True):
+        contradict_dir = tmp_path / f"r_forensic_contradict_{int(corrupt_manifest)}"
+        shutil.copytree(store.run_dir, contradict_dir)
+        csv_lines = (contradict_dir / "data.csv").read_bytes().splitlines(keepends=True)
+        # Fabricate a matching chunk_id=1 row appended to data.csv with matching csv_sha256.
+        row1_bytes = csv_lines[2].replace(b"0,0.0,", b"1,0.1,", 1)
+        (contradict_dir / "data.csv").write_bytes(b"".join(csv_lines) + row1_bytes)
+        jlines_c = (contradict_dir / "chunks.jsonl").read_bytes().decode("utf-8").splitlines()
+        r1_c = json.loads(jlines_c[1])
+        r1_c["row_count"] = 1
+        r1_c["csv_sha256"] = hashlib.sha256(row1_bytes).hexdigest()
+        (contradict_dir / "chunks.jsonl").write_bytes(
+            (jlines_c[0] + "\n" + json.dumps(r1_c) + "\n").encode("utf-8")
+        )
+        if corrupt_manifest:
+            manifest_obj = json.loads(
+                (contradict_dir / "manifest.json").read_bytes().decode("utf-8")
+            )
+            manifest_obj["effective_plan"] = "corrupt"
+            (contradict_dir / "manifest.json").write_bytes(
+                json.dumps(manifest_obj).encode("utf-8")
+            )
+
+        rec_c = RunStore.recover(contradict_dir)
+        assert len(rec_c.dataframe) == 2
+        assert list(rec_c.dataframe["chunk_id"]) == [0, 0]
+        assert any("Forensic-only chunk 1" in e for e in rec_c.integrity_errors)
+
+        out_csv = tmp_path / f"export_c_{int(corrupt_manifest)}.csv"
+        export_derivative_csv(contradict_dir, out_csv)
+        exported_lines = [
+            ln
+            for ln in out_csv.read_bytes().decode("utf-8").splitlines()
+            if ln and not ln.startswith("#")
+        ]
+        assert len(exported_lines) == 3  # 1 CSV header + 2 chunk-0 rows (0 forensic rows)

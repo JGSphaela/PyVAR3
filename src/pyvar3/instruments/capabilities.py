@@ -180,6 +180,64 @@ def voltage_resolutions_for_module(
     )
     return VOLTAGE_RESOLUTIONS_BY_MODULE.get(mod)
 
+
+def max_current_for_output_range(
+    module_type: SMUModuleType | str | None,
+    output_range_v: float,
+) -> float | None:
+    """Return Table 4-6 maximum current (A) for a module's voltage output range."""
+    if module_type is None:
+        return None
+    mod = (
+        module_type
+        if isinstance(module_type, SMUModuleType)
+        else SMUModuleType(str(module_type))
+    )
+    if mod == SMUModuleType.UNKNOWN:
+        return None
+    rv = abs(float(output_range_v))
+    if mod in (SMUModuleType.E5280B, SMUModuleType.B1510A):
+        if rv <= 20.0:
+            return 1.0
+        if rv <= 40.0:
+            return 0.5
+        if rv <= 100.0:
+            return 0.125
+        return 0.05
+    if rv <= 20.0:
+        return 0.1
+    if rv <= 40.0:
+        return 0.05
+    return 0.02
+
+
+def normal_voltage_range_fullscale_v(
+    abs_peak_v: float,
+    *,
+    source_range_code: int = 0,
+    source_module_type: SMUModuleType | str | None = None,
+    conservative_unknown_auto: bool = False,
+) -> tuple[float, float]:
+    """Return normal ``(full_scale_v, dac_resolution_v)`` covering ``abs_peak_v``."""
+    range_floor_v = (
+        VOLTAGE_RANGE_FULLSCALE_V.get(abs(source_range_code), 0.0)
+        if source_range_code != 0
+        else 0.0
+    )
+    eff_v = max(abs(float(abs_peak_v)), range_floor_v)
+    table = voltage_resolutions_for_module(source_module_type)
+    if table is None:
+        if abs(source_range_code) in (5, 50):
+            table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5281B]
+        elif source_range_code == 0 and conservative_unknown_auto:
+            table = VOLTAGE_RESOLUTIONS_BY_MODULE[SMUModuleType.E5280B]
+        else:
+            table = VOLTAGE_RESOLUTION_BY_FULLSCALE_V
+    for full_scale, res in table:
+        if eff_v <= full_scale:
+            return full_scale, res
+    return table[-1]
+
 # Current range code (magnitude) -> nominal full-scale magnitude in amps (Table 4-3 / 4-5).
 CURRENT_RANGE_FULLSCALE_A: dict[int, float] = {
     8: 1e-12,   # 1 pA (E5287A / B1517A / B1511B + verified ASU only)

@@ -1267,9 +1267,120 @@ def test_compiler_enforces_narrowed_max_power_w_and_opposite_polarity_headroom(t
         ),
         acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
     )
-    res_same = SweepEngine(
+    same_res = SweepEngine(
         E5270BBackend("MOCK::SAME_POL", transport_factory=lambda _r, _t: MockVisaTransport(emu))
     ).run(same_plan, tmp_path / "same_pol_run")
-    df_same = RunStore.recover(res_same.run_dir).dataframe
+    df_same = RunStore.recover(same_res.run_dir).dataframe
     assert float(df_same.iloc[-1]["meas_Force_I_A"]) == pytest.approx(0.005)
     assert float(df_same.iloc[-1]["meas_Return_I_A"]) == pytest.approx(-0.005)
+
+
+def test_compiler_rejects_dac_quantized_voltage_overruns_and_opp_pol_power(tmp_path):
+    """Findings 1 & 5: DAC-quantized voltage caps and opposite-polarity power caps."""
+    from dataclasses import replace
+
+    from pyvar3.instruments.capabilities import (
+        MainframeInventory,
+        SMUModuleType,
+        build_slot_capability,
+    )
+
+    std_inv = default_lab_e5270b_inventory()
+
+    # 1. Finding 1: E5287A range 14 (100 V, 5 mV DAC step) 0 -> 2.6 mV rounds to 5 mV,
+    #    violating 2.6 mV abs & differential protection caps before enabling any channel.
+    dac_overrun = ExperimentPlan(
+        name="dac_quant_overrun",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.0026,
+            steps=2,
+            source_range_code=14,
+            current_compliance_a=0.01,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 0.0026, "Return": 0.0026},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            max_differential_voltage={"Force-Return": 0.0026},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError) as exc_dac:
+        PlanCompiler.compile(dac_overrun, std_inv)
+    msg = str(exc_dac.value)
+    assert "DAC-quantized" in msg and "0.005 V" in msg
+    assert "Differential stress" in msg
+
+    tr_dac = MockVisaTransport(FlexInstrumentEmulator(family=InstrumentFamily.E5270B))
+    with pytest.raises(SafetyViolationError):
+        SweepEngine(
+            E5270BBackend("MOCK::DAC_GUARD", transport_factory=lambda _r, _t: tr_dac)
+        ).run(dac_overrun, tmp_path / "dac_blocked")
+    assert [cmd for op, cmd in tr_dac.history if op == "WRITE"] == []
+
+    # Constant DV 2.6 mV on range 14 against 2.6 mV cap also fails.
+    dv_overrun = replace(
+        dac_overrun,
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.0,
+            steps=1,
+            source_range_code=14,
+            current_compliance_a=0.01,
+        ),
+        constant_biases=(
+            ConstantBias(
+                role="Return", voltage_v=0.0026, source_range_code=14, current_compliance_a=0.01
+            ),
+        ),
+    )
+    with pytest.raises(SafetyViolationError, match="0.005 V"):
+        PlanCompiler.compile(dv_overrun, std_inv)
+
+    # 2. Finding 5: +10 V return with 50 mA compliance on narrowed 0.5 W cap has
+    #    52.5 mA opposite-polarity ceiling -> 0.525 W > 0.5 W -> REJECTED.
+    narrow_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Keysight,E5270B,0,B.01.00",
+        raw_unt="E5270B,B.01.00;0,0;0,0;0,0;E5287A,0;E5287A,0;0,0;0,0;0,0",
+        slots={
+            4: build_slot_capability(4, SMUModuleType.E5287A, revision="0"),
+            5: replace(
+                build_slot_capability(5, SMUModuleType.E5287A, revision="0"),
+                max_power_w=0.5,
+            ),
+        },
+        verified_via_discovery=True,
+    )
+    opp_power_return = ExperimentPlan(
+        name="opp_power_return",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=1.0, steps=3, current_compliance_a=0.05
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=10.0, current_compliance_a=0.05),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 10.0, "Return": 10.0},
+            max_abs_current_by_role={"Force": 0.06, "Return": 0.06},
+            max_differential_voltage={"Force-Return": 10.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError, match="worst-polarity ceiling"):
+        PlanCompiler.compile(opp_power_return, narrow_inv)

@@ -29,6 +29,10 @@ class CommunicationLostError(TransportError):
     """Communication with the instrument was lost during an operation."""
 
 
+class IncompleteVisaWriteError(CommunicationLostError):
+    """Confirmed short/incomplete VISA write leaving device/command state uncertain."""
+
+
 class InstrumentError(PyVARError):
     """Instrument reported one or more error codes via ERR? / status byte."""
 

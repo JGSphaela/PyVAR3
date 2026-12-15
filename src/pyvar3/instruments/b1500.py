@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pyvar3.exceptions import ProtocolError
+from pyvar3.exceptions import IncompleteVisaWriteError, ProtocolError
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.base import SMUInstrumentBackend
 from pyvar3.instruments.capabilities import (
@@ -46,7 +46,11 @@ class B1500Backend(SMUInstrumentBackend):
     ) -> MainframeInventory:
         """Strictly read-only `*IDN?` and `UNT? 1` discovery for B1500."""
         self.session.set_deadline_s(self.timeouts.command_s)
-        raw_idn = self.transport.query(fc.cmd_idn()).strip()
+        try:
+            raw_idn = self.transport.query(fc.cmd_idn()).strip()
+        except IncompleteVisaWriteError as short_exc:
+            self._latch_unknown_on_short_write(short_exc, "*IDN? discovery")
+            raise
         if not raw_idn:
             raise ProtocolError("B1500 returned empty *IDN? response")
 

@@ -200,17 +200,42 @@ def test_pyvisa_transport_read_raw_and_sweep_crlf_preservation():
     backend = E5270BBackend("MOCK::READ_RAW", transport_factory=lambda _r, _t: t)
     backend.connect()
     try:
-        backend.safety_latch.mark_energized()
-        schema = ExpectedSweepSchema(
-            fmt=21,
-            fmt_mode=1,
-            measured_channels=(4,),
-            measured_types={4: "I"},
-            source_channel=4,
-            source_type="V",
-            sweep_mode=SweepMode.LINEAR_SINGLE,
-            steps=1,
+        from pyvar3.exceptions import InstrumentError
+        from pyvar3.experiment.compiler import PlanCompiler
+        from pyvar3.experiment.plan import (
+            AcquisitionSettings,
+            ConstantBias,
+            ExperimentPlan,
+            InnerSweepAxis,
+            ProtectionPolicy,
+            TerminalMapping,
         )
+        from pyvar3.instruments.capabilities import InstrumentFamily, default_lab_e5270b_inventory
+
+        plan = ExperimentPlan(
+            name="read_raw_test",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Return", slot=5, measure_current=False),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force", start_v=0.0, stop_v=0.0, steps=1, current_compliance_a=0.001
+            ),
+            constant_biases=(
+                ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.001),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+                max_abs_current_by_role={"Force": 0.002, "Return": 0.002},
+            ),
+            acquisition=AcquisitionSettings(output_format=21),
+        )
+        exec_cfg = PlanCompiler.compile(plan, default_lab_e5270b_inventory()).execution_config
+        schema = exec_cfg.expected_schema
+        with pytest.raises(InstrumentError, match="armed sweep configuration"):
+            backend.execute_inner_sweep(schema)
+        backend.configure_sweep(exec_cfg)
         outcome = backend.execute_inner_sweep(schema)
         assert outcome.parsed.is_complete is True
         assert outcome.parsed.raw_text == wire_bytes.decode("ascii")

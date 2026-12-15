@@ -4,6 +4,7 @@ from pyvar3.engine.sweep_engine import RunResult, SweepCallbackQueue, SweepEngin
 from pyvar3.exceptions import (
     CommunicationLostError,
     DeviceNotConnectedError,
+    IncompleteVisaWriteError,
     InstrumentError,
     InstrumentTimeoutError,
     MeasurementAbortedError,
@@ -71,6 +72,7 @@ __all__ = [
     "E5270BBackend",
     "EXPERIMENT_SCHEMA_VERSION",
     "ExperimentPlan",
+    "IncompleteVisaWriteError",
     "InnerSweepAxis",
     "InstrumentError",
     "InstrumentFamily",

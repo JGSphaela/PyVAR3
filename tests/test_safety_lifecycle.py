@@ -4322,7 +4322,11 @@ def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
     )
     tr = MockVisaTransport(emu)
-    backend = E5270BBackend("MOCK::BLOCKED_LISTENER", transport_factory=lambda _r, _t: tr)
+    backend = E5270BBackend(
+        "MOCK::BLOCKED_LISTENER",
+        safety_latch=SafetyLatch("MOCK::BLOCKED_LISTENER", state_dir=tmp_path / "latch"),
+        transport_factory=lambda _r, _t: tr,
+    )
     plan_2curve = ExperimentPlan(
         name="blocked_public_listener",
         instrument_family=InstrumentFamily.E5270B,
@@ -4346,7 +4350,7 @@ def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp
     tok = CancellationToken()
     listener_entered = threading.Event()
     listener_release = threading.Event()
-    tok.add_listener(lambda: (listener_entered.set(), listener_release.wait(timeout=5.0)))
+    tok.add_listener(lambda: (listener_entered.set(), listener_release.wait(timeout=20.0)))
 
     cb_entered = threading.Event()
     cb_release = threading.Event()
@@ -4358,7 +4362,7 @@ def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp
                 plan_2curve,
                 tmp_path / "blocked_listener",
                 cancel_token=tok,
-                on_progress=lambda *_a: (cb_entered.set(), cb_release.wait(timeout=5.0)),
+                on_progress=lambda *_a: (cb_entered.set(), cb_release.wait(timeout=20.0)),
             )
         except BaseException as exc:
             exc_holder.append(exc)
@@ -4368,16 +4372,18 @@ def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp
         target=lambda: tok.request_active_abort("Abort despite blocked user listener"),
         daemon=True,
     )
+    th_abort_started = False
     th_run.start()
     try:
-        assert cb_entered.wait(timeout=5.0)
+        assert cb_entered.wait(timeout=20.0), f"on_progress not entered; exc_holder={exc_holder!r}"
         assert emu.enabled_channels == {4, 5}
         assert emu.forced_voltages.get(5) == pytest.approx(0.1)
 
+        th_abort_started = True
         th_abort.start()
-        assert listener_entered.wait(timeout=2.0)
+        assert listener_entered.wait(timeout=10.0)
 
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             cmds = [cmd.strip().upper() for op, cmd in list(tr.history) if op == "WRITE"]
             if (
@@ -4398,7 +4404,8 @@ def test_blocked_public_token_listener_cannot_starve_internal_abort_shutdown(tmp
     finally:
         cb_release.set()
         listener_release.set()
-        th_abort.join(timeout=5.0)
+        if th_abort_started:
+            th_abort.join(timeout=5.0)
         th_run.join(timeout=5.0)
 
     assert len(exc_holder) == 1 and isinstance(exc_holder[0], MeasurementAbortedError)

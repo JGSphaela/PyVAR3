@@ -13188,7 +13188,10 @@ def test_pyvisa_short_write_fails_cm0_and_latches_unknown_output_state(tmp_path)
 
 def test_session_boundary_close_lease_generation_and_query_short_write(tmp_path):
     """Covers Findings 1, 2 (teardown fallback), 5 (query write check/delay), and 6 (dir links)."""
+    from unittest.mock import patch
+
     from pyvar3.instruments import safety as safety_mod
+    from pyvar3.instruments import session as session_mod
     from pyvar3.instruments.session import PyVisaTransport
 
     # 1. Direct backend.close() while energized latches UNKNOWN_OUTPUT_STATE and rotates owner_id.
@@ -13280,14 +13283,17 @@ def test_session_boundary_close_lease_generation_and_query_short_write(tmp_path)
         t.query("*IDN?")
     dev.read.assert_not_called()
 
-    call_times: list[tuple[str, float]] = []
+    call_events: list[tuple[str, float]] = []
     dev.write.side_effect = lambda cmd: (
-        call_times.append(("w", time.monotonic())),
+        call_events.append(("w", 0.0)),
         len((cmd + "\n").encode("ascii")),
     )[1]
-    dev.read.side_effect = lambda: (call_times.append(("r", time.monotonic())), "OK\r\n")[1]
-    assert t.query("*IDN?") == "OK\r\n"
-    assert call_times[1][1] - call_times[0][1] >= 0.015
+    dev.read.side_effect = lambda: (call_events.append(("r", 0.0)), "OK\r\n")[1]
+    with patch.object(
+        session_mod.time, "sleep", side_effect=lambda s: call_events.append(("sleep", s))
+    ):
+        assert t.query("*IDN?") == "OK\r\n"
+    assert call_events == [("w", 0.0), ("sleep", 0.02), ("r", 0.0)]
 
     # 3. _has_unconfirmed_ancestor_dir_sync detects unconfirmed new sibling subdir link.
     if os.name != "nt":

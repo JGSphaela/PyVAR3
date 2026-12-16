@@ -789,6 +789,10 @@ class FlexInstrumentEmulator:
             step_v = (cfg.stop_v - cfg.start_v) / (cfg.steps - 1)
             forward = [cfg.start_v + i * step_v for i in range(cfg.steps)]
 
+        if cfg.steps >= 2:
+            forward[0] = cfg.start_v
+            forward[-1] = cfg.stop_v
+
         if cfg.mode.is_double:
             return forward + list(reversed(forward))
         return forward

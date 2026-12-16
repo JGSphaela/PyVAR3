@@ -32,7 +32,12 @@ from pyvar3.instruments.resource_id import (
     resolve_visa_identity,
     resource_digest,
 )
-from pyvar3.instruments.safety import _mkdir_durable, default_state_root
+from pyvar3.instruments.safety import (
+    _defer_sigint_during_shutdown,
+    _mkdir_durable,
+    attach_exception_note,
+    default_state_root,
+)
 from pyvar3.sim.flex_emulator import create_sim_transport
 from pyvar3.sim.transport import VisaTransport
 
@@ -434,6 +439,7 @@ class VisaSessionOwner:
         on_before_close: Callable[[int | None], list[str]] | None = None,
         on_check_owner: Callable[[str], None] | None = None,
         on_external_io: Callable[[str, bool], None] | None = None,
+        on_after_open: Callable[[], None] | None = None,
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
@@ -449,6 +455,7 @@ class VisaSessionOwner:
         self._on_before_close = on_before_close
         self._on_check_owner = on_check_owner
         self._on_external_io = on_external_io
+        self._on_after_open = on_after_open
         self._transport: VisaTransport | None = None
         self._generation: int = 0
         self._held_registry_keys: list[str] = []
@@ -523,6 +530,15 @@ class VisaSessionOwner:
             if self._transport is not None:
                 raise ResourceBusyError(f"Session for {self.resource!r} is already open")
 
+            def _finish_open(transport: VisaTransport) -> VisaTransport:
+                self._transport = transport
+                self._generation += 1
+                if self._on_after_open is not None:
+                    self._on_after_open()
+                return _GuardedTransportProxy(  # type: ignore[return-value]
+                    self, transport, self._generation
+                )
+
             try:
                 rm = self._external_rm
                 if (
@@ -548,11 +564,7 @@ class VisaSessionOwner:
                         except Exception:
                             logger.exception("Error closing transport for %s", self.resource)
                         raise
-                    self._transport = transport
-                    self._generation += 1
-                    return _GuardedTransportProxy(  # type: ignore[return-value]
-                        self, transport, self._generation
-                    )
+                    return _finish_open(transport)
 
                 if self.normalized_resource.startswith("sim://"):
                     eff_asu = (
@@ -571,11 +583,7 @@ class VisaSessionOwner:
                         except Exception:
                             logger.exception("Error closing transport for %s", self.resource)
                         raise
-                    self._transport = transport
-                    self._generation += 1
-                    return _GuardedTransportProxy(  # type: ignore[return-value]
-                        self, transport, self._generation
-                    )
+                    return _finish_open(transport)
 
                 if rm is None:
                     rm = get_shared_resource_manager()
@@ -638,12 +646,8 @@ class VisaSessionOwner:
                             self.normalized_resource = resolved_post
                             self.aliases = frozenset(new_aliases)
 
-                    self._transport = PyVisaTransport(
+                    transport_pyvisa = PyVisaTransport(
                         raw_res, timeout_ms=self.timeouts.command_s * 1000.0
-                    )
-                    self._generation += 1
-                    return _GuardedTransportProxy(  # type: ignore[return-value]
-                        self, self._transport, self._generation
                     )
                 except BaseException:
                     if self._transport is None:
@@ -654,8 +658,27 @@ class VisaSessionOwner:
                                 "Error closing raw VISA resource for %s", self.resource
                             )
                     raise
-            except BaseException:
-                self.close()
+                return _finish_open(transport_pyvisa)
+            except BaseException as exc:
+                try:
+                    with _defer_sigint_during_shutdown() as close_sigint:
+                        close_errs = self.close()
+                    if close_errs:
+                        attach_exception_note(
+                            exc,
+                            "VISA session release failed while unwinding open(): "
+                            + "; ".join(close_errs),
+                        )
+                    if close_sigint.received and not isinstance(exc, KeyboardInterrupt):
+                        attach_exception_note(
+                            exc,
+                            "SIGINT received while unwinding open() session cleanup",
+                        )
+                except BaseException as close_exc:
+                    attach_exception_note(
+                        exc,
+                        f"Session cleanup raised while unwinding open(): {close_exc}",
+                    )
                 raise
 
     def set_deadline_s(self, seconds: float) -> None:

@@ -256,6 +256,9 @@ class InnerSweepAxis:
         else:
             delta = (stop_v - start_v) / (self.steps - 1)
             forward = [start_v + i * delta for i in range(self.steps)]
+        if self.steps >= 2:
+            forward[0] = start_v
+            forward[-1] = stop_v
         if self.mode.is_double:
             return tuple(forward + list(reversed(forward)))
         return tuple(forward)
@@ -356,7 +359,10 @@ class OuterVoltageAxis:
         if self.steps == 1:
             return (start_v,)
         delta = (stop_v - start_v) / (self.steps - 1)
-        return tuple(start_v + i * delta for i in range(self.steps))
+        vals = [start_v + i * delta for i in range(self.steps)]
+        vals[0] = start_v
+        vals[-1] = stop_v
+        return tuple(vals)
 
     def to_dict(self) -> dict[str, Any]:
         return {

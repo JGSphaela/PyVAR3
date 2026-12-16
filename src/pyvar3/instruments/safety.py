@@ -1987,6 +1987,8 @@ class ShutdownReport:
     errors: tuple[str, ...] = field(default_factory=tuple)
     abort_escalated_to_device_clear: bool = False
     abort_latency_s: float | None = None
+    disconnect_verified: bool | None = None
+    transition_errors: tuple[str, ...] = field(default_factory=tuple)
     timestamp_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -2002,6 +2004,8 @@ class ShutdownReport:
             "errors": list(self.errors),
             "abort_escalated_to_device_clear": self.abort_escalated_to_device_clear,
             "abort_latency_s": self.abort_latency_s,
+            "disconnect_verified": self.disconnect_verified,
+            "transition_errors": list(self.transition_errors),
             "timestamp_utc": self.timestamp_utc,
         }
 
@@ -2040,6 +2044,26 @@ class ShutdownReport:
             )
         else:
             abort_latency_s = float(lat)
+        disc_raw = data.get("disconnect_verified")
+        if disc_raw is None:
+            disconnect_verified: bool | None = None
+        elif isinstance(disc_raw, bool):
+            disconnect_verified = disc_raw
+        else:
+            raise ValueError(
+                f"last_report.disconnect_verified must be a bool or null, got "
+                f"{type(disc_raw).__name__}"
+            )
+        trans_raw = data.get("transition_errors")
+        if trans_raw is None:
+            transition_errors: tuple[str, ...] = ()
+        elif isinstance(trans_raw, (list, tuple)):
+            transition_errors = tuple(str(e) for e in trans_raw)
+        else:
+            raise ValueError(
+                f"last_report.transition_errors must be a list or null, got "
+                f"{type(trans_raw).__name__}"
+            )
         return cls(
             confirmed_safe=bool(data.get("confirmed_safe", False)),
             reason=str(data.get("reason", "")),
@@ -2052,6 +2076,8 @@ class ShutdownReport:
                 data.get("abort_escalated_to_device_clear", False)
             ),
             abort_latency_s=abort_latency_s,
+            disconnect_verified=disconnect_verified,
+            transition_errors=transition_errors,
             timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
         )
 

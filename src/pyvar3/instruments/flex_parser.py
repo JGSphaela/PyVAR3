@@ -786,6 +786,19 @@ def parse_sweep_response(
         )
 
     other_anomalies_seen = False
+    stripped_raw = raw_text.strip("\r\n\t ")
+    if schema.fmt in FMT_COMMA_TERMINATED and stripped_raw:
+        if not stripped_raw.endswith(","):
+            anomalies.append(
+                f"Comma-terminated FMT {schema.fmt} response missing trailing comma terminator"
+            )
+            other_anomalies_seen = True
+        elif raw_bytes is not None and raw_bytes and not raw_bytes.endswith(b","):
+            anomalies.append(
+                f"Comma-terminated FMT {schema.fmt} response has unexpected trailing bytes "
+                "after comma terminator"
+            )
+            other_anomalies_seen = True
     if any(seg == "" for seg in raw_segments):
         anomalies.append("Empty comma-separated token detected (possible truncated framing)")
         other_anomalies_seen = True

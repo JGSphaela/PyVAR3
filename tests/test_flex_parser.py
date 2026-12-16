@@ -1195,3 +1195,132 @@ def test_one_point_auto_range_peak_and_timestamp_status_validation(tmp_path):
     parsed_sent_ts = parse_sweep_response(sent_ts_raw, ts_schema)
     assert parsed_sent_ts.is_complete is False
     assert parsed_sent_ts.incomplete_reason == "auto_aborted_sentinel"
+
+
+def test_review_6371276878_readback_framing_and_count_evidence(tmp_path):
+    """Verify normal readback requires NUB? count, terminator, and empty remaining STB (R2-4)."""
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator, ResistorDUT
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    # 1. Parser rejects FMT 5/15/25 missing trailing comma or trailing CRLF while keeping bytes.
+    no_comma_25 = "000AI+1.000000E-06,000DI+2.000000E-11,  EDv+0.500000E+00"
+    res_nc = parse_sweep_response(
+        no_comma_25, _schema(fmt=25, steps=1), expected_nub=3, raw_bytes=no_comma_25.encode("ascii")
+    )
+    assert res_nc.is_complete is False
+    assert res_nc.incomplete_reason == "protocol_anomaly"
+    assert any("missing trailing comma terminator" in a for a in res_nc.anomalies)
+    assert res_nc.raw_bytes == no_comma_25.encode("ascii")
+    assert len(res_nc.points) == 1
+
+    crlf_25 = no_comma_25 + ",\r\n"
+    res_crlf = parse_sweep_response(
+        crlf_25, _schema(fmt=25, steps=1), expected_nub=3, raw_bytes=crlf_25.encode("ascii")
+    )
+    assert res_crlf.is_complete is False
+    assert res_crlf.incomplete_reason == "protocol_anomaly"
+
+    base_plan = ExperimentPlan(
+        name="r2_4_readback_framing",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 2. Blank NUB? on FMT 21 preserves raw_bytes & refuses COMPLETED (missing_nub_count).
+    emu_blank = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_blank = MockVisaTransport(emu_blank)
+    orig_q_blank = tr_blank.query
+    tr_blank.query = (
+        lambda cmd: "\r\n" if cmd.strip().upper() == "NUB?" else orig_q_blank(cmd)
+    )  # type: ignore[method-assign]
+    with pytest.raises(MeasurementAbortedError) as exc_blank:
+        SweepEngine(
+            E5270BBackend("MOCK::BLANK_NUB", transport_factory=lambda _r, _t: tr_blank)
+        ).run(base_plan, tmp_path / "blank_nub")
+    assert exc_blank.value.completed_chunks == 0
+    rec_blank = RunStore.recover(exc_blank.value.run_dir)
+    assert rec_blank.status["state"] == "ABORTED"
+    assert rec_blank.committed_chunks[0]["incomplete_reason"] == "missing_nub_count"
+    raw_blank = (exc_blank.value.run_dir / rec_blank.committed_chunks[0]["raw_file"]).read_bytes()
+    assert b"DI+" in raw_blank
+
+    # 3. Unread trailing bytes remaining in buffer (STB & 1 set) on both FMT 21 and FMT 25
+    # mark incomplete, preserve captured bytes, and send BC to clear residual buffer.
+    for fmt_val, tag in ((21, "fmt21_stb1"), (25, "fmt25_stb1")):
+        emu_stb = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr_stb = MockVisaTransport(emu_stb)
+        orig_stb = tr_stb.read_stb
+        state_stb = {"seen_read": False}
+        orig_rr = tr_stb.read_raw
+        orig_rb = tr_stb.read_bytes
+
+        def _rr_mark():
+            state_stb["seen_read"] = True
+            return orig_rr()
+
+        def _rb_mark(count: int, *, break_on_termchar: bool = False):
+            state_stb["seen_read"] = True
+            return orig_rb(count, break_on_termchar=break_on_termchar)
+
+        def _stb_stuck() -> int:
+            val = orig_stb()
+            if state_stb["seen_read"]:
+                state_stb["seen_read"] = False
+                return val | 1
+            return val
+
+        tr_stb.read_raw = _rr_mark  # type: ignore[method-assign]
+        tr_stb.read_bytes = _rb_mark  # type: ignore[method-assign]
+        tr_stb.read_stb = _stb_stuck  # type: ignore[method-assign]
+        plan_stb = replace(base_plan, acquisition=AcquisitionSettings(output_format=fmt_val))
+        with pytest.raises(MeasurementAbortedError) as exc_stb:
+            SweepEngine(
+                E5270BBackend(f"MOCK::{tag}", transport_factory=lambda _r, _t, _t2=tr_stb: _t2)
+            ).run(plan_stb, tmp_path / tag)
+        assert exc_stb.value.completed_chunks == 0
+        assert any(op == "WRITE" and cmd == "BC" for op, cmd in tr_stb.history)
+        rec_stb = RunStore.recover(exc_stb.value.run_dir)
+        assert rec_stb.status["state"] == "ABORTED"
+        assert any(
+            "Unread data remained" in a or "unread data remained" in a
+            for a in rec_stb.committed_chunks[0]["anomalies"]
+        )
+        saved_bytes = (
+            exc_stb.value.run_dir / rec_stb.committed_chunks[0]["raw_file"]
+        ).read_bytes()
+        assert len(saved_bytes) > 0

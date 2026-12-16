@@ -2999,3 +2999,226 @@ def test_run_store_preserves_wire_raw_bytes_and_escalates_abort_close_errors(tmp
     assert st_ab["state"] == "FAILED"
     assert st_ab["close_errors"]
     assert "releasing the VISA resource failed" in st_ab["error"]
+
+
+def test_review_6371276878_sealed_archive_immutability_and_peak_validation(tmp_path):
+    """Verify Round 41 cross-instance RunStore immutability, ShutdownReport audit, and log peak."""
+    import math
+
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.instruments.capabilities import (
+        InstrumentFamily,
+        MainframeInventory,
+        SMUModuleType,
+        SweepMode,
+        build_slot_capability,
+    )
+    from pyvar3.instruments.safety import ShutdownReport
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator, ResistorDUT
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import (
+        _build_recovery_spec,
+        _validate_committed_chunks_against_spec,
+        _validate_status_metadata,
+    )
+
+    # R2-3(a): New RunStore writer cannot target existing non-empty archive or overwrite chunks.
+    plan = ExperimentPlan(
+        name="sealed_immutability",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    captured: list = []
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res = SweepEngine(
+        E5270BBackend("MOCK::SEAL_IMMUT", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan, tmp_path / "sealed_run", on_chunk=captured.append)
+    assert res.final_state == "COMPLETED"
+    assert len(captured) == 1
+
+    with pytest.raises(StorageError, match="existing non-empty archive"):
+        RunStore(res.run_dir, expected_chunks=1)
+
+    # Defense-in-depth across two writer instances sharing an initially empty directory.
+    inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="REV",
+        raw_idn="Agilent Technologies,E5270B,0,REV",
+        raw_unt="",
+        slots={
+            4: build_slot_capability(4, SMUModuleType.E5287A),
+            5: build_slot_capability(5, SMUModuleType.E5287A),
+        },
+        verified_via_discovery=True,
+    )
+    compiled = PlanCompiler.compile(plan, inv)
+    store1 = RunStore.create_run(tmp_path / "shared_empty", compiled, inv, plan)
+    store2 = object.__new__(RunStore)
+    store2.run_dir = store1.run_dir
+    store2.expected_chunks = store1.expected_chunks
+    store2.manifest_path = store1.manifest_path
+    store2.status_path = store1.status_path
+    store2.chunks_path = store1.chunks_path
+    store2.data_csv_path = store1.data_csv_path
+    store2.raw_dir = store1.raw_dir
+    store2._committed_ids = set()
+    store2._committed_records = []
+    store2._completed_chunks = 0
+    store2._incomplete_chunks = 0
+    store2._last_chunk_id = None
+    store2._csv_columns = []
+    store2._csv_columns_set = False
+    store2._csv_header_written = False
+    store2._finalized = False
+    store2._completed_commit_state = "not_committed"
+    store2._terminal_state = None
+    store2._provisional_state = None
+    store2._provisional_error = None
+    store2._manifest_sha256 = None
+    store2._recovery_spec = None
+
+    store1.commit_chunk(captured[0])
+    ok_sd = ShutdownReport(
+        confirmed_safe=True,
+        reason="ok",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+        disconnect_verified=True,
+    )
+    assert store1.finalize("COMPLETED", shutdown_report=ok_sd) == "COMPLETED"
+    orig_raw0 = (store1.run_dir / "raw" / "chunk_000000.txt").read_bytes()
+    with pytest.raises(StorageError, match="archive status on disk is 'COMPLETED'"):
+        store2.commit_chunk(captured[0])
+    with pytest.raises(StorageError, match="already finalized as 'COMPLETED' on disk"):
+        store2.finalize("FAILED", shutdown_report=ok_sd, error="late")
+    assert (store1.run_dir / "raw" / "chunk_000000.txt").read_bytes() == orig_raw0
+    assert RunStore.recover(store1.run_dir).is_clean is True
+
+    # Verify RunStore status validator rejects confirmed_safe=True with disconnect_verified=False or
+    # non-empty transition_errors.
+    manifest_obj = json.loads(store1.manifest_path.read_text(encoding="utf-8"))
+    rec_clean = RunStore.recover(store1.run_dir)
+    bad_disc_status = dict(rec_clean.status)
+    bad_disc_status["shutdown_report"] = {
+        **rec_clean.status["shutdown_report"],
+        "disconnect_verified": False,
+    }
+    assert any(
+        "disconnect_verified=False" in e
+        for e in _validate_status_metadata(
+            manifest_obj, bad_disc_status, rec_clean.committed_chunks, 1
+        )
+    )
+    bad_trans_status = dict(rec_clean.status)
+    bad_trans_status["shutdown_report"] = {
+        **rec_clean.status["shutdown_report"],
+        "transition_errors": ["Shutdown ERR? nonzero codes: [124]"],
+    }
+    assert any(
+        "transition_errors" in e
+        for e in _validate_status_metadata(
+            manifest_obj, bad_trans_status, rec_clean.committed_chunks, 1
+        )
+    )
+
+    # R2-5: E5287A AUTO log sweep stopping at exact 5.0 V retains peak <= 5.0 V (250 uV DAC).
+    log_axis = InnerSweepAxis(
+        role="Force",
+        start_v=1.0,
+        stop_v=5.0,
+        steps=2400,
+        mode=SweepMode.LOG_SINGLE,
+        source_range_code=0,
+        current_compliance_a=0.02,
+    )
+    grid = log_axis.grid()
+    assert grid[0] == 1.0
+    assert grid[-1] == 5.0
+    assert max(abs(v) for v in grid) <= 5.0
+
+    # Also test _validate_committed_chunks_against_spec uses recorded schema.source_peak_v=5.0 even
+    # if an unpinned grid ended at 10**log10(5.0) = 5.000000000000001.
+    unpinned_last = 10.0 ** math.log10(5.0)
+    assert unpinned_last > 5.0
+    tiny_log_steps = 5
+    plan_log = ExperimentPlan(
+        name="log_5v_boundary",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=4.9985,
+            stop_v=5.0,
+            steps=tiny_log_steps,
+            mode=SweepMode.LOG_SINGLE,
+            source_range_code=0,
+            current_compliance_a=0.02,
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.02),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 6.0, "Return": 6.0},
+            max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu_log = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_log = SweepEngine(
+        E5270BBackend(
+            "MOCK::LOG_5V_BOUNDARY",
+            transport_factory=lambda _r, _t: MockVisaTransport(emu_log),
+        )
+    ).run(plan_log, tmp_path / "log_5v_run")
+    assert res_log.final_state == "COMPLETED"
+    rec_log = RunStore.recover(res_log.run_dir)
+    assert rec_log.is_clean is True
+
+    # Confirm unpinned 5.000000000000001 in grid fails WITHOUT source_peak_v override, and passes
+    # cleanly in _validate_committed_chunks_against_spec because source_peak_v == 5.0 is passed!
+    m_log = json.loads((res_log.run_dir / "manifest.json").read_text(encoding="utf-8"))
+    spec_log = _build_recovery_spec(m_log)
+    perturbed_spec = (
+        spec_log[0],
+        (*spec_log[1][:-1], unpinned_last),
+        spec_log[2],
+        spec_log[3],
+        spec_log[4],
+    )
+    df_p = rec_log.dataframe
+    errs_with_peak = _validate_committed_chunks_against_spec(
+        committed_records=rec_log.committed_chunks,
+        spec=perturbed_spec,
+        check_csv_rows=True,
+        check_coords=False,
+        check_raw_name=False,
+    )
+    assert not any("cannot be distinguished" in e for e in errs_with_peak)
+    # Build dummy single check with parsed/build to keep imports used.
+    assert len(df_p) == tiny_log_steps

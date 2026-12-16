@@ -261,6 +261,22 @@ def _validate_status_metadata(
                         "shutdown_report.confirmed_safe=True"
                     )
                 if sd_confirmed:
+                    disc_raw = sd_rep.get("disconnect_verified")
+                    if disc_raw is False or (
+                        disc_raw is not None and not isinstance(disc_raw, bool)
+                    ):
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True despite "
+                            f"disconnect_verified={disc_raw!r}"
+                        )
+                    trans_errs_raw = sd_rep.get("transition_errors")
+                    if trans_errs_raw is not None and (
+                        not isinstance(trans_errs_raw, list) or len(trans_errs_raw) > 0
+                    ):
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True despite "
+                            f"non-empty or invalid transition_errors={trans_errs_raw!r}"
+                        )
                     sd_errors_raw = sd_rep.get("errors")
                     if not isinstance(sd_errors_raw, list) or len(sd_errors_raw) > 0:
                         errors.append(
@@ -2293,6 +2309,11 @@ def _validate_committed_chunks_against_spec(
                 errors.append("data.csv header columns disagree with manifest schema")
 
     if check_csv_rows and schema.fmt_mode == 1 and schema.source_type == "V":
+        dist_sweep_peak_v = (
+            abs(float(schema.source_peak_v))
+            if schema.source_peak_v is not None
+            else max((abs(float(x)) for x in inner_grid), default=0.0)
+        )
         unres_reasons = check_source_grid_distinguishable(
             inner_grid,
             source_range_code=schema.source_range_code,
@@ -2300,6 +2321,7 @@ def _validate_committed_chunks_against_spec(
             sweep_mode=schema.sweep_mode,
             steps=schema.steps,
             source_module_type=schema.source_module_type,
+            sweep_peak_v=dist_sweep_peak_v,
             power_compliance_w=schema.source_power_compliance_w,
             current_compliance_a=schema.source_current_compliance_a,
         )
@@ -2580,6 +2602,30 @@ class RunStore:
     """Single-writer durable run directory store with crash-recovery checkpoints."""
 
     def __init__(self, run_dir: Path, *, expected_chunks: int) -> None:
+        run_dir = Path(run_dir)
+        if (
+            isinstance(expected_chunks, bool)
+            or not isinstance(expected_chunks, int)
+            or expected_chunks < 0
+        ):
+            raise StorageError(
+                f"Invalid RunStore expected_chunks={expected_chunks!r}; expected int >= 0"
+            )
+        if run_dir.exists():
+            if not run_dir.is_dir():
+                raise StorageError(f"RunStore path {run_dir} exists and is not a directory")
+            try:
+                has_entries = any(run_dir.iterdir())
+            except OSError as exc:
+                raise StorageError(
+                    f"Failed inspecting RunStore directory {run_dir}: {exc}"
+                ) from exc
+            if has_entries:
+                raise StorageError(
+                    f"Refusing to open existing non-empty archive {run_dir} for writing; "
+                    "use RunStore.recover(run_dir) to inspect existing runs or "
+                    "RunStore.create_run(...) to create a new run"
+                )
         self.run_dir = run_dir
         self.expected_chunks = expected_chunks
         self.manifest_path = run_dir / "manifest.json"
@@ -2877,6 +2923,11 @@ class RunStore:
                 f"Cannot commit chunk {chunk.chunk_id}: RunStore already entered shutdown "
                 f"checkpoint {self._provisional_state!r}"
             )
+        readable_disk, disk_state = self._probe_status_state_on_disk()
+        if readable_disk and disk_state in (_TERMINAL_STATUS_STATES | {"FINALIZING"}):
+            raise StorageError(
+                f"Cannot commit chunk {chunk.chunk_id}: archive status on disk is {disk_state!r}"
+            )
         if (
             isinstance(chunk.chunk_id, bool)
             or not isinstance(chunk.chunk_id, int)
@@ -2982,7 +3033,7 @@ class RunStore:
             self._csv_columns_set = True
 
         try:
-            with open(raw_abs, "wb") as rf:
+            with open(raw_abs, "xb") as rf:
                 rf.write(raw_bytes)
                 rf.flush()
                 os.fsync(rf.fileno())
@@ -3099,6 +3150,24 @@ class RunStore:
         if self._terminal_state is not None:
             raise StorageError(
                 f"Cannot {action} on RunStore already finalized as {self._terminal_state!r}"
+            )
+        readable_disk, disk_state = self._probe_status_state_on_disk()
+        if readable_disk and disk_state == "COMPLETED":
+            self._completed_commit_state = "committed"
+            self._terminal_state = "COMPLETED"
+            self._finalized = True
+            raise StorageError(
+                f"Cannot {action} on RunStore already finalized as 'COMPLETED' on disk"
+            )
+        if (
+            readable_disk
+            and self._provisional_state is None
+            and disk_state in _TERMINAL_STATUS_STATES
+        ):
+            self._terminal_state = disk_state
+            self._finalized = True
+            raise StorageError(
+                f"Cannot {action} on RunStore already finalized as {disk_state!r} on disk"
             )
 
     def _validate_monotonic_transition(

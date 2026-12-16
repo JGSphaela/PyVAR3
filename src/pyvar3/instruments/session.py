@@ -550,7 +550,9 @@ class VisaSessionOwner:
                         raise
                     self._transport = transport
                     self._generation += 1
-                    return transport
+                    return _GuardedTransportProxy(  # type: ignore[return-value]
+                        self, transport, self._generation
+                    )
 
                 if self.normalized_resource.startswith("sim://"):
                     eff_asu = (
@@ -571,7 +573,9 @@ class VisaSessionOwner:
                         raise
                     self._transport = transport
                     self._generation += 1
-                    return transport
+                    return _GuardedTransportProxy(  # type: ignore[return-value]
+                        self, transport, self._generation
+                    )
 
                 if rm is None:
                     rm = get_shared_resource_manager()
@@ -638,7 +642,9 @@ class VisaSessionOwner:
                         raw_res, timeout_ms=self.timeouts.command_s * 1000.0
                     )
                     self._generation += 1
-                    return self._transport
+                    return _GuardedTransportProxy(  # type: ignore[return-value]
+                        self, self._transport, self._generation
+                    )
                 except BaseException:
                     if self._transport is None:
                         try:

@@ -1,7 +1,9 @@
 """Tests for durable RunStore, crash/torn recovery, and derivative export (Issue #7)."""
 
 
+import csv
 import importlib.metadata
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -2820,8 +2822,20 @@ def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_pat
         contradict_dir = tmp_path / f"r_forensic_contradict_{int(corrupt_manifest)}"
         shutil.copytree(store.run_dir, contradict_dir)
         csv_lines = (contradict_dir / "data.csv").read_bytes().splitlines(keepends=True)
-        # Fabricate a matching chunk_id=1 row appended to data.csv with matching csv_sha256.
-        row1_bytes = csv_lines[2].replace(b"0,0.0,", b"1,0.1,", 1)
+        # Fabricate an explicit chunk_id=1 row appended to data.csv with matching csv_sha256.
+        row_raw = csv_lines[2]
+        line_ending = (
+            b"\r\n"
+            if row_raw.endswith(b"\r\n")
+            else (b"\n" if row_raw.endswith(b"\n") else b"")
+        )
+        row_fields = next(csv.reader([row_raw.decode("utf-8").rstrip("\r\n")]))
+        row_fields[0] = "1"
+        row_fields[1] = "0"
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="").writerow(row_fields)
+        row1_bytes = buf.getvalue().encode("utf-8") + line_ending
+        assert next(csv.reader([row1_bytes.decode("utf-8")]))[0] == "1"
         (contradict_dir / "data.csv").write_bytes(b"".join(csv_lines) + row1_bytes)
         jlines_c = (contradict_dir / "chunks.jsonl").read_bytes().decode("utf-8").splitlines()
         r1_c = json.loads(jlines_c[1])

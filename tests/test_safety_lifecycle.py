@@ -13988,3 +13988,382 @@ def test_review_6363302293_findings_1_to_4_safety_lifecycle(tmp_path):
         assert b_f4.verified_safe_shutdown("recover_clean").confirmed_safe is True
     finally:
         b_f4.close()
+
+
+def test_review_6363979391_findings_1_to_6_safety_and_wire_evidence(tmp_path):
+    """Verify Round 40 remediation of Review #6363979391 & #6366016376 Findings 1-6."""
+    import json
+
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.base import BiasCommandSpec
+    from pyvar3.instruments.capabilities import SweepMode
+    from pyvar3.instruments.flex_parser import ExpectedSweepSchema
+    from pyvar3.instruments.session import _GuardedTransportProxy
+
+    # Finding 1: session.open() returns guarded proxy; mutating external I/O latches durable
+    # ENERGIZED marker & blocks on UNKNOWN_OUTPUT_STATE while verified_safe_shutdown still runs.
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    f1_transports: list[MockVisaTransport] = []
+
+    def _f1_factory(_r, _t) -> MockVisaTransport:
+        tr_new = MockVisaTransport(emu1)
+        f1_transports.append(tr_new)
+        return tr_new
+
+    latch1_dir = tmp_path / "latch_f1"
+    latch1 = SafetyLatch("MOCK::R40_F1", state_dir=latch1_dir)
+    b1 = E5270BBackend(
+        "MOCK::R40_F1",
+        safety_latch=latch1,
+        transport_factory=_f1_factory,
+    )
+    opened_tr = b1.session.open()
+    try:
+        assert isinstance(opened_tr, _GuardedTransportProxy)
+        opened_tr.write("CN 4")
+        assert b1.outputs_may_be_energized is True
+        assert latch1.state == SafetyState.ENERGIZED
+        assert latch1._latch_file is not None and latch1._latch_file.is_file()
+        assert json.loads(latch1._latch_file.read_text(encoding="utf-8"))["state"] == "ENERGIZED"
+        assert (
+            SafetyLatch("MOCK::R40_F1", state_dir=latch1_dir).state
+            == SafetyState.UNKNOWN_OUTPUT_STATE
+        )
+        assert b1.verified_safe_shutdown("recover_open_proxy").confirmed_safe is True
+    finally:
+        b1.close()
+
+    write_calls_before_block: list[str] = []
+    b1.connect()
+    try:
+        tr1_cur = f1_transports[-1]
+        orig_w1 = tr1_cur.write
+        tr1_cur.write = lambda cmd: (write_calls_before_block.append(cmd), orig_w1(cmd))[1]  # type: ignore[method-assign]
+        latch1.invalidate_owner_session(mark_unknown_reason="forced unknown test")
+        write_calls_before_block.clear()
+        with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+            b1.transport.write("CN 4")
+        assert write_calls_before_block == []
+        assert b1.verified_safe_shutdown("bypass_proxy_emergency").confirmed_safe is True
+    finally:
+        b1.close()
+
+    # Finding 2: First failed pre-zero continues to remaining slots; state cleared only on OFF.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    orig_w2 = tr2.write
+    orig_q2 = tr2.query
+    cmds2: list[str] = []
+    fail_state2 = {"slot4_dv0": True, "lop": True}
+
+    def _w2(cmd: str) -> None:
+        cmds2.append(cmd)
+        if fail_state2["slot4_dv0"] and cmd.startswith("DV 4,0,0"):
+            raise TransportError("slot4 zero fault")
+        orig_w2(cmd)
+
+    def _q2(cmd: str) -> str:
+        if fail_state2["lop"] and cmd.strip() == "LOP?":
+            raise TransportError("lop transient fault")
+        return orig_q2(cmd)
+
+    tr2.write = _w2  # type: ignore[method-assign]
+    tr2.query = _q2  # type: ignore[method-assign]
+    b2 = E5270BBackend(
+        "MOCK::R40_F2",
+        safety_latch=SafetyLatch("MOCK::R40_F2", state_dir=tmp_path / "latch_f2"),
+        transport_factory=lambda _r, _t: tr2,
+    )
+    plan_f2 = ExperimentPlan(
+        name="f2_multi_slot",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=1.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 3.0, "Return": 3.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    fail_state2["slot4_dv0"] = False
+    fail_state2["lop"] = False
+    b2.connect()
+    try:
+        b2.initialize_session()
+        b2.configure_sweep(PlanCompiler.compile(plan_f2, b2.discover_inventory()).execution_config)
+        b2.set_constant_biases(
+            [
+                BiasCommandSpec(
+                    slot=4, voltage_v=2.0, current_compliance_a=0.01, source_range_code=0
+                ),
+                BiasCommandSpec(
+                    slot=5, voltage_v=1.0, current_compliance_a=0.01, source_range_code=0
+                ),
+            ]
+        )
+        fail_state2["slot4_dv0"] = True
+        fail_state2["lop"] = True
+        cmds2.clear()
+        rep_f2_1 = b2.verified_safe_shutdown("f2_partial_zero")
+        assert rep_f2_1.confirmed_safe is False
+        assert "PRE_ZERO_FAILED" in rep_f2_1.steps_executed
+        assert any(c.startswith("DV 5,0,0") for c in cmds2)
+        assert b2.is_disconnect_verified_report(rep_f2_1) is False
+        assert 4 in b2._channel_programmed_state and 5 in b2._channel_programmed_state
+
+        fail_state2["lop"] = False
+        rep_f2_2 = b2.verified_safe_shutdown("f2_verified_off_retry")
+        assert rep_f2_2.confirmed_safe is True
+        assert b2.is_disconnect_verified_report(rep_f2_2) is True
+        assert b2._channel_programmed_state == {}
+
+        # Also verify single-attempt PRE_ZERO_FAILED + LOP? OK clears state but keeps unsafe latch.
+        fail_state2["slot4_dv0"] = False
+        b2.configure_sweep(PlanCompiler.compile(plan_f2, b2.discover_inventory()).execution_config)
+        b2.set_constant_biases(
+            [
+                BiasCommandSpec(
+                    slot=4, voltage_v=2.0, current_compliance_a=0.01, source_range_code=0
+                ),
+                BiasCommandSpec(
+                    slot=5, voltage_v=1.0, current_compliance_a=0.01, source_range_code=0
+                ),
+            ]
+        )
+        fail_state2["slot4_dv0"] = True
+        rep_f2_3 = b2.verified_safe_shutdown("f2_single_attempt_pz_fail")
+        assert rep_f2_3.confirmed_safe is False
+        assert "PRE_ZERO_FAILED" in rep_f2_3.steps_executed
+        assert b2.is_disconnect_verified_report(rep_f2_3) is True
+        assert b2._channel_programmed_state == {}
+
+        fail_state2["slot4_dv0"] = False
+        assert b2.verified_safe_shutdown("f2_clean_recover").confirmed_safe is True
+    finally:
+        b2.close()
+
+    # Finding 3: SweepEngine retries when PRE_ZERO_FAILED accompanies unverified LOP?.
+    emu3 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr3 = MockVisaTransport(emu3)
+    orig_w3 = tr3.write
+    orig_q3 = tr3.query
+    plan3 = ExperimentPlan(
+        name="f3_retry",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.5, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    f3_counts = {"dv5_0": 0, "lop": 0, "in": 0}
+
+    def _w3(cmd: str) -> None:
+        if cmd.strip() == "IN":
+            f3_counts["in"] += 1
+        if cmd.startswith("DV 5,0,0") and emu3.forced_voltages.get(5, 0.0) != 0.0:
+            f3_counts["dv5_0"] += 1
+            if f3_counts["dv5_0"] == 1:
+                raise TransportError("transient pre-zero fail")
+        orig_w3(cmd)
+
+    def _q3(cmd: str) -> str:
+        if cmd.strip() == "LOP?":
+            f3_counts["lop"] += 1
+            if f3_counts["lop"] == 1:
+                raise TransportError("transient LOP? fail")
+        return orig_q3(cmd)
+
+    tr3.write = _w3  # type: ignore[method-assign]
+    tr3.query = _q3  # type: ignore[method-assign]
+    latch3 = SafetyLatch("MOCK::R40_F3", state_dir=tmp_path / "latch_f3")
+    b3 = E5270BBackend("MOCK::R40_F3", safety_latch=latch3, transport_factory=lambda _r, _t: tr3)
+    def _w3_xe(cmd: str) -> None:
+        if cmd == "XE":
+            raise TransportError("sweep XE fault after bias")
+        _w3(cmd)
+
+    tr3.write = _w3_xe  # type: ignore[method-assign]
+    with pytest.raises(TransportError) as exc3:
+        SweepEngine(b3).run(plan3, tmp_path / "run_f3")
+    assert f3_counts["in"] == 2
+    assert f3_counts["lop"] >= 2
+    sd3 = exc3.value.shutdown_report  # type: ignore[attr-defined]
+    assert sd3.confirmed_safe is False
+    assert any("Pre-IN compliant zeroing" in e for e in sd3.errors)
+    assert "LOP?" in sd3.steps_executed and "00" in (sd3.lop_response or "")
+    assert latch3.state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+    # Finding 4: Disconnected idle backend returns not_attempted without mutating last_report.
+    emu4 = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    latch4 = SafetyLatch("MOCK::R40_F4", state_dir=tmp_path / "latch_f4")
+    b4 = E5270BBackend(
+        "MOCK::R40_F4",
+        safety_latch=latch4,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu4),
+    )
+    rep4_idle = b4.verified_safe_shutdown("idle_closed")
+    assert rep4_idle.confirmed_safe is False
+    assert rep4_idle.reason == "not_attempted"
+    assert rep4_idle.steps_executed == ()
+    assert latch4.state == SafetyState.SAFE
+    assert latch4.last_report is None
+
+    b4.connect()
+    b4.initialize_session()
+    rep4_open = b4.verified_safe_shutdown("open_verified")
+    assert rep4_open.confirmed_safe is True
+    b4.close()
+    rep4_post = b4.verified_safe_shutdown("after_close")
+    assert rep4_post.confirmed_safe is False
+    assert rep4_post.reason == "not_attempted"
+    assert latch4.state == SafetyState.SAFE
+    assert latch4.last_report == rep4_open
+
+    # Finding 5: Prior session's DCL escalation never suppresses next session's outer-bias
+    # pre-zero; internal DCL invalidates init & arm generations.
+    emu5 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    cmds5: list[str] = []
+    fail_ab5 = {"fail": False}
+
+    def _f5_factory(_r, _t) -> MockVisaTransport:
+        tr_new = MockVisaTransport(emu5)
+        orig_w5 = tr_new.write
+
+        def _w5(cmd: str) -> None:
+            cmds5.append(cmd)
+            if fail_ab5["fail"] and cmd == "AB":
+                raise TransportError("AB write failed")
+            orig_w5(cmd)
+
+        tr_new.write = _w5  # type: ignore[method-assign]
+        return tr_new
+
+    b5 = E5270BBackend(
+        "MOCK::R40_F5",
+        safety_latch=SafetyLatch("MOCK::R40_F5", state_dir=tmp_path / "latch_f5"),
+        transport_factory=_f5_factory,
+    )
+    b5.connect()
+    try:
+        b5.initialize_session()
+        inv5 = b5.discover_inventory()
+        comp5 = PlanCompiler.compile(plan3, inv5)
+        b5.configure_sweep(comp5.execution_config)
+        assert b5._initialized_session_generation == b5.session_generation
+        assert b5._armed_session_generation == b5.session_generation
+        b5._acquisition_active = True
+        fail_ab5["fail"] = True
+        b5._interrupt_active_operation()
+        assert b5._last_abort_escalated is True
+        assert b5._initialized_session_generation is None
+        assert b5._armed_session_generation is None
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            b5.configure_sweep(comp5.execution_config)
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            b5.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5, voltage_v=1.5, current_compliance_a=0.01, source_range_code=0
+                    )
+                ]
+            )
+        assert b5.verified_safe_shutdown("s1_clean").confirmed_safe is True
+    finally:
+        b5.close()
+
+    fail_ab5["fail"] = False
+    b5._last_abort_escalated = True  # Simulate stale attribute surviving into next session.
+    b5.connect()
+    try:
+        b5.initialize_session()
+        b5.configure_sweep(comp5.execution_config)
+        b5.set_constant_biases(
+            [
+                BiasCommandSpec(
+                    slot=5, voltage_v=1.5, current_compliance_a=0.01, source_range_code=0
+                )
+            ]
+        )
+        cmds5.clear()
+        rep5_s2 = b5.verified_safe_shutdown("s2_outer_bias")
+        assert rep5_s2.confirmed_safe is True
+        assert rep5_s2.abort_escalated_to_device_clear is False
+        assert any(c.startswith("DV 5,0,0") for c in cmds5)
+    finally:
+        b5.close()
+
+    # Finding 6: _salvage_partial_buffer keeps tail wire bytes and preserves collected bytes on
+    # follow-up exceptions.
+    emu6 = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr6 = MockVisaTransport(emu6)
+    b6 = E5270BBackend(
+        "MOCK::R40_F6",
+        safety_latch=SafetyLatch("MOCK::R40_F6", state_dir=tmp_path / "latch_f6"),
+        transport_factory=lambda _r, _t: tr6,
+    )
+    schema6 = ExpectedSweepSchema(
+        fmt=21,
+        fmt_mode=1,
+        measured_channels=(4,),
+        measured_types={4: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=5,
+    )
+    payload6 = "000DI+0.000000E+00,  WDv+0.000000E+00,"
+    b6.connect()
+    try:
+        emu6.data_buffer.clear()
+        emu6.data_buffer.append(payload6)
+        rb_ok = b6._salvage_partial_buffer(schema6)
+        assert rb_ok.readback_ok is True
+        assert rb_ok.raw_text == payload6[:-1]
+        assert rb_ok.raw_bytes == payload6.encode("ascii")
+
+        emu6.data_buffer.clear()
+        emu6.data_buffer.append(payload6)
+        orig_stb6 = tr6.read_stb
+        stb_hits6 = {"n": 0}
+
+        def _stb6_late_err() -> int:
+            stb_hits6["n"] += 1
+            if stb_hits6["n"] >= 2:
+                raise InstrumentTimeoutError("late stb fail after read_bytes")
+            return orig_stb6()
+
+        tr6.read_stb = _stb6_late_err  # type: ignore[method-assign]
+        rb_err = b6._salvage_partial_buffer(schema6)
+        assert rb_err.readback_ok is False
+        assert rb_err.expected_nub == 2
+        assert rb_err.raw_bytes is not None
+        assert rb_err.raw_bytes.startswith(payload6[:-1].encode("ascii"))
+    finally:
+        b6.close()

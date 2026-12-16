@@ -245,6 +245,8 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_latency_s: float | None = None
         self._last_abort_command_ack: bool = False
         self._last_abort_dcl_succeeded: bool = False
+        self._abort_escalated_session_generation: int | None = None
+        self._cl_attempted_gen: tuple[int, int] | None = None
         self._acquisition_active: bool = False
         self._outputs_may_be_energized: bool = False
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
@@ -378,6 +380,13 @@ class SMUInstrumentBackend(ABC):
 
     def _handle_external_io(self, op_name: str, is_mutating: bool) -> None:
         self._assert_run_lease_owner(f"transport.{op_name}")
+        if is_mutating and op_name != "close":
+            if self.session.is_open:
+                self.safety_latch.bind_canonical_resource(
+                    self.session.normalized_resource,
+                    aliases=self.session.aliases,
+                )
+            self.safety_latch.mark_energized()
         self._external_io_seen = True
         self._energization_generation += 1
         if is_mutating:
@@ -385,6 +394,18 @@ class SMUInstrumentBackend(ABC):
             self._armed_session_generation = None
             if op_name != "close":
                 self._outputs_may_be_energized = True
+
+    def _reset_abort_tracking(self) -> None:
+        self._last_abort_escalated = False
+        self._last_abort_latency_s = None
+        self._last_abort_command_ack = False
+        self._last_abort_dcl_succeeded = False
+        self._abort_escalated_session_generation = None
+
+    def _internal_device_clear(self) -> None:
+        self._initialized_session_generation = None
+        self._armed_session_generation = None
+        self._io.clear()
 
     def connect(self, *, sim_asu_slots: frozenset[int] | None = None) -> None:
         self._assert_run_lease_owner("connect")
@@ -394,6 +415,8 @@ class SMUInstrumentBackend(ABC):
         self._channel_programmed_state.clear()
         self._no_reset_unexpected_output = False
         self._external_io_seen = False
+        self._cl_attempted_gen = None
+        self._reset_abort_tracking()
         try:
             self.safety_latch.bind_canonical_resource(
                 self.session.normalized_resource,
@@ -443,6 +466,8 @@ class SMUInstrumentBackend(ABC):
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._channel_programmed_state.clear()
+            self._cl_attempted_gen = None
+            self._reset_abort_tracking()
             if (
                 was_open
                 or needs_unknown
@@ -819,6 +844,7 @@ class SMUInstrumentBackend(ABC):
         self._assert_run_lease_owner("initialize_session")
         self.safety_latch.assert_can_energize()
         self.session.set_deadline_s(self.timeouts.command_s)
+        self._reset_abort_tracking()
 
         def _configure_init_state() -> None:
             self._io.write(fc.cmd_clear_buffer())
@@ -1020,6 +1046,7 @@ class SMUInstrumentBackend(ABC):
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
         self._energization_generation += 1
+        self._reset_abort_tracking()
         if _cancelled():
             return
         for enabled_slot in setup.enabled_slots:
@@ -1101,6 +1128,7 @@ class SMUInstrumentBackend(ABC):
         self.safety_latch.mark_energized()
         self._outputs_may_be_energized = True
         self._energization_generation += 1
+        self._reset_abort_tracking()
         if _cancelled():
             return
         pre_zero_sent = False
@@ -1194,10 +1222,7 @@ class SMUInstrumentBackend(ABC):
                 "armed sweep configuration"
             )
         token = cancel_token or CancellationToken()
-        self._last_abort_escalated = False
-        self._last_abort_latency_s = None
-        self._last_abort_command_ack = False
-        self._last_abort_dcl_succeeded = False
+        self._reset_abort_tracking()
 
         def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
             return SweepExecutionOutcome(
@@ -1545,7 +1570,7 @@ class SMUInstrumentBackend(ABC):
                 )
                 escalated = True
                 try:
-                    self._io.clear()
+                    self._internal_device_clear()
                     dcl_succeeded = True
                 except Exception as clr_exc:
                     self._deferred_shutdown_logs.append(
@@ -1582,7 +1607,7 @@ class SMUInstrumentBackend(ABC):
                     )
                     escalated = True
                     try:
-                        self._io.clear()
+                        self._internal_device_clear()
                         dcl_succeeded = True
                     except Exception as clr_exc:
                         self._deferred_shutdown_logs.append(
@@ -1590,6 +1615,9 @@ class SMUInstrumentBackend(ABC):
                         )
 
             self._last_abort_escalated = escalated
+            self._abort_escalated_session_generation = (
+                self.session.session_generation if escalated else None
+            )
             self._last_abort_dcl_succeeded = dcl_succeeded
             self._last_abort_command_ack = bool(ready_confirmed or dcl_succeeded)
             self._last_abort_latency_s = time.monotonic() - t0
@@ -1597,6 +1625,8 @@ class SMUInstrumentBackend(ABC):
             self._acquisition_active = False
 
     def _salvage_partial_buffer(self, schema: ExpectedSweepSchema) -> _AbortReadbackResult:
+        collected_raw = bytearray()
+        observed_nub: int | None = None
         try:
             stb = self._io.read_stb()
             if not (stb & 1):
@@ -1618,6 +1648,7 @@ class SMUInstrumentBackend(ABC):
                     buffer_empty_confirmed=False,
                     readback_error=f"Invalid NUB? response during abort readback: {nub_str!r}",
                 )
+            observed_nub = nub
             if nub < 0 or nub > _MAX_EXPECTED_NUB:
                 return _AbortReadbackResult(
                     raw_text="",
@@ -1647,13 +1678,13 @@ class SMUInstrumentBackend(ABC):
                     buffer_empty_confirmed=True,
                     raw_bytes=b"",
                 )
-            raw_bytes: bytes
             if schema.fmt in FMT_COMMA_TERMINATED:
                 byte_count = expected_ascii_byte_count(
                     schema.fmt, nub, include_trailing_comma=True
                 )
-                raw_bytes = self._io.read_bytes(byte_count, break_on_termchar=False)
-                raw = raw_bytes.decode("ascii", errors="replace")
+                payload_bytes = self._io.read_bytes(byte_count, break_on_termchar=False)
+                collected_raw.extend(payload_bytes)
+                raw = payload_bytes.decode("ascii", errors="replace")
                 if not raw.endswith(","):
                     if self._io.read_stb() & 1:
                         self._io.write(fc.cmd_clear_buffer())
@@ -1666,14 +1697,15 @@ class SMUInstrumentBackend(ABC):
                             f"Comma-terminated FMT {schema.fmt} abort readback missing trailing "
                             f"comma terminator for NUB?={nub}"
                         ),
-                        raw_bytes=raw_bytes,
+                        raw_bytes=bytes(collected_raw),
                     )
             else:
                 min_bytes = expected_ascii_byte_count(
                     schema.fmt, nub, include_trailing_comma=False
                 )
-                raw_bytes = self._io.read_bytes(min_bytes, break_on_termchar=True)
-                raw = raw_bytes.decode("ascii", errors="replace")
+                payload_bytes = self._io.read_bytes(min_bytes, break_on_termchar=True)
+                collected_raw.extend(payload_bytes)
+                raw = payload_bytes.decode("ascii", errors="replace")
 
             if self._io.read_stb() & 1:
                 rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
@@ -1693,6 +1725,7 @@ class SMUInstrumentBackend(ABC):
                             if not (self._io.read_stb() & 1):
                                 break
                             tail = self._io.read_bytes(1, break_on_termchar=True)
+                            collected_raw.extend(tail)
                             if tail == b"," and not saw_comma:
                                 saw_comma = True
                                 continue
@@ -1705,8 +1738,9 @@ class SMUInstrumentBackend(ABC):
                             unread_non_terminator = True
                 if unread_non_terminator:
                     self._io.write(fc.cmd_clear_buffer())
+                    raw_all = bytes(collected_raw)
                     return _AbortReadbackResult(
-                        raw_text=raw,
+                        raw_text=raw_all.decode("ascii", errors="replace"),
                         expected_nub=nub,
                         readback_ok=False,
                         buffer_empty_confirmed=False,
@@ -1714,36 +1748,69 @@ class SMUInstrumentBackend(ABC):
                             f"NUB?={nub} disagreed with output buffer: unread data remained after "
                             f"counted read (remaining NUB?={rem_nub_raw!r})"
                         ),
-                        raw_bytes=raw_bytes,
+                        raw_bytes=raw_all,
                     )
 
             if not raw.strip():
+                raw_all = bytes(collected_raw)
                 return _AbortReadbackResult(
                     raw_text="",
                     expected_nub=nub,
                     readback_ok=False,
                     buffer_empty_confirmed=False,
                     readback_error=f"Empty readback despite NUB?={nub}",
-                    raw_bytes=raw_bytes,
+                    raw_bytes=raw_all if raw_all else None,
                 )
             return _AbortReadbackResult(
                 raw_text=raw,
                 expected_nub=nub,
                 readback_ok=True,
                 buffer_empty_confirmed=False,
-                raw_bytes=raw_bytes,
+                raw_bytes=bytes(collected_raw),
             )
         except Exception as exc:
             self._deferred_shutdown_logs.append(
                 (logging.WARNING, "Unable to salvage partial buffer after abort: %s", (exc,))
             )
+            preserved_bytes = bytes(collected_raw) if collected_raw else None
+            preserved_text = (
+                preserved_bytes.decode("ascii", errors="replace")
+                if preserved_bytes is not None
+                else ""
+            )
             return _AbortReadbackResult(
-                raw_text="",
-                expected_nub=None,
+                raw_text=preserved_text,
+                expected_nub=observed_nub,
                 readback_ok=False,
                 buffer_empty_confirmed=False,
                 readback_error=str(exc),
+                raw_bytes=preserved_bytes,
             )
+
+    def is_disconnect_verified_report(self, report: ShutdownReport) -> bool:
+        """Return True iff non-pre-zero disconnect and OFF verification succeeded."""
+        inv = self._inventory
+        check_lop = True if inv is None else inv.supports_lop_query
+        check_wz = True if inv is None else inv.supports_wz_query
+        non_pre_zero_errors = [
+            e for e in report.errors if not e.startswith("Pre-IN compliant zeroing")
+        ]
+        return (
+            len(non_pre_zero_errors) == 0
+            and (("IN" in report.steps_executed) or ("IN(retry)" in report.steps_executed))
+            and ("CL" in report.steps_executed)
+            and ("CM 0" in report.steps_executed)
+            and ("ERR?" in report.steps_executed)
+            and (report.err_response is not None)
+            and (
+                not check_lop
+                or ("LOP?" in report.steps_executed and report.lop_response is not None)
+            )
+            and (
+                not check_wz
+                or ("WZ?" in report.steps_executed and report.wz_response is not None)
+            )
+        )
 
     def verified_safe_shutdown(self, reason: str) -> ShutdownReport:
         """Zero outputs (`IN`), disconnect switches (`CL`), and verify `LOP?` + `WZ?`.
@@ -1778,55 +1845,67 @@ class SMUInstrumentBackend(ABC):
         try:
             with _defer_sigint_during_shutdown() as sigint_state:
                 if not self.session.is_open:
-                    if (
+                    unsafe_closed = (
                         self._outputs_may_be_energized
                         or self._acquisition_active
                         or self._session_unconfirmed_shutdown is not None
                         or self._no_reset_unexpected_output
                         or self._external_io_seen
-                    ):
-                        was_safe = False
-                    else:
-                        try:
-                            was_safe = self.safety_latch.state == SafetyState.SAFE
-                        except Exception:
-                            was_safe = False
-                    self._outputs_may_be_energized = False
-                    self._channel_programmed_state.clear()
-                    report = ShutdownReport(
-                        confirmed_safe=was_safe,
-                        reason=reason,
-                        errors=(
-                            ()
-                            if was_safe
-                            else ("Instrument session closed while outputs may be energized",)
-                        ),
-                        abort_escalated_to_device_clear=self._last_abort_escalated,
-                        abort_latency_s=self._last_abort_latency_s,
                     )
-                    self._session_unconfirmed_shutdown = None if was_safe else report
-                    try:
-                        _run_step_with_ki_retry(
-                            lambda: self.safety_latch.record_shutdown(
-                                report, defer_log=self._deferred_shutdown_logs
-                            )
-                        )
-                    except Exception as latch_exc:
-                        self._session_unconfirmed_shutdown = replace(
-                            report,
+                    latch_safe = False
+                    if not unsafe_closed:
+                        try:
+                            latch_safe = self.safety_latch.state == SafetyState.SAFE
+                        except Exception:
+                            latch_safe = False
+                    if not unsafe_closed and latch_safe:
+                        self._channel_programmed_state.clear()
+                        report = ShutdownReport(
                             confirmed_safe=False,
-                            errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
-                        )
-                        raise
-                    except KeyboardInterrupt as ki:
-                        _note_ki(ki)
-                        self._session_unconfirmed_shutdown = replace(
-                            report,
-                            confirmed_safe=False,
-                            errors=tuple(
-                                dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
+                            reason="not_attempted",
+                            steps_executed=(),
+                            errors=(
+                                f"Safe shutdown ({reason}) not attempted: "
+                                "instrument session is not open",
                             ),
+                            abort_escalated_to_device_clear=False,
+                            abort_latency_s=None,
                         )
+                    else:
+                        self._outputs_may_be_energized = False
+                        self._channel_programmed_state.clear()
+                        report = ShutdownReport(
+                            confirmed_safe=False,
+                            reason=reason,
+                            errors=(
+                                "Instrument session closed while outputs may be energized",
+                            ),
+                            abort_escalated_to_device_clear=self._last_abort_escalated,
+                            abort_latency_s=self._last_abort_latency_s,
+                        )
+                        self._session_unconfirmed_shutdown = report
+                        try:
+                            _run_step_with_ki_retry(
+                                lambda: self.safety_latch.record_shutdown(
+                                    report, defer_log=self._deferred_shutdown_logs
+                                )
+                            )
+                        except Exception as latch_exc:
+                            self._session_unconfirmed_shutdown = replace(
+                                report,
+                                confirmed_safe=False,
+                                errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                            )
+                            raise
+                        except KeyboardInterrupt as ki:
+                            _note_ki(ki)
+                            self._session_unconfirmed_shutdown = replace(
+                                report,
+                                confirmed_safe=False,
+                                errors=tuple(
+                                    dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
+                                ),
+                            )
                 else:
                     steps: list[str] = []
                     errors: list[str] = []
@@ -1876,6 +1955,15 @@ class SMUInstrumentBackend(ABC):
                     except Exception as exc:
                         errors.append(f"Failed to set shutdown deadline: {exc}")
 
+                    cur_gen = (self.session.session_generation, self._energization_generation)
+                    inv = self._inventory
+                    check_lop = True if inv is None else inv.supports_lop_query
+                    check_wz = True if inv is None else inv.supports_wz_query
+                    abort_dcl_this_session = (
+                        self._last_abort_escalated
+                        and self._abort_escalated_session_generation
+                        == self.session.session_generation
+                    )
                     nonzero_tracked = sorted(
                         (
                             (slot, z_rng, v, icomp)
@@ -1884,8 +1972,26 @@ class SMUInstrumentBackend(ABC):
                         ),
                         key=lambda item: (-abs(item[2]), item[0]),
                     )
-                    if nonzero_tracked and not self._last_abort_escalated:
-                        for z_slot, z_rng, _z_v, z_icomp in nonzero_tracked:
+                    if (
+                        nonzero_tracked
+                        and not abort_dcl_this_session
+                        and self._cl_attempted_gen != cur_gen
+                    ):
+                        pre_zero_deadline = time.monotonic() + self.timeouts.shutdown_s
+                        pre_zero_failed_recorded = False
+                        for idx, (z_slot, z_rng, _z_v, z_icomp) in enumerate(nonzero_tracked):
+                            if idx > 0 and time.monotonic() >= pre_zero_deadline:
+                                if not pre_zero_failed_recorded:
+                                    steps.append("PRE_ZERO_FAILED")
+                                    pre_zero_failed_recorded = True
+                                rem_slots = ", ".join(
+                                    str(item[0]) for item in nonzero_tracked[idx:]
+                                )
+                                errors.append(
+                                    "Pre-IN compliant zeroing timed out before "
+                                    f"slot(s) {rem_slots}"
+                                )
+                                break
                             try:
                                 _run_step_with_ki_retry(
                                     lambda s=z_slot, r=z_rng, ic=z_icomp: self._io.write(
@@ -1897,14 +2003,11 @@ class SMUInstrumentBackend(ABC):
                                         )
                                     )
                                 )
-                                self._channel_programmed_state[z_slot] = (
-                                    z_rng,
-                                    0.0,
-                                    float(z_icomp),
-                                )
                             except KeyboardInterrupt as ki:
                                 _note_ki(ki)
-                                steps.append("PRE_ZERO_FAILED")
+                                if not pre_zero_failed_recorded:
+                                    steps.append("PRE_ZERO_FAILED")
+                                    pre_zero_failed_recorded = True
                                 errors.append(
                                     f"Pre-IN compliant zeroing interrupted on slot {z_slot}: {ki}"
                                 )
@@ -1912,13 +2015,14 @@ class SMUInstrumentBackend(ABC):
                                     (
                                         logging.WARNING,
                                         "Pre-IN compliant zeroing interrupted on slot %s (%s); "
-                                        "continuing with emergency IN/CL shutdown",
+                                        "continuing with remaining slots / emergency IN+CL",
                                         (z_slot, ki),
                                     )
                                 )
-                                break
                             except Exception as zero_exc:
-                                steps.append("PRE_ZERO_FAILED")
+                                if not pre_zero_failed_recorded:
+                                    steps.append("PRE_ZERO_FAILED")
+                                    pre_zero_failed_recorded = True
                                 errors.append(
                                     f"Pre-IN compliant zeroing failed on slot {z_slot}: {zero_exc}"
                                 )
@@ -1926,35 +2030,29 @@ class SMUInstrumentBackend(ABC):
                                     (
                                         logging.WARNING,
                                         "Pre-IN compliant zeroing failed on slot %s (%s); "
-                                        "continuing with emergency IN/CL shutdown",
+                                        "continuing with remaining slots / emergency IN+CL",
                                         (z_slot, zero_exc),
                                     )
                                 )
-                                break
 
-                    in_succeeded = False
                     try:
                         _run_step_with_ki_retry(lambda: self._io.write(fc.cmd_zero_outputs()))
                         steps.append("IN")
-                        in_succeeded = True
                     except (Exception, KeyboardInterrupt) as exc:
                         if isinstance(exc, KeyboardInterrupt):
                             _note_ki(exc)
                         errors.append(f"IN failed: {exc}; attempting Device Clear + CL")
                         try:
-                            _run_step_with_ki_retry(self._io.clear)
+                            _run_step_with_ki_retry(self._internal_device_clear)
                             steps.append("DCL")
                             _run_step_with_ki_retry(
                                 lambda: self._io.write(fc.cmd_zero_outputs())
                             )
                             steps.append("IN(retry)")
-                            in_succeeded = True
                         except (Exception, KeyboardInterrupt) as retry_exc:
                             if isinstance(retry_exc, KeyboardInterrupt):
                                 _note_ki(retry_exc)
                             errors.append(f"IN retry failed: {retry_exc}")
-                    if in_succeeded:
-                        self._channel_programmed_state.clear()
 
                     try:
                         # Bare CL has no high-voltage restriction (E5260-90010 p. 4-43).
@@ -1962,6 +2060,7 @@ class SMUInstrumentBackend(ABC):
                             lambda: self._io.write(fc.cmd_disable_channels())
                         )
                         steps.append("CL")
+                        self._cl_attempted_gen = cur_gen
                     except (Exception, KeyboardInterrupt) as exc:
                         if isinstance(exc, KeyboardInterrupt):
                             _note_ki(exc)
@@ -1979,9 +2078,6 @@ class SMUInstrumentBackend(ABC):
                             _note_ki(exc)
                         errors.append(f"CM 0 failed: {exc}")
 
-                    inv = self._inventory
-                    check_lop = True if inv is None else inv.supports_lop_query
-                    check_wz = True if inv is None else inv.supports_wz_query
                     detected_model = inv.model if inv is not None else None
                     if (
                         detected_model is None
@@ -2049,9 +2145,12 @@ class SMUInstrumentBackend(ABC):
                         errors.append(f"ERR? query failed during shutdown: {exc}")
 
                     self._outputs_may_be_energized = False
-                    confirmed = (
-                        len(errors) == 0
-                        and ("IN" in steps)
+                    non_pre_zero_errors = [
+                        e for e in errors if not e.startswith("Pre-IN compliant zeroing")
+                    ]
+                    disconnect_verified = (
+                        len(non_pre_zero_errors) == 0
+                        and (("IN" in steps) or ("IN(retry)" in steps))
                         and ("CL" in steps)
                         and ("CM 0" in steps)
                         and ("ERR?" in steps)
@@ -2059,6 +2158,10 @@ class SMUInstrumentBackend(ABC):
                         and (not check_lop or ("LOP?" in steps and lop_resp is not None))
                         and (not check_wz or ("WZ?" in steps and wz_resp is not None))
                     )
+                    if disconnect_verified:
+                        self._channel_programmed_state.clear()
+                        self._cl_attempted_gen = None
+                    confirmed = len(errors) == 0 and disconnect_verified
                     report = ShutdownReport(
                         confirmed_safe=confirmed,
                         reason=reason,
@@ -2067,8 +2170,10 @@ class SMUInstrumentBackend(ABC):
                         wz_response=wz_resp,
                         err_response=err_resp,
                         errors=tuple(errors),
-                        abort_escalated_to_device_clear=self._last_abort_escalated,
-                        abort_latency_s=self._last_abort_latency_s,
+                        abort_escalated_to_device_clear=abort_dcl_this_session,
+                        abort_latency_s=(
+                            self._last_abort_latency_s if abort_dcl_this_session else None
+                        ),
                     )
                     if confirmed:
                         self._session_unconfirmed_shutdown = None

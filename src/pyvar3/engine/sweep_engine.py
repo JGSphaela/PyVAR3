@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from pyvar3.exceptions import (
     MeasurementAbortedError,
@@ -1127,12 +1127,15 @@ class SweepEngine:
                 sd_reason: str,
                 *,
                 max_attempts: int = _max_shutdown_attempts,
+                seed_pre_zero_errors: Sequence[str] = (),
             ) -> ShutdownReport:
                 nonlocal primary_exc, shutdown_report_gen
                 attempts_here = 0
                 report: ShutdownReport | None = None
                 last_exc: Exception | None = None
-                preserved_pre_zero_errors: list[str] = []
+                preserved_pre_zero_errors: list[str] = list(
+                    dict.fromkeys(seed_pre_zero_errors)
+                )
                 while True:
                     attempts_here += 1
                     report, last_exc = _attempt_verified_shutdown(sd_reason)
@@ -1167,8 +1170,7 @@ class SweepEngine:
                     shutdown_report_gen = None
                     if (
                         "PRE_ZERO_FAILED" in report.steps_executed
-                        and "IN" in report.steps_executed
-                        and "CL" in report.steps_executed
+                        and self.backend.is_disconnect_verified_report(report)
                     ):
                         break
                     if (
@@ -1887,11 +1889,18 @@ class SweepEngine:
                 elif (
                     not shutdown_report.confirmed_safe
                     and not self.backend._no_reset_unexpected_output
-                    and "PRE_ZERO_FAILED" not in shutdown_report.steps_executed
+                    and not self.backend.is_disconnect_verified_report(shutdown_report)
                     and self.backend.session.is_open
                     and shutdown_attempts < _max_shutdown_attempts
                 ):
-                    shutdown_report = _ensure_verified_shutdown(reason)
+                    prior_pre_zero = [
+                        e
+                        for e in shutdown_report.errors
+                        if e.startswith("Pre-IN compliant zeroing")
+                    ]
+                    shutdown_report = _ensure_verified_shutdown(
+                        reason, seed_pre_zero_errors=prior_pre_zero
+                    )
 
             with _defer_sigint_during_shutdown() as teardown_sigint:
                 try:

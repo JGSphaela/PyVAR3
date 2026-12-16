@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import pyvisa
 
@@ -330,6 +330,88 @@ class PyVisaTransport:
         self._device.close()
 
 
+class _GuardedTransportProxy:
+    """Session-bound VisaTransport view enforcing active run ownership and external-I/O tracking."""
+
+    def __init__(
+        self,
+        session: VisaSessionOwner,
+        raw: VisaTransport,
+        generation: int,
+    ) -> None:
+        self._session = session
+        self._raw = raw
+        self._generation = generation
+
+    def _ensure_live_and_owned(self, op_name: str) -> VisaTransport:
+        self._session._check_owner(f"transport.{op_name}")
+        with self._session._op_lock:
+            if (
+                self._session._transport is not self._raw
+                or self._session._generation != self._generation
+            ):
+                raise DeviceNotConnectedError(
+                    f"Instrument session for {self._session.resource!r} is no longer active "
+                    "on this transport handle"
+                )
+        return self._raw
+
+    @property
+    def timeout_ms(self) -> float:
+        raw = self._ensure_live_and_owned("timeout_ms")
+        return raw.timeout_ms
+
+    @timeout_ms.setter
+    def timeout_ms(self, value: float) -> None:
+        raw = self._ensure_live_and_owned("timeout_ms")
+        raw.timeout_ms = value
+
+    def write(self, command: str) -> None:
+        raw = self._ensure_live_and_owned("write")
+        self._session._notify_external_io("write", is_mutating=True)
+        raw.write(command)
+
+    def read(self) -> str:
+        raw = self._ensure_live_and_owned("read")
+        self._session._notify_external_io("read", is_mutating=False)
+        return raw.read()
+
+    def read_bytes(self, count: int, *, break_on_termchar: bool = False) -> bytes:
+        raw = self._ensure_live_and_owned("read_bytes")
+        self._session._notify_external_io("read_bytes", is_mutating=False)
+        return raw.read_bytes(count, break_on_termchar=break_on_termchar)
+
+    def query(self, command: str) -> str:
+        raw = self._ensure_live_and_owned("query")
+        self._session._notify_external_io("query", is_mutating=True)
+        return raw.query(command)
+
+    def read_stb(self) -> int:
+        raw = self._ensure_live_and_owned("read_stb")
+        self._session._notify_external_io("read_stb", is_mutating=False)
+        return raw.read_stb()
+
+    def clear(self) -> None:
+        raw = self._ensure_live_and_owned("clear")
+        self._session._notify_external_io("clear", is_mutating=True)
+        raw.clear()
+
+    def close(self) -> list[str]:
+        self._ensure_live_and_owned("close")
+        self._session._notify_external_io("close", is_mutating=True)
+        return self._session.close(expected_generation=self._generation)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "read_raw" and hasattr(self._raw, "read_raw"):
+            def _guarded_read_raw() -> bytes:
+                raw = self._ensure_live_and_owned("read_raw")
+                self._session._notify_external_io("read_raw", is_mutating=False)
+                return raw.read_raw()  # type: ignore[attr-defined]
+
+            return _guarded_read_raw
+        return getattr(self._raw, name)
+
+
 class VisaSessionOwner:
     """Exclusive owner of one VISA resource handle and its process/in-process locks.
 
@@ -350,6 +432,8 @@ class VisaSessionOwner:
         lock_dir: str | Path | None = None,
         sim_asu_slots: frozenset[int] = frozenset(),
         on_before_close: Callable[[int | None], list[str]] | None = None,
+        on_check_owner: Callable[[str], None] | None = None,
+        on_external_io: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
@@ -363,11 +447,29 @@ class VisaSessionOwner:
         self._lock_dir = lock_dir
         self._sim_asu_slots: frozenset[int] = frozenset(sim_asu_slots)
         self._on_before_close = on_before_close
+        self._on_check_owner = on_check_owner
+        self._on_external_io = on_external_io
         self._transport: VisaTransport | None = None
         self._generation: int = 0
         self._held_registry_keys: list[str] = []
         self._process_locks: list[CrossProcessResourceLock] = []
         self._op_lock = threading.RLock()
+
+    def _check_owner(self, op_name: str) -> None:
+        if self._on_check_owner is not None:
+            self._on_check_owner(op_name)
+
+    def _notify_external_io(self, op_name: str, *, is_mutating: bool) -> None:
+        if self._on_external_io is not None:
+            self._on_external_io(op_name, is_mutating)
+
+    def _raw_transport(self) -> VisaTransport:
+        self._check_owner("transport")
+        if self._transport is None:
+            raise DeviceNotConnectedError(
+                f"Instrument session for {self.resource!r} is not open"
+            )
+        return self._transport
 
     @property
     def session_generation(self) -> int:
@@ -380,11 +482,12 @@ class VisaSessionOwner:
 
     @property
     def transport(self) -> VisaTransport:
+        self._check_owner("transport")
         if self._transport is None:
             raise DeviceNotConnectedError(
                 f"Instrument session for {self.resource!r} is not open"
             )
-        return self._transport
+        return _GuardedTransportProxy(self, self._transport, self._generation)  # type: ignore[return-value]
 
     def _acquire_key_locks(self, key: str) -> None:
         if key in self._held_registry_keys:
@@ -415,6 +518,7 @@ class VisaSessionOwner:
         self.aliases = frozenset(merged)
 
     def open(self, *, sim_asu_slots: frozenset[int] | None = None) -> VisaTransport:
+        self._check_owner("open")
         with self._op_lock:
             if self._transport is not None:
                 raise ResourceBusyError(f"Session for {self.resource!r} is already open")
@@ -549,12 +653,14 @@ class VisaSessionOwner:
                 raise
 
     def set_deadline_s(self, seconds: float) -> None:
+        self._check_owner("set_deadline_s")
         if not math.isfinite(seconds) or seconds <= 0.0:
             raise ValueError(f"Deadline must be finite > 0 s, got {seconds!r}")
-        self.transport.timeout_ms = seconds * 1000.0
+        self._raw_transport().timeout_ms = seconds * 1000.0
 
     def close(self, *, expected_generation: int | None = None) -> list[str]:
         """Close per-resource transport handle and always release ownership locks."""
+        self._check_owner("close")
         with self._op_lock:
             if expected_generation is not None and self._generation != expected_generation:
                 return []

@@ -45,9 +45,10 @@ class B1500Backend(SMUInstrumentBackend):
         manual_slots: dict[int, SMUSlotCapability] | None = None,
     ) -> MainframeInventory:
         """Strictly read-only `*IDN?` and `UNT? 1` discovery for B1500."""
+        self._assert_run_lease_owner("discover_inventory")
         self.session.set_deadline_s(self.timeouts.command_s)
         try:
-            raw_idn = self.transport.query(fc.cmd_idn()).strip()
+            raw_idn = self._io.query(fc.cmd_idn()).strip()
         except IncompleteVisaWriteError as short_exc:
             self._latch_unknown_on_short_write(short_exc, "*IDN? discovery")
             raise

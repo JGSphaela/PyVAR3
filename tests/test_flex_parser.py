@@ -4,7 +4,14 @@ import math
 
 import pytest
 
-from pyvar3.instruments.capabilities import SweepMode
+from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError
+from pyvar3.instruments.capabilities import (
+    InstrumentFamily,
+    SMUModuleType,
+    SweepMode,
+    default_lab_e5270b_inventory,
+)
+from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.flex_parser import (
     ExpectedSweepSchema,
     StatusFlag,
@@ -330,7 +337,6 @@ def test_b1500_channels_i_j_and_force_saturation_status_f(tmp_path):
 
 def test_malformed_or_sentinel_source_tokens_fail_completion_and_bit2_is_ambiguous(tmp_path):
     from pyvar3.engine.sweep_engine import SweepEngine
-    from pyvar3.exceptions import MeasurementAbortedError
     from pyvar3.experiment.compiler import PlanCompiler
     from pyvar3.experiment.plan import (
         AcquisitionSettings,
@@ -582,7 +588,6 @@ def test_fine_fmt21_sweep_rejects_flat_source_trace_and_unverifiable_resolution(
     import re
 
     from pyvar3.engine.sweep_engine import SweepEngine
-    from pyvar3.exceptions import MeasurementAbortedError
     from pyvar3.experiment.compiler import PlanCompiler
     from pyvar3.experiment.plan import (
         AcquisitionSettings,
@@ -671,35 +676,64 @@ def test_fine_fmt21_sweep_rejects_flat_source_trace_and_unverifiable_resolution(
     assert st_flat["state"] == "ABORTED"
 
     # 3. Indistinguishable grids (5 uV steps on 25 uV DAC, or 25 uV steps on 2 V 100 uV DAC)
-    #    emit compiler warning and refuse a clean pass.
+    #    fail pre-enable compilation and parser defense-in-depth flags them too.
     for tag, unres_plan in (
         ("5uv_step", _fine_plan(0.100000, 0.100010, src_rng=0)),
         ("2v_range", _fine_plan(0.100000, 0.100050, src_rng=11)),
     ):
-        compiled_unres = PlanCompiler.compile(unres_plan, inv)
-        assert any("cannot be distinguished" in w for w in compiled_unres.warnings)
+        with pytest.raises(PlanValidationError, match="cannot be distinguished"):
+            PlanCompiler.compile(unres_plan, inv)
 
         emu_unres = FlexInstrumentEmulator(
             family=InstrumentFamily.E5270B,
             dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
         )
-        with pytest.raises(MeasurementAbortedError) as exc_unres:
+        tr_unres = MockVisaTransport(emu_unres)
+        with pytest.raises(PlanValidationError, match="cannot be distinguished"):
             SweepEngine(
                 E5270BBackend(
                     f"MOCK::UNRES_{tag}",
-                    transport_factory=lambda _r, _t, _e=emu_unres: MockVisaTransport(_e),
+                    transport_factory=lambda _r, _t, _tr=tr_unres: _tr,
                 )
             ).run(unres_plan, tmp_path / f"unres_{tag}")
-        assert exc_unres.value.mode == "unverifiable_source_grid_resolution"
-        assert exc_unres.value.shutdown_report.confirmed_safe is True
-        assert RunStore.recover(exc_unres.value.run_dir).is_clean is False
+        assert not [
+            c
+            for op, c in tr_unres.history
+            if op == "WRITE" and c.startswith(("CN", "DV", "WV", "XE"))
+        ]
+
+        unres_grid = unres_plan.inner_sweep.grid()
+        direct_schema = ExpectedSweepSchema(
+            fmt=21,
+            fmt_mode=1,
+            measured_channels=(4,),
+            measured_types={4: "I"},
+            source_channel=4,
+            source_type="V",
+            sweep_mode=SweepMode.LINEAR_SINGLE,
+            steps=unres_plan.inner_sweep.steps,
+            expected_source_values=unres_grid,
+            source_range_code=unres_plan.inner_sweep.source_range_code,
+            source_module_type=SMUModuleType.E5287A,
+            source_peak_v=max(
+                abs(unres_plan.inner_sweep.start_v),
+                abs(unres_plan.inner_sweep.stop_v),
+            ),
+        )
+        flat_raw = (
+            "000DI+1.000000E-04,  WDv+1.000000E-01,"
+            "000DI+1.000000E-04,  WDv+1.000000E-01,"
+            "000DI+1.000000E-04,  EDv+1.000000E-01\r\n"
+        )
+        parsed_unres = parse_sweep_response(flat_raw, direct_schema)
+        assert parsed_unres.is_complete is False
+        assert parsed_unres.incomplete_reason == "unverifiable_source_grid_resolution"
 
 
 def test_auto_source_grid_uses_full_sweep_module_range_e5281b_and_e5280b(tmp_path):
     from dataclasses import replace
 
     from pyvar3.engine.sweep_engine import SweepEngine
-    from pyvar3.exceptions import MeasurementAbortedError
     from pyvar3.experiment.compiler import PlanCompiler
     from pyvar3.experiment.plan import (
         AcquisitionSettings,
@@ -830,30 +864,27 @@ def test_auto_source_grid_uses_full_sweep_module_range_e5281b_and_e5280b(tmp_pat
                 current_compliance_a=0.01,
             ),
         )
-        comp_hp = PlanCompiler.compile(plan_e5280, inv_e5280)
-        assert any("cannot be distinguished" in w for w in comp_hp.warnings)
+        with pytest.raises(PlanValidationError, match="cannot be distinguished"):
+            PlanCompiler.compile(plan_e5280, inv_e5280)
 
         emu_hp = FlexInstrumentEmulator(
             family=InstrumentFamily.E5270B,
             inventory=inv_e5280,
             dut=ResistorDUT(slot_a=2, slot_b=3, resistance_ohm=1000.0),
         )
-        with pytest.raises(MeasurementAbortedError) as exc_hp:
+        with pytest.raises(PlanValidationError, match="cannot be distinguished"):
             SweepEngine(
                 E5270BBackend(
                     f"MOCK::E5280_R{src_rng}",
                     transport_factory=lambda _r, _t, _e=emu_hp: MockVisaTransport(_e),
                 )
             ).run(plan_e5280, tmp_path / f"e5280_r{src_rng}")
-        assert exc_hp.value.mode == "unverifiable_source_grid_resolution"
-        assert RunStore.recover(exc_hp.value.run_dir).is_clean is False
 
 
 def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mismatch(
     tmp_path,
 ):
     from pyvar3.engine.sweep_engine import SweepEngine
-    from pyvar3.exceptions import MeasurementAbortedError
     from pyvar3.experiment.compiler import PlanCompiler
     from pyvar3.experiment.plan import (
         AcquisitionSettings,
@@ -1028,22 +1059,20 @@ def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mi
         ),
         acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
     )
-    comp = PlanCompiler.compile(plan_pcomp_unv, inv)
-    assert any("cannot be distinguished" in w for w in comp.warnings)
+    with pytest.raises(PlanValidationError, match="cannot be distinguished"):
+        PlanCompiler.compile(plan_pcomp_unv, inv)
 
     emu = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
     )
-    with pytest.raises(MeasurementAbortedError) as exc_pc:
+    with pytest.raises(PlanValidationError, match="cannot be distinguished"):
         SweepEngine(
             E5270BBackend(
                 "MOCK::PCOMP_UNVERIFIABLE",
                 transport_factory=lambda _r, _t: MockVisaTransport(emu),
             )
         ).run(plan_pcomp_unv, tmp_path / "pcomp_unv")
-    assert exc_pc.value.mode == "unverifiable_source_grid_resolution"
-    assert RunStore.recover(exc_pc.value.run_dir).is_clean is False
 
     # Verifiable 250 mV grid with corrupted flat source readback still reports source_grid_mismatch.
     verifiable_schema = ExpectedSweepSchema(
@@ -1067,3 +1096,102 @@ def test_pcomp_dynamic_range_and_dac_quantization_distinguish_unverifiable_vs_mi
     )
     assert parsed_flat.is_complete is False
     assert parsed_flat.incomplete_reason == "source_grid_mismatch"
+
+
+def test_one_point_auto_range_peak_and_timestamp_status_validation(tmp_path):
+    """Findings 5b & 5c: 1-pt AUTO uses max(|start_v|,|stop_v|) and timestamps validate status."""
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.dataframe import build_chunk_dataframe_from_spec
+    from pyvar3.storage.run_store import RunStore
+
+    inv = default_lab_e5270b_inventory()
+    plan_1pt = ExperimentPlan(
+        name="one_point_auto_range_basis",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.102,
+            stop_v=50.0,
+            steps=1,
+            source_range_code=0,
+            current_compliance_a=0.01,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            allow_high_voltage_above_42v=True,
+            max_abs_voltage_by_role={"Force": 55.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+            max_differential_voltage={"Force-Return": 55.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    compiled_1pt = PlanCompiler.compile(plan_1pt, inv)
+    assert compiled_1pt.execution_config.expected_schema.source_peak_v == pytest.approx(50.0)
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    res_1pt = SweepEngine(
+        E5270BBackend("MOCK::ONEPT_AUTO", transport_factory=lambda _r, _t: MockVisaTransport(emu))
+    ).run(plan_1pt, tmp_path / "onept_auto_run")
+    assert res_1pt.final_state == "COMPLETED"
+    rec_1pt = RunStore.recover(res_1pt.run_dir)
+    assert rec_1pt.is_clean is True
+    assert float(rec_1pt.dataframe.iloc[0]["reported_Force_V"]) == pytest.approx(0.1)
+
+    # Finding 5c: Timestamp token with invalid status or sentinel fails validation and becomes NaN.
+    ts_schema = ExpectedSweepSchema(
+        fmt=21,
+        fmt_mode=1,
+        measured_channels=(4,),
+        measured_types={4: "I"},
+        source_channel=4,
+        source_type="V",
+        sweep_mode=SweepMode.LINEAR_SINGLE,
+        steps=1,
+        timestamps_enabled=True,
+        expected_source_values=(0.0,),
+        source_range_code=11,
+        source_module_type=SMUModuleType.E5287A,
+    )
+    bad_ts_raw = "064DT+1.000000E-03,000DI+0.000000E+00,  EDv+0.000000E+00\r\n"
+    parsed_bad_ts = parse_sweep_response(bad_ts_raw, ts_schema)
+    assert parsed_bad_ts.is_complete is False
+    assert parsed_bad_ts.incomplete_reason == "protocol_anomaly"
+    assert any("invalid timestamp status/value" in a for a in parsed_bad_ts.anomalies)
+    assert parsed_bad_ts.points[0].is_complete is False
+    df_bad_ts = build_chunk_dataframe_from_spec(
+        chunk_id=0,
+        inner_role="Force",
+        inner_grid=(0.0,),
+        meas_terms=[TerminalMapping(role="Force", slot=4, measure_current=True)],
+        timestamps_enabled=True,
+        outer_coords={},
+        constant_biases={},
+        parsed=parsed_bad_ts,
+        monotonic_s=0.1,
+        timestamp_utc="2026-01-01T00:00:00+00:00",
+    )
+    assert math.isnan(float(df_bad_ts.iloc[0]["meas_Force_t_s"]))
+
+    sent_ts_raw = "001DT+1.999990E+99,000DI+0.000000E+00,  EDv+0.000000E+00\r\n"
+    parsed_sent_ts = parse_sweep_response(sent_ts_raw, ts_schema)
+    assert parsed_sent_ts.is_complete is False
+    assert parsed_sent_ts.incomplete_reason == "auto_aborted_sentinel"

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import pandas as pd
 
-from pyvar3.instruments.flex_parser import ParsedSweepResult
+from pyvar3.instruments.flex_parser import ParsedSweepResult, StatusFlag
 
 if TYPE_CHECKING:
     from pyvar3.experiment.compiler import CompiledExperimentPlan, CurvePointSet
@@ -68,7 +68,14 @@ def build_chunk_dataframe_from_spec(
 
             if timestamps_enabled:
                 t_tok = p.timestamps.get(slot)
-                row[f"meas_{role}_t_s"] = t_tok.numeric_value if t_tok else math.nan
+                ts_ok = bool(
+                    t_tok is not None
+                    and t_tok.is_valid
+                    and t_tok.status_flags == StatusFlag.NONE
+                    and math.isfinite(t_tok.numeric_value)
+                    and t_tok.numeric_value >= 0.0
+                )
+                row[f"meas_{role}_t_s"] = t_tok.numeric_value if (t_tok and ts_ok) else math.nan
 
         rows.append(row)
 

@@ -957,11 +957,58 @@ class FlexInstrumentEmulator:
         clamped, _ = self._compute_clamped_currents_locked(voltages, raw_currents, sweep_cfg=None)
         self.transient_current_trace.append(clamped)
 
+    def _solve_single_compliant_voltage(
+        self,
+        voltages: dict[int, float],
+        ch: int,
+        target_i: float,
+    ) -> float | None:
+        v_hi = voltages.get(ch, 0.0)
+
+        def _f(v_trial: float) -> float:
+            probe_v = dict(voltages)
+            probe_v[ch] = v_trial
+            eval_i = self.dut.evaluate(probe_v, temperature_k=self.temperature_k).get(ch, 0.0)
+            return eval_i - target_i
+
+        f_hi = _f(v_hi)
+        tol = 1e-6 * max(abs(target_i), 1e-12) + 1e-15
+        if abs(f_hi) <= tol:
+            return v_hi
+
+        cand_refs = list(dict.fromkeys([0.0] + [voltages[o] for o in sorted(voltages) if o != ch]))
+        bracket: tuple[float, float, float, float] | None = None
+        for ref_v in cand_refs:
+            f_ref = _f(ref_v)
+            if abs(f_ref) <= tol:
+                return ref_v
+            if (f_ref < 0.0 < f_hi) or (f_hi < 0.0 < f_ref):
+                bracket = (ref_v, v_hi, f_ref, f_hi)
+                break
+        if bracket is None:
+            return None
+
+        a_v, b_v, f_a, _f_b = bracket
+        for _ in range(64):
+            mid = 0.5 * (a_v + b_v)
+            f_m = _f(mid)
+            if abs(f_m) <= tol:
+                a_v = b_v = mid
+                break
+            if (f_a < 0.0 < f_m) or (f_m < 0.0 < f_a):
+                b_v = mid
+            else:
+                a_v = mid
+                f_a = f_m
+        return 0.5 * (a_v + b_v)
+
     def _solve_compliant_measured_voltages(
         self,
         voltages: dict[int, float],
         clamped: dict[int, float],
         ch_comp_hit: dict[int, bool],
+        *,
+        sweep_cfg: _SweepConfig | None = None,
     ) -> tuple[dict[int, float], set[int]]:
         """Solve actual terminal voltage(s) when a channel operates in current compliance."""
         meas_v = dict(voltages)
@@ -994,53 +1041,52 @@ class FlexInstrumentEmulator:
             unavail.update(unsolved)
             return meas_v, unavail
 
-        if len(compliant_chs) > 1:
-            unavail.update(compliant_chs)
-            return meas_v, unavail
-
-        ch = compliant_chs[0]
-        target_i = clamped.get(ch, 0.0)
-        v_hi = voltages.get(ch, 0.0)
-
-        def _f(v_trial: float) -> float:
-            probe_v = dict(voltages)
-            probe_v[ch] = v_trial
-            eval_i = self.dut.evaluate(probe_v, temperature_k=self.temperature_k).get(ch, 0.0)
-            return eval_i - target_i
-
-        f_hi = _f(v_hi)
-        tol = 1e-6 * max(abs(target_i), 1e-12) + 1e-15
-        if abs(f_hi) <= tol:
-            meas_v[ch] = v_hi
-            return meas_v, unavail
-
-        cand_refs = list(dict.fromkeys([0.0] + [voltages[o] for o in sorted(voltages) if o != ch]))
-        bracket: tuple[float, float, float, float] | None = None
-        for ref_v in cand_refs:
-            f_ref = _f(ref_v)
-            if abs(f_ref) <= tol:
-                meas_v[ch] = ref_v
-                return meas_v, unavail
-            if (f_ref < 0.0 < f_hi) or (f_hi < 0.0 < f_ref):
-                bracket = (ref_v, v_hi, f_ref, f_hi)
-                break
-        if bracket is None:
-            unavail.add(ch)
-            return meas_v, unavail
-
-        a_v, b_v, f_a, _f_b = bracket
-        for _ in range(64):
-            mid = 0.5 * (a_v + b_v)
-            f_m = _f(mid)
-            if abs(f_m) <= tol:
-                a_v = b_v = mid
-                break
-            if (f_a < 0.0 < f_m) or (f_m < 0.0 < f_a):
-                b_v = mid
+        if len(compliant_chs) == 1:
+            ch = compliant_chs[0]
+            v_sol = self._solve_single_compliant_voltage(voltages, ch, clamped.get(ch, 0.0))
+            if v_sol is None:
+                unavail.add(ch)
             else:
-                a_v = mid
-                f_a = f_m
-        meas_v[ch] = 0.5 * (a_v + b_v)
+                meas_v[ch] = v_sol
+            return meas_v, unavail
+
+        def _icomp_for(slot_ch: int) -> float:
+            if sweep_cfg is not None and slot_ch == sweep_cfg.channel:
+                return sweep_cfg.icomp_a
+            return self.forced_icomp.get(slot_ch, 100e-6)
+
+        consistent_solutions: list[tuple[int, float]] = []
+        for cand_ch in compliant_chs:
+            v_sol = self._solve_single_compliant_voltage(
+                voltages, cand_ch, clamped.get(cand_ch, 0.0)
+            )
+            if v_sol is None:
+                continue
+            trial_v = dict(voltages)
+            trial_v[cand_ch] = v_sol
+            trial_raw = self.dut.evaluate(trial_v, temperature_k=self.temperature_k)
+            others_within_limit = True
+            for other_ch in self.enabled_channels:
+                if other_ch == cand_ch:
+                    continue
+                other_i = trial_raw.get(other_ch, 0.0)
+                eff_icomp_other = self._effective_polarity_icomp(
+                    other_ch, _icomp_for(other_ch), trial_v.get(other_ch, 0.0), other_i
+                )
+                if abs(other_i) >= eff_icomp_other * (1.0 - 1e-6):
+                    others_within_limit = False
+                    break
+            if others_within_limit:
+                consistent_solutions.append((cand_ch, v_sol))
+
+        if len(consistent_solutions) == 1:
+            dom_ch, dom_v = consistent_solutions[0]
+            meas_v[dom_ch] = dom_v
+            for c in list(self.enabled_channels):
+                ch_comp_hit[c] = c == dom_ch
+            return meas_v, unavail
+
+        unavail.update(compliant_chs)
         return meas_v, unavail
 
     def _effective_polarity_icomp(
@@ -1126,26 +1172,60 @@ class FlexInstrumentEmulator:
                     voltages, raw_currents, sweep_cfg=cfg
                 )
 
-                # Fixed current range overflow check (RI < 0).
+                meas_voltages, unavail_v_chs = self._solve_compliant_measured_voltages(
+                    voltages, clamped, ch_comp_hit, sweep_cfg=cfg
+                )
+                if any(ch_comp_hit.values()) and not unavail_v_chs:
+                    re_raw_currents = self.dut.evaluate(
+                        meas_voltages, temperature_k=self.temperature_k
+                    )
+                    re_clamped, re_comp_hit = self._compute_clamped_currents_locked(
+                        meas_voltages, re_raw_currents, sweep_cfg=cfg
+                    )
+                    newly_compliant = [
+                        ch
+                        for ch, hit in re_comp_hit.items()
+                        if hit and not ch_comp_hit.get(ch, False)
+                    ]
+                    if newly_compliant:
+                        unavail_v_chs.update(ch for ch, hit in ch_comp_hit.items() if hit)
+                        unavail_v_chs.update(newly_compliant)
+                    for ch in self.enabled_channels:
+                        if ch_comp_hit.get(ch, False):
+                            continue
+                        clamped[ch] = re_clamped.get(ch, 0.0)
+                        if ch in newly_compliant:
+                            ch_comp_hit[ch] = True
+
+                # Fixed current range (RI < 0) and fixed voltage range (RV < 0) overflow checks.
                 ch_overrange: dict[int, bool] = {}
                 for ch in self.enabled_channels:
-                    ri_code = self.ri.get(ch, 0)
+                    cmm_mode = self.cmm.get(ch, 0)
                     overrange = False
-                    if ri_code < 0:
-                        fs = CURRENT_RANGE_FULLSCALE_A[abs(ri_code)]
-                        if abs(clamped.get(ch, 0.0)) > fs * 1.15:
-                            overrange = True
+                    if cmm_mode in (2, 3):
+                        rv_code = self.rv.get(ch, 0)
+                        if rv_code < 0 and ch not in unavail_v_chs:
+                            v_fs = VOLTAGE_RANGE_FULLSCALE_V.get(abs(rv_code))
+                            if v_fs is not None and abs(meas_voltages.get(ch, 0.0)) > v_fs * 1.15:
+                                overrange = True
+                    else:
+                        ri_code = self.ri.get(ch, 0)
+                        if ri_code < 0:
+                            fs = CURRENT_RANGE_FULLSCALE_A[abs(ri_code)]
+                            if abs(clamped.get(ch, 0.0)) > fs * 1.15:
+                                overrange = True
                     ch_overrange[ch] = overrange
-
-                meas_voltages, unavail_v_chs = self._solve_compliant_measured_voltages(
-                    voltages, clamped, ch_comp_hit
-                )
 
             any_comp = any(ch_comp_hit.values())
             any_overrange = any(ch_overrange.values())
             pcomp_hit = False
             if cfg.pcomp_w is not None:
-                power = abs(v_actual * clamped.get(cfg.channel, 0.0))
+                op_v = (
+                    meas_voltages.get(cfg.channel, v_actual)
+                    if cfg.channel not in unavail_v_chs
+                    else v_actual
+                )
+                power = abs(op_v * clamped.get(cfg.channel, 0.0))
                 if power > cfg.pcomp_w:
                     pcomp_hit = True
 

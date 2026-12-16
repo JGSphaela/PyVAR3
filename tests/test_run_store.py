@@ -2852,3 +2852,136 @@ def test_run_store_forensic_only_abort_chunk_and_timestamp_csv_tampering(tmp_pat
             if ln and not ln.startswith("#")
         ]
         assert len(exported_lines) == 3  # 1 CSV header + 2 chunk-0 rows (0 forensic rows)
+
+
+def test_run_store_preserves_wire_raw_bytes_and_escalates_abort_close_errors(tmp_path):
+    """Findings 5e & 5g: Store exact wire bytes and escalate aborted close_errors to FAILED."""
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily, default_lab_e5270b_inventory
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.instruments.flex_parser import parse_sweep_response
+    from pyvar3.instruments.safety import CancellationToken, ShutdownReport
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.dataframe import build_chunk_dataframe
+
+    plan = ExperimentPlan(
+        name="raw_bytes_and_abort_close",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=2, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+    wire_bytes = b"000DI+1.000000E-04,  EDv\xff+2.000000E-01\r\n"
+    decoded_text = wire_bytes.decode("ascii", errors="replace")
+    parsed = parse_sweep_response(
+        decoded_text, compiled.execution_config.expected_schema, raw_bytes=wire_bytes
+    )
+    chunk = SweepChunk(
+        chunk_id=0,
+        outer_coords={},
+        constant_biases={"Return": 0.0},
+        parsed=parsed,
+        dataframe=build_chunk_dataframe(
+            0, compiled.curves[0], compiled, parsed,
+            monotonic_s=0.5, timestamp_utc="2026-01-01T00:00:01+00:00",
+        ),
+        started_utc="2026-01-01T00:00:00+00:00",
+        completed_utc="2026-01-01T00:00:01+00:00",
+        monotonic_s=0.5,
+    )
+    store = RunStore.create_run(tmp_path / "raw_bytes_run", compiled, inv, plan)
+    store.commit_chunk(chunk)
+    sd_ok = ShutdownReport(
+        confirmed_safe=True,
+        reason="normal_completion",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+    )
+    store.finalize("FAILED", shutdown_report=sd_ok, error="malformed raw chunk")
+    saved_raw = (store.run_dir / "raw" / "chunk_000000.txt").read_bytes()
+    assert saved_raw == wire_bytes
+    rec_raw = RunStore.recover(store.run_dir)
+    assert rec_raw.integrity_errors == ("Chunk 0 marked incomplete (protocol_anomaly)",)
+    assert any("Malformed FLEX token" in a for a in rec_raw.committed_chunks[0]["anomalies"])
+
+    # Finding 5g: Direct checkpoint_provisional_status("ABORTED", close_errors=...) -> FAILED.
+    store2 = RunStore.create_run(tmp_path / "prov_close_err", compiled, inv, plan)
+    st_prov = store2.checkpoint_provisional_status(
+        "ABORTED",
+        shutdown_report=sd_ok,
+        error="Aborted (stop_after_curve)",
+        close_errors=("VISA close failed",),
+    )
+    assert st_prov == "FAILED"
+    assert store2.seal_provisional() == "FAILED"
+    st_prov_disk = json.loads((store2.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert st_prov_disk["state"] == "FAILED"
+
+    # End-to-end SweepEngine aborted run with close_errors publishes FAILED + close_errors.
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    tr = MockVisaTransport(emu)
+    tr.close = lambda: (_ for _ in ()).throw(RuntimeError("closeboom"))  # type: ignore[method-assign]
+    tok = CancellationToken()
+
+    def _abort_in_flight() -> None:
+        tok.request_active_abort("abort with close error")
+
+    plan2 = ExperimentPlan(
+        name="abort_close_err",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=10, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, step_delay_s=0.02),
+    )
+    backend = E5270BBackend("MOCK::ABORT_CLOSE_ERR", transport_factory=lambda _r, _t: tr)
+    with pytest.raises(MeasurementAbortedError) as exc_ab:
+        SweepEngine(backend).run(
+            plan2, tmp_path / "abort_close_run", cancel_token=tok, on_xe_in_flight=_abort_in_flight
+        )
+    assert exc_ab.value.close_errors
+    st_ab = json.loads((exc_ab.value.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert st_ab["state"] == "FAILED"
+    assert st_ab["close_errors"]
+    assert "releasing the VISA resource failed" in st_ab["error"]

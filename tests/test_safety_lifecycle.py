@@ -13508,13 +13508,20 @@ def test_armed_xe_session_close_ach_clear_and_callback_lease_guard(tmp_path):
     )
     tr_ach = MockVisaTransport(emu_ach)
     tr_ach.write("CN 4")
-    b_active = E5270BBackend("MOCK::ACTIVE_NORESET", transport_factory=lambda _r, _t: tr_ach)
+    latch_active_nr = SafetyLatch("MOCK::ACTIVE_NORESET", state_dir=tmp_path / "latch_active_nr")
+    b_active = E5270BBackend(
+        "MOCK::ACTIVE_NORESET",
+        safety_latch=latch_active_nr,
+        transport_factory=lambda _r, _t: tr_ach,
+    )
     b_active.connect()
     try:
         with pytest.raises(InstrumentError, match="LOP\\?"):
             b_active.initialize_session(reset_instrument=False)
     finally:
         b_active.close()
+    assert latch_active_nr.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    latch_active_nr.acknowledge_recovery("verified off")
     emu_ach.handle_write("CL")
 
     emu_ach.handle_write("ACH 1,4")
@@ -13706,3 +13713,272 @@ assert _ACTIVE_BRIDGE_TOKENS == []
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+
+
+def test_review_6363302293_findings_1_to_4_safety_lifecycle(tmp_path):
+    """Verify Findings 1-4 from Review #6363302293 in safety/session lifecycle."""
+    from pyvar3.exceptions import InstrumentError, ResourceBusyError, ShutdownError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.storage.run_store import RunStore
+
+    cfg = PlanCompiler.compile(_resistor_plan(), default_lab_e5270b_inventory()).execution_config
+
+    # Finding 1a: SweepEngine.run(reset_instrument=False) against live LOP? must record UNKNOWN!
+    emu_live = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_live = MockVisaTransport(emu_live)
+    tr_live.write("CN 4")
+    latch_live = SafetyLatch("MOCK::NO_RESET_LIVE", state_dir=tmp_path / "latch_nr_live")
+    b_live = E5270BBackend(
+        "MOCK::NO_RESET_LIVE",
+        safety_latch=latch_live,
+        transport_factory=lambda _r, _t: tr_live,
+    )
+    hist_start = len(tr_live.history)
+    run_nr_live = tmp_path / "run_nr_live"
+    with pytest.raises(InstrumentError, match="LOP\\?"):
+        SweepEngine(b_live).run(_resistor_plan(), run_nr_live, reset_instrument=False)
+    # Must NOT have disturbed live outputs with IN/CL!
+    writes_after = [c for op, c in tr_live.history[hist_start:] if op == "WRITE"]
+    assert not any(c.startswith(("IN", "CL")) for c in writes_after)
+    assert emu_live.enabled_channels == {4}
+    assert SafetyLatch("MOCK::NO_RESET_LIVE", state_dir=tmp_path / "latch_nr_live").state == (
+        SafetyState.UNKNOWN_OUTPUT_STATE
+    )
+    rec_nr = RunStore.recover(next(run_nr_live.iterdir()))
+    assert rec_nr.status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert rec_nr.shutdown_verified is False
+    # Blocked until verified recovery!
+    with pytest.raises(SafetyLatchError):
+        SweepEngine(
+            E5270BBackend(
+                "MOCK::NO_RESET_LIVE",
+                safety_latch=SafetyLatch(
+                    "MOCK::NO_RESET_LIVE", state_dir=tmp_path / "latch_nr_live"
+                ),
+                transport_factory=lambda _r, _t: MockVisaTransport(emu_live),
+            )
+        ).run(_resistor_plan(), tmp_path / "run_nr_live_blocked")
+    latch_live.acknowledge_recovery("verified off")
+
+    # Finding 1b: Context exit latches UNKNOWN & raises ShutdownError if InstrumentError caught.
+    emu_cm = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr_cm = MockVisaTransport(emu_cm)
+    tr_cm.write("CN 4")
+    latch_cm = SafetyLatch("MOCK::CM_NR", state_dir=tmp_path / "latch_cm_nr")
+    b_cm = E5270BBackend(
+        "MOCK::CM_NR", safety_latch=latch_cm, transport_factory=lambda _r, _t: tr_cm
+    )
+    with pytest.raises(ShutdownError, match="unexpected/unverified output state"):
+        with b_cm:
+            with pytest.raises(InstrumentError, match="LOP\\?"):
+                b_cm.initialize_session(reset_instrument=False)
+    assert emu_cm.enabled_channels == {4}
+    assert latch_cm.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    latch_cm.acknowledge_recovery("verified off")
+
+    # Finding 1c: Archived reason='never_energized' does NOT set shutdown_verified=True on disk.
+    tok_ne = CancellationToken()
+    tok_ne.request_active_abort("pre-cancel")
+    ne_dir = tmp_path / "run_never_energized"
+    with pytest.raises(MeasurementAbortedError) as exc_ne:
+        SweepEngine(
+            E5270BBackend(
+                "MOCK::NEVER_EN",
+                transport_factory=lambda _r, _t: MockVisaTransport(
+                    FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+                ),
+            )
+        ).run(_resistor_plan(), ne_dir, cancel_token=tok_ne)
+    assert exc_ne.value.run_dir is not None
+    assert RunStore.recover(exc_ne.value.run_dir).shutdown_verified is False
+
+    # Finding 2: Cancel arriving during execute_inner_sweep()'s mark_energized() skips XE.
+    emu_xe = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_xe = MockVisaTransport(emu_xe)
+    latch_xe = SafetyLatch("MOCK::CANCEL_MARK_XE", state_dir=tmp_path / "latch_mark_xe")
+    b_xe = E5270BBackend(
+        "MOCK::CANCEL_MARK_XE", safety_latch=latch_xe, transport_factory=lambda _r, _t: tr_xe
+    )
+    b_xe.connect()
+    try:
+        b_xe.initialize_session()
+        b_xe.configure_sweep(cfg)
+        tok_xe = CancellationToken()
+        orig_mark_xe = latch_xe.mark_energized
+
+        def _mark_then_cancel_xe() -> None:
+            orig_mark_xe()
+            tok_xe.request_active_abort("stop during mark_energized")
+
+        latch_xe.mark_energized = _mark_then_cancel_xe  # type: ignore[method-assign]
+        hist_xe = len(tr_xe.history)
+        out_xe = b_xe.execute_inner_sweep(cfg.expected_schema, cancel_token=tok_xe)
+        assert out_xe.aborted_by_user is True
+        assert out_xe.salvaged_points == 0
+        assert not [c for op, c in tr_xe.history[hist_xe:] if op == "WRITE" and c == "XE"]
+        assert b_xe.outputs_may_be_energized is True
+        assert b_xe.verified_safe_shutdown("post_cancel_cleanup").confirmed_safe is True
+    finally:
+        b_xe.close()
+
+    # Finding 3: Init gating, ownership on discover/session/transport, & external-IO invalidation.
+    emu_f3 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_f3 = E5270BBackend(
+        "MOCK::F3_GATE", transport_factory=lambda _r, _t: MockVisaTransport(emu_f3)
+    )
+    b_f3.connect()
+    try:
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            b_f3.configure_sweep(cfg)
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            b_f3.set_constant_biases([])
+    finally:
+        b_f3.close()
+
+    # Worker callback cannot invoke discover_inventory, transport, or session open/deadline/close.
+    cb_lease_errs: list[tuple[str, BaseException]] = []
+    emu_cb = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_cb = E5270BBackend("MOCK::F3_CB", transport_factory=lambda _r, _t: MockVisaTransport(emu_cb))
+
+    def _probe_lease_on_chunk(_chunk) -> None:
+        ops = [
+            ("discover", lambda: b_cb.discover_inventory()),
+            ("tr_write", lambda: b_cb.transport.write("CN 4")),
+            ("sess_tr_stb", lambda: b_cb.session.transport.read_stb()),
+            ("sess_open", lambda: b_cb.session.open()),
+            ("sess_deadline", lambda: b_cb.session.set_deadline_s(1.0)),
+            ("sess_close", lambda: b_cb.session.close()),
+        ]
+        for label, fn in ops:
+            try:
+                fn()
+            except BaseException as exc:
+                cb_lease_errs.append((label, exc))
+
+    res_cb = SweepEngine(b_cb).run(
+        _resistor_plan(), tmp_path / "f3_cb_run", on_chunk=_probe_lease_on_chunk
+    )
+    assert res_cb.final_state == "COMPLETED"
+    assert len(cb_lease_errs) == 6
+    assert all(isinstance(exc, ResourceBusyError) for _, exc in cb_lease_errs), cb_lease_errs
+
+    # Direct same-thread external I/O invalidates init/arm & cached shutdown_report reuse.
+    emu_ext = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_ext = E5270BBackend(
+        "MOCK::F3_EXT", transport_factory=lambda _r, _t: MockVisaTransport(emu_ext)
+    )
+    b_ext.connect()
+    try:
+        b_ext.initialize_session()
+        b_ext.configure_sweep(cfg)
+        b_ext.transport.write("DV 4,0,0.2,0.01")
+        with pytest.raises(InstrumentError, match="armed sweep configuration"):
+            b_ext.execute_inner_sweep(cfg.expected_schema)
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            b_ext.configure_sweep(cfg)
+        assert b_ext.outputs_may_be_energized is True
+        assert b_ext.verified_safe_shutdown("ext_io_cleanup").confirmed_safe is True
+    finally:
+        b_ext.close()
+
+    # Same-thread external transport I/O after verified_safe_shutdown forces fresh shutdown on exit.
+    emu_ext2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_ext2 = E5270BBackend(
+        "MOCK::F3_EXT2", transport_factory=lambda _r, _t: MockVisaTransport(emu_ext2)
+    )
+    sd_cnt = {"n": 0}
+    orig_sd_ext2 = b_ext2.verified_safe_shutdown
+
+    def _spy_sd_ext2(r: str):
+        sd_cnt["n"] += 1
+        return orig_sd_ext2(r)
+
+    b_ext2.verified_safe_shutdown = _spy_sd_ext2  # type: ignore[method-assign]
+    with b_ext2:
+        b_ext2.initialize_session()
+        b_ext2.configure_sweep(cfg)
+        assert b_ext2.verified_safe_shutdown("mid_clean").confirmed_safe is True
+        b_ext2.transport.write("CN 4")
+    assert sd_cnt["n"] == 2
+    assert emu_ext2.enabled_channels == set()
+
+    # Finding 4a & 4b: Rejected duplicate connect preserves state; failed nonzero DV stays tracked.
+    from pyvar3.instruments.base import BiasCommandSpec
+
+    emu_f4 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_f4 = MockVisaTransport(emu_f4)
+    b_f4 = E5270BBackend("MOCK::F4_STATE", transport_factory=lambda _r, _t: tr_f4)
+    b_f4.connect()
+    try:
+        b_f4.initialize_session()
+        b_f4.configure_sweep(cfg)
+        orig_armed = b_f4._armed_session_generation
+        orig_init = b_f4._initialized_session_generation
+        with pytest.raises(ResourceBusyError):
+            b_f4.connect()
+        assert b_f4._armed_session_generation == orig_armed
+        assert b_f4._initialized_session_generation == orig_init
+        assert 4 in b_f4._channel_programmed_state
+
+        # Ambiguous write failure on nonzero DV still tracks nonzero state for pre-IN zeroing.
+        orig_w4 = tr_f4.write
+
+        def _ambig_nz_dv(cmd: str) -> None:
+            orig_w4(cmd)
+            if cmd.startswith("DV 5,0,0.3,"):
+                raise TransportError("ambiguous timeout after instrument accepted DV")
+
+        tr_f4.write = _ambig_nz_dv  # type: ignore[method-assign]
+        with pytest.raises(TransportError):
+            b_f4.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5,
+                        voltage_v=0.3,
+                        current_compliance_a=0.01,
+                        source_range_code=0,
+                    )
+                ]
+            )
+        assert b_f4._channel_programmed_state[5][1] == pytest.approx(0.3)
+
+        # Next fail pre-IN DV zeroing during shutdown: error must remain in ShutdownReport while
+        # emergency IN -> CL -> CM 0 -> LOP? -> WZ? -> ERR? still disconnect!
+        def _fail_pre_zero_dv(cmd: str) -> None:
+            if cmd.startswith("DV 5,0,0"):
+                raise TransportError("pre-IN zero DV dropped")
+            orig_w4(cmd)
+
+        tr_f4.write = _fail_pre_zero_dv  # type: ignore[method-assign]
+        rep_pz = b_f4.verified_safe_shutdown("pre_zero_test")
+        assert rep_pz.confirmed_safe is False
+        assert "PRE_ZERO_FAILED" in rep_pz.steps_executed
+        assert "IN" in rep_pz.steps_executed and "CL" in rep_pz.steps_executed
+        assert any("Pre-IN compliant zeroing" in e for e in rep_pz.errors)
+        assert emu_f4.enabled_channels == set()
+
+        tr_f4.write = orig_w4  # type: ignore[method-assign]
+        assert b_f4.verified_safe_shutdown("recover_clean").confirmed_safe is True
+    finally:
+        b_f4.close()

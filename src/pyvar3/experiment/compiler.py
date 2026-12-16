@@ -1051,6 +1051,7 @@ class PlanCompiler:
         inner_slot = role_to_slot[inner.role]
         inner_cap = slot_caps[inner_slot]
         inner_icomp = effective_icomp_by_role[inner.role]
+        inner_programmed_peak_v = max(abs(float(inner.start_v)), abs(float(inner.stop_v)))
 
         unres_grid = check_source_grid_distinguishable(
             inner_grid,
@@ -1059,15 +1060,17 @@ class PlanCompiler:
             sweep_mode=inner.mode,
             steps=inner.steps,
             source_module_type=inner_cap.module_type,
+            sweep_peak_v=inner_programmed_peak_v,
             power_compliance_w=inner.power_compliance_w,
             current_compliance_a=inner_icomp,
         )
         if unres_grid:
-            warnings.extend(unres_grid[:3])
-            if len(unres_grid) > 3:
-                warnings.append(
+            grid_errs = list(unres_grid[:5])
+            if len(unres_grid) > 5:
+                grid_errs.append(
                     f"... ({len(unres_grid)} total unresolvable source grid steps)"
                 )
+            raise PlanValidationError(grid_errs)
 
         schema = ExpectedSweepSchema(
             fmt=fmt,
@@ -1085,6 +1088,7 @@ class PlanCompiler:
             source_module_type=inner_cap.module_type,
             source_power_compliance_w=inner.power_compliance_w,
             source_current_compliance_a=inner_icomp,
+            source_peak_v=inner_programmed_peak_v,
         )
 
         exec_cfg = SweepExecutionConfig(

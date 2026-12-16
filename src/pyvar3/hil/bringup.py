@@ -32,7 +32,6 @@ from pyvar3.experiment.plan import (
     ProtectionPolicy,
     TerminalMapping,
 )
-from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import (
     InstrumentFamily,
@@ -99,29 +98,19 @@ def run_read_only_probe(
     try:
         try:
             inventory = backend.discover_inventory(asu_slots=asu_slots)
-            lop = backend.transport.query(fc.cmd_query_lop()).strip()
-            wz = backend.transport.query(fc.cmd_query_wz()).strip()
-            err = backend.transport.query(fc.cmd_query_error(0)).strip()
-            stb_ok = False
-            stb_value: int | None = None
-            stb_error: str | None = None
-            try:
-                stb_value = backend.transport.read_stb()
-                stb_ok = True
-            except Exception as exc:
-                stb_error = str(exc)
+            status = backend.probe_readonly_status()
 
             report: dict[str, Any] = {
                 "probed_utc": datetime.now(timezone.utc).isoformat(),
                 "resource": resource,
                 "read_only_verified": True,
                 "inventory": inventory.to_dict(),
-                "lop": lop,
-                "wz": wz,
-                "err": err,
-                "serial_poll_supported": stb_ok,
-                "serial_poll_value": stb_value,
-                "serial_poll_error": stb_error,
+                "lop": status["lop"],
+                "wz": status["wz"],
+                "err": status["err"],
+                "serial_poll_supported": status["serial_poll_supported"],
+                "serial_poll_value": status["serial_poll_value"],
+                "serial_poll_error": status["serial_poll_error"],
             }
             if out_path is not None:
                 dest = Path(out_path)
@@ -195,6 +184,211 @@ def _parse_row_status_flags(val: Any) -> StatusFlag | None:
         return decode_status_code(val)
     except ValueError:
         return None
+
+
+def _evaluate_resistor_compliance(
+    comp_df: Any,
+    *,
+    expected_ohms: float,
+    tight_icomp: float,
+    tolerance_pct: float,
+    noise_floor_a: float,
+    zero_i_tol_a: float | None = None,
+    expected_rows: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate local Force compliance, zero local Return compliance, and current clamping."""
+    zero_tol = noise_floor_a if zero_i_tol_a is None else float(zero_i_tol_a)
+    comp_tol_frac = tolerance_pct / 100.0
+    clamp_tol_a = max(0.05, comp_tol_frac) * tight_icomp + noise_floor_a
+    comp_hits = 0
+    unexpected_ret_local_comp_pts = 0
+    expected_clamped_pts = 0
+    clamped_pts_verified = 0
+    expected_pre_clamp_pts = 0
+    pre_clamp_pts_verified = 0
+    pre_clamp_ohmic_clean = False
+    transition_pts_clean = True
+    zero_v_comp_clean = False
+    max_obs_force_i = float("nan")
+    max_obs_return_i = float("nan")
+    clamp_i_within_tol = False
+    all_comp_valid = False
+
+    has_cols = (
+        comp_df is not None
+        and len(comp_df) > 0
+        and (expected_rows is None or len(comp_df) == expected_rows)
+        and "set_Force_V" in comp_df.columns
+        and "meas_Force_I_A" in comp_df.columns
+        and "meas_Return_I_A" in comp_df.columns
+        and "valid_Force_I" in comp_df.columns
+        and "valid_Return_I" in comp_df.columns
+        and "comp_Force_I" in comp_df.columns
+        and "comp_Return_I" in comp_df.columns
+        and "status_Force_I" in comp_df.columns
+        and "status_Return_I" in comp_df.columns
+    )
+    if has_cols:
+        f_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Force_I"].tolist()]
+        r_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Return_I"].tolist()]
+        comp_hits = sum(
+            1 for fl in f_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
+        )
+        unexpected_ret_local_comp_pts = sum(
+            1 for fl in r_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
+        )
+        c_f_valid = comp_df["valid_Force_I"].fillna(False).astype(bool)
+        c_r_valid = comp_df["valid_Return_I"].fillna(False).astype(bool)
+        c_f_vals = comp_df["meas_Force_I_A"].tolist()
+        c_r_vals = comp_df["meas_Return_I_A"].tolist()
+        c_f_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in c_f_vals
+        )
+        c_r_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in c_r_vals
+        )
+        all_status_parsed = all(fl is not None for fl in f_flags_list) and all(
+            fl is not None for fl in r_flags_list
+        )
+        all_comp_valid = (
+            bool((c_f_valid & c_r_valid).all())
+            and c_f_finite
+            and c_r_finite
+            and all_status_parsed
+        )
+        if c_f_finite and c_f_vals:
+            max_obs_force_i = max(abs(float(v)) for v in c_f_vals)
+        if c_r_finite and c_r_vals:
+            max_obs_return_i = max(abs(float(v)) for v in c_r_vals)
+
+        if all_comp_valid:
+            comp_coord_col = (
+                "reported_Force_V" if "reported_Force_V" in comp_df.columns else "set_Force_V"
+            )
+            zero_v_rows = 0
+            zero_v_ok = True
+            pre_clamp_ohmic_clean = True
+            transition_pts_clean = True
+
+            for row_pos in range(len(comp_df)):
+                row = comp_df.iloc[row_pos]
+                v_set = float(row["set_Force_V"])
+                fi = float(row["meas_Force_I_A"])
+                ri = float(row["meas_Return_I_A"])
+                c_force = bool(row["comp_Force_I"])
+                c_ret = bool(row["comp_Return_I"])
+                f_flags = f_flags_list[row_pos]
+                r_flags = r_flags_list[row_pos]
+                assert f_flags is not None and r_flags is not None
+
+                any_comp_flags = StatusFlag.THIS_COMPLIANCE | StatusFlag.OTHER_COMPLIANCE
+                force_any_comp = c_force or bool(f_flags & any_comp_flags)
+                ret_any_comp = c_ret or bool(r_flags & any_comp_flags)
+                force_local_comp = bool(f_flags & StatusFlag.THIS_COMPLIANCE)
+                ret_local_comp = bool(r_flags & StatusFlag.THIS_COMPLIANCE)
+
+                if abs(v_set) <= 1e-6:
+                    zero_v_rows += 1
+                    if (
+                        force_any_comp
+                        or ret_any_comp
+                        or abs(fi) > zero_tol
+                        or abs(ri) > zero_tol
+                    ):
+                        zero_v_ok = False
+                    continue
+
+                v_raw = row[comp_coord_col]
+                if (
+                    isinstance(v_raw, bool)
+                    or not isinstance(v_raw, (int, float))
+                    or not math.isfinite(float(v_raw))
+                ):
+                    pre_clamp_ohmic_clean = False
+                    transition_pts_clean = False
+                    continue
+                v_coord = float(v_raw)
+
+                is_pre_clamp = (
+                    comp_tol_frac < 1.0
+                    and (abs(v_set) / (expected_ohms * (1.0 - comp_tol_frac)))
+                    < (tight_icomp * 0.98)
+                )
+                is_clamped = (
+                    abs(v_set) / (expected_ohms * (1.0 + comp_tol_frac))
+                ) > (tight_icomp * 1.05)
+
+                i_exp = v_coord / expected_ohms
+                allowed_i_err = comp_tol_frac * abs(i_exp) + noise_floor_a
+                ohmic_ok = (
+                    not force_any_comp
+                    and not ret_any_comp
+                    and abs(fi - i_exp) <= allowed_i_err
+                    and abs((-ri) - i_exp) <= allowed_i_err
+                )
+                exp_sign = 1.0 if v_set >= 0.0 else -1.0
+                clamped_ok = (
+                    c_force
+                    and force_local_comp
+                    and not ret_local_comp
+                    and abs(fi - exp_sign * tight_icomp) <= clamp_tol_a
+                    and abs((-ri) - exp_sign * tight_icomp) <= clamp_tol_a
+                )
+
+                if is_pre_clamp:
+                    expected_pre_clamp_pts += 1
+                    if ohmic_ok:
+                        pre_clamp_pts_verified += 1
+                    else:
+                        pre_clamp_ohmic_clean = False
+                elif is_clamped:
+                    expected_clamped_pts += 1
+                    if clamped_ok:
+                        clamped_pts_verified += 1
+                else:
+                    if not (ohmic_ok or clamped_ok):
+                        transition_pts_clean = False
+
+            zero_v_comp_clean = bool(zero_v_rows > 0 and zero_v_ok)
+            clamp_i_within_tol = bool(
+                expected_clamped_pts > 0
+                and clamped_pts_verified == expected_clamped_pts
+                and math.isfinite(max_obs_force_i)
+                and math.isfinite(max_obs_return_i)
+                and max_obs_force_i <= tight_icomp + clamp_tol_a
+                and max_obs_return_i <= tight_icomp + clamp_tol_a
+            )
+
+    return {
+        "tight_icomp_a": tight_icomp,
+        "clamp_tolerance_a": clamp_tol_a,
+        "compliance_points_detected": comp_hits,
+        "local_force_compliance_points": comp_hits,
+        "unexpected_return_local_compliance_points": unexpected_ret_local_comp_pts,
+        "expected_pre_clamp_points": expected_pre_clamp_pts,
+        "pre_clamp_points_verified": pre_clamp_pts_verified,
+        "pre_clamp_ohmic_clean": pre_clamp_ohmic_clean,
+        "transition_points_clean": transition_pts_clean,
+        "expected_clamped_points": expected_clamped_pts,
+        "clamped_points_verified": clamped_pts_verified,
+        "zero_v_compliance_clean": zero_v_comp_clean,
+        "all_points_valid": all_comp_valid,
+        "max_observed_force_current_a": max_obs_force_i,
+        "max_observed_return_current_a": max_obs_return_i,
+        "clamp_current_within_tolerance": clamp_i_within_tol,
+        "ok": bool(
+            comp_hits > 0
+            and unexpected_ret_local_comp_pts == 0
+            and all_comp_valid
+            and zero_v_comp_clean
+            and pre_clamp_ohmic_clean
+            and pre_clamp_pts_verified == expected_pre_clamp_pts
+            and transition_pts_clean
+            and clamp_i_within_tol
+        ),
+    }
 
 
 def _resistor_plan(
@@ -598,199 +792,42 @@ def run_resistor_hil(
     comp_rec = RunStore.recover(comp_run_dir) if comp_run_dir is not None else None
     comp_df = comp_rec.dataframe if comp_rec is not None else None
     comp_archive_clean = bool(comp_rec is not None and comp_rec.is_clean)
-    comp_tol_frac = tolerance_pct / 100.0
-    clamp_tol_a = max(0.05, comp_tol_frac) * tight_icomp + noise_floor_a
-    comp_hits = 0
-    unexpected_ret_local_comp_pts = 0
-    expected_clamped_pts = 0
-    clamped_pts_verified = 0
-    expected_pre_clamp_pts = 0
-    pre_clamp_pts_verified = 0
-    pre_clamp_ohmic_clean = False
-    transition_pts_clean = True
-    zero_v_comp_clean = False
-    max_obs_force_i = float("nan")
-    max_obs_return_i = float("nan")
-    clamp_i_within_tol = False
-    all_comp_valid = False
-
-    if (
-        comp_df is not None
-        and len(comp_df) == 6
-        and "set_Force_V" in comp_df.columns
-        and "meas_Force_I_A" in comp_df.columns
-        and "meas_Return_I_A" in comp_df.columns
-        and "valid_Force_I" in comp_df.columns
-        and "valid_Return_I" in comp_df.columns
-        and "comp_Force_I" in comp_df.columns
-        and "comp_Return_I" in comp_df.columns
-        and "status_Force_I" in comp_df.columns
-        and "status_Return_I" in comp_df.columns
-    ):
-        f_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Force_I"].tolist()]
-        r_flags_list = [_parse_row_status_flags(v) for v in comp_df["status_Return_I"].tolist()]
-        comp_hits = sum(
-            1 for fl in f_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
-        )
-        unexpected_ret_local_comp_pts = sum(
-            1 for fl in r_flags_list if fl is not None and bool(fl & StatusFlag.THIS_COMPLIANCE)
-        )
-        c_f_valid = comp_df["valid_Force_I"].fillna(False).astype(bool)
-        c_r_valid = comp_df["valid_Return_I"].fillna(False).astype(bool)
-        c_f_vals = comp_df["meas_Force_I_A"].tolist()
-        c_r_vals = comp_df["meas_Return_I_A"].tolist()
-        c_f_finite = all(
-            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
-            for v in c_f_vals
-        )
-        c_r_finite = all(
-            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
-            for v in c_r_vals
-        )
-        all_status_parsed = all(fl is not None for fl in f_flags_list) and all(
-            fl is not None for fl in r_flags_list
-        )
-        all_comp_valid = (
-            bool((c_f_valid & c_r_valid).all())
-            and c_f_finite
-            and c_r_finite
-            and all_status_parsed
-        )
-        if c_f_finite and c_f_vals:
-            max_obs_force_i = max(abs(float(v)) for v in c_f_vals)
-        if c_r_finite and c_r_vals:
-            max_obs_return_i = max(abs(float(v)) for v in c_r_vals)
-
-        if all_comp_valid:
-            comp_coord_col = (
-                "reported_Force_V" if "reported_Force_V" in comp_df.columns else "set_Force_V"
-            )
-            zero_v_rows = 0
-            zero_v_ok = True
-            pre_clamp_ohmic_clean = True
-            transition_pts_clean = True
-
-            for row_pos in range(len(comp_df)):
-                row = comp_df.iloc[row_pos]
-                v_set = float(row["set_Force_V"])
-                fi = float(row["meas_Force_I_A"])
-                ri = float(row["meas_Return_I_A"])
-                c_force = bool(row["comp_Force_I"])
-                c_ret = bool(row["comp_Return_I"])
-                f_flags = f_flags_list[row_pos]
-                r_flags = r_flags_list[row_pos]
-                assert f_flags is not None and r_flags is not None
-
-                any_comp_flags = StatusFlag.THIS_COMPLIANCE | StatusFlag.OTHER_COMPLIANCE
-                force_any_comp = c_force or bool(f_flags & any_comp_flags)
-                ret_any_comp = c_ret or bool(r_flags & any_comp_flags)
-                force_local_comp = bool(f_flags & StatusFlag.THIS_COMPLIANCE)
-                ret_local_comp = bool(r_flags & StatusFlag.THIS_COMPLIANCE)
-
-                # 0 V points must not falsely trigger compliance or exceed zero-bias current.
-                if abs(v_set) <= 1e-6:
-                    zero_v_rows += 1
-                    if (
-                        force_any_comp
-                        or ret_any_comp
-                        or abs(fi) > zero_i_tol_a
-                        or abs(ri) > zero_i_tol_a
-                    ):
-                        zero_v_ok = False
-                    continue
-
-                v_raw = row[comp_coord_col]
-                if (
-                    isinstance(v_raw, bool)
-                    or not isinstance(v_raw, (int, float))
-                    or not math.isfinite(float(v_raw))
-                ):
-                    pre_clamp_ohmic_clean = False
-                    transition_pts_clean = False
-                    continue
-                v_coord = float(v_raw)
-
-                is_pre_clamp = (
-                    comp_tol_frac < 1.0
-                    and (abs(v_set) / (expected_ohms * (1.0 - comp_tol_frac)))
-                    < (tight_icomp * 0.98)
-                )
-                is_clamped = (
-                    abs(v_set) / (expected_ohms * (1.0 + comp_tol_frac))
-                ) > (tight_icomp * 1.05)
-
-                i_exp = v_coord / expected_ohms
-                allowed_i_err = comp_tol_frac * abs(i_exp) + noise_floor_a
-                ohmic_ok = (
-                    not force_any_comp
-                    and not ret_any_comp
-                    and abs(fi - i_exp) <= allowed_i_err
-                    and abs((-ri) - i_exp) <= allowed_i_err
-                )
-                exp_sign = 1.0 if v_set >= 0.0 else -1.0
-                clamped_ok = (
-                    c_force
-                    and force_local_comp
-                    and not ret_local_comp
-                    and abs(fi - exp_sign * tight_icomp) <= clamp_tol_a
-                    and abs((-ri) - exp_sign * tight_icomp) <= clamp_tol_a
-                )
-
-                if is_pre_clamp:
-                    expected_pre_clamp_pts += 1
-                    if ohmic_ok:
-                        pre_clamp_pts_verified += 1
-                    else:
-                        pre_clamp_ohmic_clean = False
-                elif is_clamped:
-                    expected_clamped_pts += 1
-                    if clamped_ok:
-                        clamped_pts_verified += 1
-                else:
-                    if not (ohmic_ok or clamped_ok):
-                        transition_pts_clean = False
-
-            zero_v_comp_clean = bool(zero_v_rows > 0 and zero_v_ok)
-            clamp_i_within_tol = bool(
-                expected_clamped_pts > 0
-                and clamped_pts_verified == expected_clamped_pts
-                and math.isfinite(max_obs_force_i)
-                and math.isfinite(max_obs_return_i)
-                and max_obs_force_i <= tight_icomp + clamp_tol_a
-                and max_obs_return_i <= tight_icomp + clamp_tol_a
-            )
+    comp_eval = _evaluate_resistor_compliance(
+        comp_df,
+        expected_ohms=expected_ohms,
+        tight_icomp=tight_icomp,
+        tolerance_pct=tolerance_pct,
+        noise_floor_a=noise_floor_a,
+        zero_i_tol_a=zero_i_tol_a,
+        expected_rows=6,
+    )
 
     checks["compliance_flag_check"] = {
         "abort_mode": comp_abort_mode,
-        "tight_icomp_a": tight_icomp,
-        "clamp_tolerance_a": clamp_tol_a,
-        "compliance_points_detected": comp_hits,
-        "local_force_compliance_points": comp_hits,
-        "unexpected_return_local_compliance_points": unexpected_ret_local_comp_pts,
-        "expected_pre_clamp_points": expected_pre_clamp_pts,
-        "pre_clamp_points_verified": pre_clamp_pts_verified,
-        "pre_clamp_ohmic_clean": pre_clamp_ohmic_clean,
-        "transition_points_clean": transition_pts_clean,
-        "expected_clamped_points": expected_clamped_pts,
-        "clamped_points_verified": clamped_pts_verified,
-        "zero_v_compliance_clean": zero_v_comp_clean,
-        "all_points_valid": all_comp_valid,
-        "max_observed_force_current_a": max_obs_force_i,
-        "max_observed_return_current_a": max_obs_return_i,
-        "clamp_current_within_tolerance": clamp_i_within_tol,
+        "tight_icomp_a": comp_eval["tight_icomp_a"],
+        "clamp_tolerance_a": comp_eval["clamp_tolerance_a"],
+        "compliance_points_detected": comp_eval["compliance_points_detected"],
+        "local_force_compliance_points": comp_eval["local_force_compliance_points"],
+        "unexpected_return_local_compliance_points": comp_eval[
+            "unexpected_return_local_compliance_points"
+        ],
+        "expected_pre_clamp_points": comp_eval["expected_pre_clamp_points"],
+        "pre_clamp_points_verified": comp_eval["pre_clamp_points_verified"],
+        "pre_clamp_ohmic_clean": comp_eval["pre_clamp_ohmic_clean"],
+        "transition_points_clean": comp_eval["transition_points_clean"],
+        "expected_clamped_points": comp_eval["expected_clamped_points"],
+        "clamped_points_verified": comp_eval["clamped_points_verified"],
+        "zero_v_compliance_clean": comp_eval["zero_v_compliance_clean"],
+        "all_points_valid": comp_eval["all_points_valid"],
+        "max_observed_force_current_a": comp_eval["max_observed_force_current_a"],
+        "max_observed_return_current_a": comp_eval["max_observed_return_current_a"],
+        "clamp_current_within_tolerance": comp_eval["clamp_current_within_tolerance"],
         "archive_clean": comp_archive_clean,
         "shutdown_confirmed": comp_shutdown_confirmed,
         "close_errors": list(comp_close_errors),
         "passed": bool(
             comp_abort_mode is None
-            and comp_hits > 0
-            and unexpected_ret_local_comp_pts == 0
-            and all_comp_valid
-            and zero_v_comp_clean
-            and pre_clamp_ohmic_clean
-            and pre_clamp_pts_verified == expected_pre_clamp_pts
-            and transition_pts_clean
-            and clamp_i_within_tol
+            and comp_eval["ok"]
             and comp_shutdown_confirmed
             and comp_archive_clean
             and not comp_close_errors
@@ -1350,6 +1387,7 @@ def run_capture_golden(
                     stop_v=v1,
                     steps=steps,
                     icomp_a=icomp,
+                    return_icomp_a=(icomp_a if (expect_compliance or expect_auto_abort) else None),
                     output_format=fmt,
                     sweep_mode=mode,
                     auto_abort=auto_abort,
@@ -1366,6 +1404,11 @@ def run_capture_golden(
                             "shutdown",
                             shutdown_report=res.shutdown_report,
                         )
+                    if res.close_errors:
+                        raise TransportError(
+                            f"Golden capture scenario {label!r} incurred VISA close errors: "
+                            + "; ".join(res.close_errors)
+                        )
                     if expect_auto_abort:
                         raise ProtocolError(
                             f"Golden capture scenario {label!r} expected compliance auto-abort, "
@@ -1378,6 +1421,11 @@ def run_capture_golden(
                             f"Golden capture scenario {label!r} aborted without confirmed safe "
                             "shutdown",
                             shutdown_report=exc.shutdown_report,
+                        ) from exc
+                    if exc.close_errors:
+                        raise TransportError(
+                            f"Golden capture scenario {label!r} incurred VISA close errors: "
+                            + "; ".join(exc.close_errors)
                         ) from exc
                     # Require explicit instrument abort evidence (e.g. error 227) rather than an
                     # isolated ADC-overflow sentinel without hardware auto-abort.
@@ -1395,6 +1443,14 @@ def run_capture_golden(
                     run_dir = Path(exc.run_dir)
 
                 rec = RunStore.recover(run_dir)
+                status_close_errors = (
+                    rec.status.get("close_errors") if isinstance(rec.status, dict) else None
+                )
+                if isinstance(status_close_errors, list) and status_close_errors:
+                    raise TransportError(
+                        f"Golden capture scenario {label!r} recorded VISA close errors in status: "
+                        + "; ".join(str(e) for e in status_close_errors)
+                    )
                 if len(rec.committed_chunks) != 1:
                     raise ProtocolError(
                         f"Golden capture scenario {label!r} expected 1 committed chunk, "
@@ -1468,22 +1524,71 @@ def run_capture_golden(
                     )
 
                 _, _, _, rec_schema, _ = _build_recovery_spec(rec.manifest)
-                parsed_raw = parse_sweep_response(raw_bytes.decode("utf-8"), rec_schema)
-                raw_comp_hits = sum(
-                    1
-                    for pt in parsed_raw.points
-                    if (tok := pt.measurements.get(force_slot)) is not None and tok.compliance_hit
+                parsed_raw = parse_sweep_response(
+                    raw_bytes.decode("ascii", errors="replace"),
+                    rec_schema,
+                    raw_bytes=raw_bytes,
                 )
-                df_comp_hits = (
-                    int(rec.dataframe["comp_Force_I"].sum())
-                    if "comp_Force_I" in rec.dataframe.columns
-                    else 0
-                )
-                if expect_compliance and (raw_comp_hits == 0 or df_comp_hits == 0):
-                    raise ProtocolError(
-                        f"Golden capture scenario {label!r} expected compliance status evidence on "
-                        f"Force slot {force_slot}, but found 0 compliance points"
+                raw_local_force_hits = 0
+                raw_local_ret_hits = 0
+                for pt in parsed_raw.points:
+                    f_tok = pt.measurements.get(force_slot)
+                    if f_tok is not None and bool(f_tok.status_flags & StatusFlag.THIS_COMPLIANCE):
+                        raw_local_force_hits += 1
+                    r_tok = pt.measurements.get(sense_slot)
+                    if r_tok is not None and bool(r_tok.status_flags & StatusFlag.THIS_COMPLIANCE):
+                        raw_local_ret_hits += 1
+                gold_noise_floor_a = max(1e-11, tight_icomp * 1e-4)
+                gold_step_v = max_v / max(steps - 1, 1)
+                gold_grid_tol_v = min(max(1e-4, 1e-3 * max_v), 0.1 * gold_step_v)
+                gold_zero_i_tol_a = (2.0 * gold_grid_tol_v / expected_ohms) + gold_noise_floor_a
+                if expect_compliance:
+                    comp_eval = _evaluate_resistor_compliance(
+                        rec.dataframe,
+                        expected_ohms=expected_ohms,
+                        tight_icomp=tight_icomp,
+                        tolerance_pct=15.0,
+                        noise_floor_a=gold_noise_floor_a,
+                        zero_i_tol_a=gold_zero_i_tol_a,
+                        expected_rows=steps,
                     )
+                    if (
+                        raw_local_force_hits == 0
+                        or raw_local_ret_hits > 0
+                        or not comp_eval["ok"]
+                    ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} expected compliance status "
+                            f"evidence on Force slot {force_slot} "
+                            f"(local_force={raw_local_force_hits}, "
+                            f"local_return={raw_local_ret_hits}, eval_ok={comp_eval['ok']}, "
+                            f"clamp_ok={comp_eval['clamp_current_within_tolerance']})"
+                        )
+                elif expect_auto_abort:
+                    clamp_tol_gold = max(0.05, 0.15) * tight_icomp + gold_noise_floor_a
+                    max_valid_fi = (
+                        float(
+                            rec.dataframe.loc[
+                                rec.dataframe["valid_Force_I"].fillna(False).astype(bool),
+                                "meas_Force_I_A",
+                            ]
+                            .abs()
+                            .max()
+                        )
+                        if "valid_Force_I" in rec.dataframe.columns
+                        and bool(rec.dataframe["valid_Force_I"].fillna(False).astype(bool).any())
+                        else 0.0
+                    )
+                    if (
+                        raw_local_force_hits == 0
+                        or raw_local_ret_hits > 0
+                        or max_valid_fi > tight_icomp + clamp_tol_gold
+                    ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} expected local Force auto-abort "
+                            f"compliance evidence (local_force={raw_local_force_hits}, "
+                            f"local_return={raw_local_ret_hits}, max_valid_fi={max_valid_fi!r})"
+                        )
 
                 (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
                 index["cases"][label] = {
@@ -1495,7 +1600,7 @@ def run_capture_golden(
                     "instrument_errors": list(instrument_errors),
                     "shutdown_confirmed": True,
                     "rows": len(rec.dataframe),
-                    "compliance_points": raw_comp_hits,
+                    "compliance_points": raw_local_force_hits,
                     "raw_file": f"{label}.raw.txt",
                     "raw_sha256": actual_sha,
                 }

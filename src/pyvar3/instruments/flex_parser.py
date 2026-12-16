@@ -411,6 +411,7 @@ def check_source_grid_distinguishable(
     sweep_mode: SweepMode = SweepMode.LINEAR_SINGLE,
     steps: int | None = None,
     source_module_type: SMUModuleType | str | None = None,
+    sweep_peak_v: float | None = None,
     power_compliance_w: float | None = None,
     current_compliance_a: float | None = None,
 ) -> list[str]:
@@ -424,7 +425,11 @@ def check_source_grid_distinguishable(
         else (n_pts // 2 if sweep_mode.is_double and n_pts % 2 == 0 else n_pts)
     )
     prec = 5 if fmt in (1, 5) else 6
-    sweep_peak_v = max((abs(float(v)) for v in expected_values), default=0.0)
+    eff_peak_v = (
+        abs(float(sweep_peak_v))
+        if sweep_peak_v is not None
+        else max((abs(float(v)) for v in expected_values), default=0.0)
+    )
     issues: list[str] = []
     for idx in range(n_pts - 1):
         if sweep_mode.is_double and idx == leg_steps - 1:
@@ -438,7 +443,7 @@ def check_source_grid_distinguishable(
             v0,
             source_range_code=source_range_code,
             source_module_type=source_module_type,
-            sweep_peak_v=sweep_peak_v,
+            sweep_peak_v=eff_peak_v,
             conservative_unknown_auto=True,
             power_compliance_w=power_compliance_w,
             current_compliance_a=current_compliance_a,
@@ -447,7 +452,7 @@ def check_source_grid_distinguishable(
             v1,
             source_range_code=source_range_code,
             source_module_type=source_module_type,
-            sweep_peak_v=sweep_peak_v,
+            sweep_peak_v=eff_peak_v,
             conservative_unknown_auto=True,
             power_compliance_w=power_compliance_w,
             current_compliance_a=current_compliance_a,
@@ -494,6 +499,7 @@ class ExpectedSweepSchema:
     source_module_type: SMUModuleType | None = None
     source_power_compliance_w: float | None = None
     source_current_compliance_a: float | None = None
+    source_peak_v: float | None = None
 
     def __post_init__(self) -> None:
         if self.fmt not in (1, 5, 11, 15, 21, 25):
@@ -571,6 +577,16 @@ class ExpectedSweepSchema:
                     f"source_current_compliance_a must be finite > 0, "
                     f"got {self.source_current_compliance_a!r}"
                 )
+        if self.source_peak_v is not None:
+            if (
+                isinstance(self.source_peak_v, bool)
+                or not isinstance(self.source_peak_v, (int, float))
+                or not math.isfinite(float(self.source_peak_v))
+                or float(self.source_peak_v) < 0.0
+            ):
+                raise ValueError(
+                    f"source_peak_v must be finite >= 0, got {self.source_peak_v!r}"
+                )
 
     @property
     def expected_points(self) -> int:
@@ -613,6 +629,7 @@ class ParsedSweepResult:
     anomalies: tuple[str, ...] = field(default_factory=tuple)
     total_tokens_parsed: int = 0
     raw_tokens: tuple[str, ...] = field(default_factory=tuple)
+    raw_bytes: bytes | None = None
 
 
 def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
@@ -741,6 +758,7 @@ def parse_sweep_response(
     schema: ExpectedSweepSchema,
     *,
     expected_nub: int | None = None,
+    raw_bytes: bytes | None = None,
 ) -> ParsedSweepResult:
     """Strictly parse and validate a sweep response against ``ExpectedSweepSchema``.
 
@@ -764,6 +782,7 @@ def parse_sweep_response(
             anomalies=("Empty instrument response",),
             total_tokens_parsed=0,
             raw_tokens=(),
+            raw_bytes=raw_bytes,
         )
 
     other_anomalies_seen = False
@@ -799,11 +818,12 @@ def parse_sweep_response(
     source_grid_mismatch_count = 0
     unverifiable_grid_resolution = False
     expected_source_vals = schema.expected_source_values
-    sweep_peak_v = (
-        max((abs(float(v)) for v in expected_source_vals), default=0.0)
-        if expected_source_vals is not None
-        else None
-    )
+    if schema.source_peak_v is not None:
+        sweep_peak_v: float | None = abs(float(schema.source_peak_v))
+    elif expected_source_vals is not None:
+        sweep_peak_v = max((abs(float(v)) for v in expected_source_vals), default=0.0)
+    else:
+        sweep_peak_v = None
     if (
         schema.fmt_mode == 1
         and expected_source_vals is not None
@@ -816,6 +836,7 @@ def parse_sweep_response(
             sweep_mode=schema.sweep_mode,
             steps=schema.steps,
             source_module_type=schema.source_module_type,
+            sweep_peak_v=sweep_peak_v,
             power_compliance_w=schema.source_power_compliance_w,
             current_compliance_a=schema.source_current_compliance_a,
         )
@@ -834,6 +855,7 @@ def parse_sweep_response(
         source_tok: ParsedToken | None = None
         point_boundary = StepBoundary.NONE
         point_ok = True
+        point_ts_valid = True
 
         # Expect ordered measurement entries defined by MM (+ optional TSC timestamps).
         for ch in schema.measured_channels:
@@ -848,6 +870,9 @@ def parse_sweep_response(
                     break
                 t_tok = decoded_tokens[cursor]
                 cursor += 1
+                if t_tok.is_sentinel_overflow:
+                    sentinel_abort_seen = True
+                    point_ts_valid = False
                 if t_tok.data_type != "T" or t_tok.slot != ch:
                     point_ok = False
                     other_anomalies_seen = True
@@ -856,11 +881,32 @@ def parse_sweep_response(
                         f"got {t_tok.raw_token!r}"
                     )
                     break
+                if t_tok.is_source_setup or t_tok.step_boundary != StepBoundary.NONE:
+                    point_ok = False
+                    other_anomalies_seen = True
+                    anomalies.append(
+                        f"Point {point_idx}: unexpected source setup token {t_tok.raw_token!r} "
+                        f"where timestamp for slot {ch} was expected"
+                    )
+                    break
                 if ch in timestamps:
                     point_ok = False
                     other_anomalies_seen = True
                     anomalies.append(f"Point {point_idx}: duplicate timestamp for slot {ch}")
                     break
+                if (
+                    not t_tok.is_valid
+                    or t_tok.status_flags != StatusFlag.NONE
+                    or not math.isfinite(t_tok.numeric_value)
+                    or t_tok.numeric_value < 0.0
+                ):
+                    point_ts_valid = False
+                    if not t_tok.is_sentinel_overflow:
+                        other_anomalies_seen = True
+                    anomalies.append(
+                        f"Point {point_idx}: invalid timestamp status/value on slot {ch}: "
+                        f"{t_tok.raw_token!r}"
+                    )
                 timestamps[ch] = t_tok
 
             if cursor >= n_toks:
@@ -1085,7 +1131,7 @@ def parse_sweep_response(
                 source_token=source_tok,
                 measurements=measurements,
                 timestamps=timestamps,
-                is_complete=(source_valid and source_matches_expected),
+                is_complete=(source_valid and source_matches_expected and point_ts_valid),
                 source_matches_expected=source_matches_expected,
             )
         )
@@ -1168,4 +1214,5 @@ def parse_sweep_response(
         anomalies=tuple(anomalies),
         total_tokens_parsed=len(decoded_tokens),
         raw_tokens=tuple(raw_segments),
+        raw_bytes=raw_bytes,
     )

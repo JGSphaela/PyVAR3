@@ -1132,16 +1132,45 @@ class SweepEngine:
                 attempts_here = 0
                 report: ShutdownReport | None = None
                 last_exc: Exception | None = None
+                preserved_pre_zero_errors: list[str] = []
                 while True:
                     attempts_here += 1
                     report, last_exc = _attempt_verified_shutdown(sd_reason)
+                    for err_item in report.errors:
+                        if err_item.startswith("Pre-IN compliant zeroing"):
+                            if err_item not in preserved_pre_zero_errors:
+                                preserved_pre_zero_errors.append(err_item)
                     if report.confirmed_safe:
+                        if preserved_pre_zero_errors:
+                            merged_errs = tuple(
+                                dict.fromkeys((*preserved_pre_zero_errors, *report.errors))
+                            )
+                            report = replace(
+                                report,
+                                confirmed_safe=False,
+                                errors=merged_errs,
+                            )
+                            self.backend._session_unconfirmed_shutdown = report
+                            try:
+                                self.backend.safety_latch.record_shutdown(
+                                    report, defer_log=deferred_logs
+                                )
+                            except Exception:
+                                pass
+                            shutdown_report_gen = None
+                            return report
                         shutdown_report_gen = (
                             self.backend.session_generation,
                             self.backend.energization_generation,
                         )
                         return report
                     shutdown_report_gen = None
+                    if (
+                        "PRE_ZERO_FAILED" in report.steps_executed
+                        and "IN" in report.steps_executed
+                        and "CL" in report.steps_executed
+                    ):
+                        break
                     if (
                         not self.backend.session.is_open
                         or attempts_here >= max_attempts
@@ -1163,6 +1192,19 @@ class SweepEngine:
                 if last_exc is not None and primary_exc is None:
                     primary_exc = last_exc
                 assert report is not None
+                if preserved_pre_zero_errors:
+                    merged_errs = tuple(
+                        dict.fromkeys((*preserved_pre_zero_errors, *report.errors))
+                    )
+                    if merged_errs != report.errors or report.confirmed_safe:
+                        report = replace(report, confirmed_safe=False, errors=merged_errs)
+                        self.backend._session_unconfirmed_shutdown = report
+                        try:
+                            self.backend.safety_latch.record_shutdown(
+                                report, defer_log=deferred_logs
+                            )
+                        except Exception:
+                            pass
                 return report
 
             def _persist_checkpoint(
@@ -1667,6 +1709,8 @@ class SweepEngine:
                     )
                     and not self.backend.outputs_may_be_energized
                     and not self.backend._acquisition_active
+                    and not self.backend._no_reset_unexpected_output
+                    and not self.backend._external_io_seen
                     and self.backend.session_unconfirmed_shutdown is None
                     and not self.backend.safety_latch.has_in_memory_energized_state()
                 )
@@ -1682,13 +1726,53 @@ class SweepEngine:
                     shutdown_report = None
                     shutdown_report_gen = None
                 if shutdown_report is None:
-                    if self.backend.outputs_may_be_energized:
+                    if (
+                        self.backend._no_reset_unexpected_output
+                        and not self.backend.outputs_may_be_energized
+                        and not self.backend._acquisition_active
+                    ):
+                        shutdown_report = (
+                            self.backend.session_unconfirmed_shutdown
+                            or ShutdownReport(
+                                confirmed_safe=False,
+                                reason="no_reset_off_verification_failed",
+                                errors=(
+                                    "Session detected unexpected/unverified output state "
+                                    "without reset",
+                                ),
+                            )
+                        )
+                    elif self.backend.outputs_may_be_energized:
+                        shutdown_report = _ensure_verified_shutdown(reason)
+                    elif (
+                        self.backend._external_io_seen
+                        and self.backend.session.is_open
+                    ):
                         shutdown_report = _ensure_verified_shutdown(reason)
                     elif (
                         self.backend.session_unconfirmed_shutdown is not None
                         and self.backend.session.is_open
                     ):
                         shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
+                    elif self.backend._external_io_seen:
+                        ext_rep = (
+                            self.backend.session_unconfirmed_shutdown
+                            or ShutdownReport(
+                                confirmed_safe=False,
+                                reason="external_io_unverified_state",
+                                errors=(
+                                    "External transport I/O occurred on session without fresh "
+                                    "verified safe shutdown",
+                                ),
+                            )
+                        )
+                        try:
+                            self.backend.safety_latch.record_shutdown(
+                                ext_rep, defer_log=deferred_logs
+                            )
+                        except Exception:
+                            pass
+                        shutdown_report = ext_rep
                     else:
                         latch_snap: SafetyLatchSnapshot | None = None
                         latch_read_exc: Exception | None = None
@@ -1771,13 +1855,13 @@ class SweepEngine:
                                     and latch_snap.last_report is not prev_shutdown_report
                                 )
                                 unconfirmed_cur = self.backend.session_unconfirmed_shutdown
-                                if latch_snap.state == SafetyState.UNKNOWN_OUTPUT_STATE:
+                                if (
+                                    unconfirmed_cur is not None
+                                    and not unconfirmed_cur.confirmed_safe
+                                ):
+                                    shutdown_report = unconfirmed_cur
+                                elif latch_snap.state == SafetyState.UNKNOWN_OUTPUT_STATE:
                                     if (
-                                        unconfirmed_cur is not None
-                                        and not unconfirmed_cur.confirmed_safe
-                                    ):
-                                        shutdown_report = unconfirmed_cur
-                                    elif (
                                         has_new_report
                                         and latch_snap.last_report is not None
                                         and not latch_snap.last_report.confirmed_safe
@@ -1802,6 +1886,8 @@ class SweepEngine:
                                     )
                 elif (
                     not shutdown_report.confirmed_safe
+                    and not self.backend._no_reset_unexpected_output
+                    and "PRE_ZERO_FAILED" not in shutdown_report.steps_executed
                     and self.backend.session.is_open
                     and shutdown_attempts < _max_shutdown_attempts
                 ):
@@ -2012,6 +2098,11 @@ class SweepEngine:
             elif aborted_flag:
                 req_state = "ABORTED"
                 err_str = f"Aborted ({abort_mode})"
+                if close_errors:
+                    err_str = (
+                        f"{err_str}; releasing the VISA resource failed: "
+                        + "; ".join(close_errors)
+                    )
             elif not shutdown_report.confirmed_safe:
                 req_state = "FAILED"
                 err_str = "; ".join(shutdown_report.errors) or shutdown_report.reason

@@ -2534,3 +2534,168 @@ def test_emulator_compliant_voltage_measurement_and_indeterminate_dual_complianc
             )
         ).run(plan_tie, tmp_path / "comp_tie_run")
     assert exc_tie.value.mode == "auto_aborted_sentinel"
+
+
+def test_emulator_fixed_rv_overflow_compliant_kcl_and_golden_guards(tmp_path):
+    """Findings 5d, 5f & 5g: RV overrange, compliant KCL, and golden compliance/close guards."""
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError, ProtocolError, TransportError
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.hil.bringup import run_capture_golden
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import MosfetDUT, ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    # 1. Fixed RV = -11 (2 V range) measuring 5 V must flag ADC_OVERFLOW | INVALID_DATA.
+    emu_rv = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, resistance_ohm=1000.0),
+    )
+    plan_rv = ExperimentPlan(
+        name="fixed_rv_overflow",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(
+                role="Force",
+                slot=4,
+                measure_current=False,
+                measure_voltage=True,
+                voltage_range_code=-11,
+            ),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=5.0, stop_v=5.0, steps=1, current_compliance_a=0.05
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 10.0},
+            max_abs_current_by_role={"Force": 0.1},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    res_rv = SweepEngine(
+        E5270BBackend("MOCK::RV_OVER", transport_factory=lambda _r, _t: MockVisaTransport(emu_rv))
+    ).run(plan_rv, tmp_path / "rv_over_run")
+    df_rv = RunStore.recover(res_rv.run_dir).dataframe
+    assert bool(df_rv.iloc[0]["valid_Force_V"]) is False
+
+    # 2. Compliant Drain measurement on MosfetDUT recomputes Source current -> KCL holds.
+    emu_kcl = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=MosfetDUT(gate_slot=3, drain_slot=4, source_slot=5, vth0_v=0.45, k_beta=0.01),
+    )
+    plan_kcl = ExperimentPlan(
+        name="compliant_mosfet_kcl",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Gate", slot=3, measure_current=True),
+            TerminalMapping(
+                role="Drain",
+                slot=4,
+                measure_current=False,
+                measure_voltage=True,
+                voltage_range_code=0,
+            ),
+            TerminalMapping(role="Source", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Drain", start_v=2.0, stop_v=2.0, steps=1, current_compliance_a=0.001
+        ),
+        constant_biases=(
+            ConstantBias(role="Gate", voltage_v=3.0, current_compliance_a=0.01),
+            ConstantBias(role="Source", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 5.0, "Drain": 5.0, "Source": 1.0},
+            max_abs_current_by_role={"Gate": 0.02, "Drain": 0.02, "Source": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21, auto_abort_on_compliance=False),
+    )
+    res_kcl = SweepEngine(
+        E5270BBackend("MOCK::KCL_COMP", transport_factory=lambda _r, _t: MockVisaTransport(emu_kcl))
+    ).run(plan_kcl, tmp_path / "kcl_comp_run")
+    df_kcl = RunStore.recover(res_kcl.run_dir).dataframe
+    i_gate = float(df_kcl.iloc[0]["meas_Gate_I_A"])
+    i_source = float(df_kcl.iloc[0]["meas_Source_I_A"])
+    assert float(df_kcl.iloc[0]["meas_Drain_V_V"]) < 2.0
+    assert abs(i_source + i_gate + 0.001) <= 1e-6
+
+    # 3. Finding 5f: Golden capture rejects compliance_no_abort when Return trips instead of Force.
+    gold_neg_idx = {"n": 0}
+
+    def _return_only_comp_factory(_res, _to):
+        idx = gold_neg_idx["n"]
+        gold_neg_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 5:
+            orig_w = tr.write
+
+            def _swap_comp(cmd: str) -> None:
+                if cmd.startswith("DV 5,"):
+                    orig_w("DV 5,0,0,0.000125")
+                elif cmd.startswith("WV 4,"):
+                    parts = cmd.split(",")
+                    parts[6] = "0.01"
+                    orig_w(",".join(parts))
+                else:
+                    orig_w(cmd)
+
+            tr.write = _swap_comp  # type: ignore[method-assign]
+        return tr
+
+    with pytest.raises(ProtocolError, match="expected compliance status evidence"):
+        run_capture_golden(
+            "MOCK::GOLD_RET_COMP",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=tmp_path / "gold_ret_comp",
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_return_only_comp_factory,
+        )
+
+    # 4. Finding 5g: Golden capture rejects publication when compliance_auto_abort has close_errors.
+    gold_cls_idx = {"n": 0}
+
+    def _abort_close_err_factory(_res, _to):
+        idx = gold_cls_idx["n"]
+        gold_cls_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 6:
+            tr.close = lambda: (_ for _ in ()).throw(RuntimeError("close_fail_gold"))  # type: ignore[method-assign]
+        return tr
+
+    gold_cls_dest = tmp_path / "gold_close_err"
+    with pytest.raises((TransportError, MeasurementAbortedError)):
+        run_capture_golden(
+            "MOCK::GOLD_CLOSE_ERR",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_cls_dest,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_abort_close_err_factory,
+        )
+    assert not gold_cls_dest.exists()

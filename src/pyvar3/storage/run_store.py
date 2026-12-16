@@ -827,6 +827,7 @@ def _build_recovery_spec(
                     except ValueError:
                         source_module_type = None
                     break
+    source_peak_v = max(abs(float(start_v)), abs(float(stop_v)))
     schema = ExpectedSweepSchema(
         fmt=fmt,
         fmt_mode=fmt_mode,
@@ -843,6 +844,7 @@ def _build_recovery_spec(
         source_module_type=source_module_type,
         source_power_compliance_w=source_pcomp_w,
         source_current_compliance_a=source_icomp_a,
+        source_peak_v=source_peak_v,
     )
     fallback_curves = _build_fallback_curves(req_plan)
     return inner_role, inner_grid, meas_terms, schema, fallback_curves
@@ -1876,16 +1878,18 @@ def _rebuild_single_chunk_from_raw(
         if isinstance(raw_source, Path)
         else str(rec.get("raw_file") or f"chunk_{cid}")
     )
+    raw_wire: bytes | None = None
     try:
         if isinstance(raw_source, (bytes, bytearray)):
-            raw_text = bytes(raw_source).decode("utf-8")
+            raw_wire = bytes(raw_source)
         else:
-            raw_text = raw_source.read_text(encoding="utf-8")
+            raw_wire = raw_source.read_bytes()
+        raw_text = raw_wire.decode("ascii", errors="replace")
     except Exception as exc:
         chunk_errors.append(f"Failed reading raw chunk {cid} ({label}): {exc}")
         return None, chunk_errors
 
-    parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema)
+    parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema, raw_bytes=raw_wire)
 
     journal_complete = rec.get("is_complete")
     if journal_complete is False and parsed.is_complete:
@@ -2409,9 +2413,10 @@ def _validate_committed_chunks_against_spec(
                 inner_rep_col = f"reported_{inner_role}_V"
                 if schema.fmt_mode == 1 and inner_rep_col in sub.columns:
                     vals = sub[inner_rep_col].tolist()
-                    sweep_peak_v = max(
-                        (abs(float(x)) for x in inner_grid),
-                        default=0.0,
+                    sweep_peak_v = (
+                        abs(float(schema.source_peak_v))
+                        if schema.source_peak_v is not None
+                        else max((abs(float(x)) for x in inner_grid), default=0.0)
                     )
                     rep_bad = any(
                         isinstance(v, bool)
@@ -2464,8 +2469,8 @@ def _validate_committed_chunks_against_spec(
                 raw_label=str(rec.get("raw_file") or f"chunk_{cid}"),
             )
             errors.extend(raw_errs)
-            raw_text = raw_map[cid].decode("utf-8", errors="replace")
-            raw_parsed = parse_sweep_response(raw_text, schema)
+            raw_text = raw_map[cid].decode("ascii", errors="replace")
+            raw_parsed = parse_sweep_response(raw_text, schema, raw_bytes=raw_map[cid])
             if rec.get("is_complete") is True and not raw_parsed.is_complete:
                 detail = raw_parsed.incomplete_reason or "; ".join(raw_parsed.anomalies)
                 msg = (
@@ -2902,7 +2907,11 @@ class RunStore:
 
         raw_rel = Path("raw") / f"chunk_{chunk.chunk_id:06d}.txt"
         raw_abs = self.run_dir / raw_rel
-        raw_bytes = chunk.parsed.raw_text.encode("utf-8")
+        raw_bytes = (
+            chunk.parsed.raw_bytes
+            if chunk.parsed.raw_bytes is not None
+            else chunk.parsed.raw_text.encode("utf-8")
+        )
         raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
         spec = self._resolve_recovery_spec()
@@ -3327,7 +3336,7 @@ class RunStore:
             self._last_chunk_id = audit.last_cid
         if not shutdown_report.confirmed_safe:
             next_state = "UNKNOWN_OUTPUT_STATE"
-        elif requested_state == "FAILED":
+        elif requested_state == "FAILED" or close_errors:
             next_state = "FAILED"
         elif (
             incomplete_cnt > 0
@@ -3335,7 +3344,7 @@ class RunStore:
             or requested_state == "ABORTED"
         ):
             next_state = "ABORTED"
-        elif error is not None or close_errors:
+        elif error is not None:
             next_state = "FAILED"
         else:
             next_state = requested_state
@@ -4545,12 +4554,15 @@ class RunStore:
         non_finalizing_status_errors = [
             e for e in status_errors if e != _FINALIZING_STATUS_ERROR
         ]
+        sd_rep = status.get("shutdown_report")
+        sd_reason = sd_rep.get("reason") if isinstance(sd_rep, dict) else None
         shutdown_verified = bool(
             status_loaded
             and manifest_valid
             and status.get("state") != "UNKNOWN_OUTPUT_STATE"
-            and isinstance(status.get("shutdown_report"), dict)
-            and status["shutdown_report"].get("confirmed_safe") is True
+            and isinstance(sd_rep, dict)
+            and sd_rep.get("confirmed_safe") is True
+            and sd_reason != "never_energized"
             and len(non_finalizing_status_errors) == 0
         )
 

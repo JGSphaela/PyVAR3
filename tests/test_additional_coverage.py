@@ -233,6 +233,9 @@ def test_pyvisa_transport_read_raw_and_sweep_crlf_preservation():
         )
         exec_cfg = PlanCompiler.compile(plan, default_lab_e5270b_inventory()).execution_config
         schema = exec_cfg.expected_schema
+        with pytest.raises(InstrumentError, match="initialize_session"):
+            backend.configure_sweep(exec_cfg)
+        backend.initialize_session()
         with pytest.raises(InstrumentError, match="armed sweep configuration"):
             backend.execute_inner_sweep(schema)
         backend.configure_sweep(exec_cfg)

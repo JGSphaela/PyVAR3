@@ -1324,3 +1324,65 @@ def test_review_6371276878_readback_framing_and_count_evidence(tmp_path):
             exc_stb.value.run_dir / rec_stb.committed_chunks[0]["raw_file"]
         ).read_bytes()
         assert len(saved_bytes) > 0
+
+
+def test_review_6371868258_bare_cr_terminator_rejected(tmp_path):
+    """Verify Finding 10a: line-terminated FMT readback rejects bare CR without LF."""
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.run_store import RunStore
+
+    plan = ExperimentPlan(
+        name="bare_cr",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr = MockVisaTransport(emu)
+    orig_rr = tr.read_raw
+
+    def _bare_cr_rr() -> bytes:
+        raw = orig_rr()
+        return raw.rstrip(b"\r\n") + b"\r"
+
+    tr.read_raw = _bare_cr_rr  # type: ignore[method-assign]
+    with pytest.raises(MeasurementAbortedError) as exc_cr:
+        SweepEngine(
+            E5270BBackend("MOCK::BARE_CR", transport_factory=lambda _r, _t: tr)
+        ).run(replace(plan), tmp_path / "run_bare_cr")
+    assert exc_cr.value.run_dir is not None
+    rec = RunStore.recover(exc_cr.value.run_dir)
+    assert rec.status["state"] == "ABORTED"
+    assert any("missing LF line terminator" in a for a in rec.committed_chunks[0]["anomalies"])

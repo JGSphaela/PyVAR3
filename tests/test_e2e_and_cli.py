@@ -690,10 +690,18 @@ def test_salvage_partial_buffer_handles_all_fmt21_wire_endings(wire_suffix, expe
         )
         rb = backend._salvage_partial_buffer(schema)
         assert rb.readback_ok is True
+        assert rb.raw_bytes is not None
+        assert rb.raw_text == rb.raw_bytes.decode("ascii")
         assert rb.expected_nub == 10
         assert (emu.read_stb() & 1) == 0
         assert emu.handle_query("NUB?").strip() == "0"
-        parsed = parse_sweep_response(rb.raw_text, schema, expected_nub=rb.expected_nub)
+        parsed = parse_sweep_response(
+            rb.raw_text,
+            schema,
+            expected_nub=rb.expected_nub,
+            raw_bytes=rb.raw_bytes,
+            allow_abort_trailing_comma=True,
+        )
         assert len(parsed.raw_tokens) == 10
         assert len(parsed.points) == 5
         assert all(p.is_complete for p in parsed.points)
@@ -2699,3 +2707,45 @@ def test_emulator_fixed_rv_overflow_compliant_kcl_and_golden_guards(tmp_path):
             transport_factory=_abort_close_err_factory,
         )
     assert not gold_cls_dest.exists()
+
+
+def test_review_6371868258_golden_auto_abort_rejects_hidden_anomalies(tmp_path):
+    """Verify Finding 9: compliance_auto_abort rejects wrong-grid / framing / NUB? errors."""
+    idx_box = {"n": 0}
+
+    def _corrupt_abort_factory(_res, _to):
+        idx = idx_box["n"]
+        idx_box["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 6:
+            orig_rr = tr.read_raw
+
+            def _bad_grid_auto_abort_rr() -> bytes:
+                raw = orig_rr().decode("ascii")
+                # Corrupt point 0 source token from 0.0 V to 0.35 V (grid mismatch hidden by
+                # sentinel + ERR? 227 auto_aborted_sentinel / protocol_anomaly masking).
+                corrupted = raw.replace("  WDv+0.000000E+00", "  WDv+3.500000E-01", 1)
+                return corrupted.encode("ascii")
+
+            tr.read_raw = _bad_grid_auto_abort_rr  # type: ignore[method-assign]
+        return tr
+
+    gold_dest = tmp_path / "gold_bad_auto_abort"
+    with pytest.raises((ProtocolError, MeasurementAbortedError)):
+        run_capture_golden(
+            "MOCK::GOLD_BAD_ABORT",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_dest,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_corrupt_abort_factory,
+        )
+    assert not gold_dest.exists()

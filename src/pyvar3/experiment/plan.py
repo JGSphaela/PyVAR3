@@ -9,7 +9,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pyvar3.exceptions import PlanValidationError
-from pyvar3.instruments.capabilities import ADCType, InstrumentFamily, SweepMode
+from pyvar3.instruments.capabilities import (
+    ADCType,
+    InstrumentFamily,
+    SweepMode,
+    compute_sweep_grid,
+)
 
 EXPERIMENT_SCHEMA_VERSION = 2
 
@@ -239,29 +244,7 @@ class InnerSweepAxis:
             raise ValueError(f"steps must be >= 1, got {self.steps!r}")
         start_v = _require_finite_number(self.start_v, label=f"Inner sweep {self.role!r} start_v")
         stop_v = _require_finite_number(self.stop_v, label=f"Inner sweep {self.role!r} stop_v")
-        if self.steps == 1:
-            forward = [start_v]
-        elif self.mode.is_log:
-            if start_v == 0.0 or stop_v == 0.0 or (start_v * stop_v) < 0.0:
-                raise ValueError(
-                    "Log sweep start_v and stop_v must be non-zero and have identical polarity"
-                )
-            s0 = math.log10(abs(start_v))
-            s1 = math.log10(abs(stop_v))
-            sign = 1.0 if start_v > 0 else -1.0
-            forward = [
-                sign * (10.0 ** (s0 + (s1 - s0) * i / (self.steps - 1)))
-                for i in range(self.steps)
-            ]
-        else:
-            delta = (stop_v - start_v) / (self.steps - 1)
-            forward = [start_v + i * delta for i in range(self.steps)]
-        if self.steps >= 2:
-            forward[0] = start_v
-            forward[-1] = stop_v
-        if self.mode.is_double:
-            return tuple(forward + list(reversed(forward)))
-        return tuple(forward)
+        return compute_sweep_grid(self.mode, start_v, stop_v, self.steps)
 
     def to_dict(self) -> dict[str, Any]:
         return {

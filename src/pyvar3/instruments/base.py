@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import math
 import re
 import threading
 import time
@@ -25,11 +26,13 @@ from pyvar3.exceptions import (
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
+    VOLTAGE_RANGE_FULLSCALE_V,
     ADCType,
     InstrumentFamily,
     MainframeInventory,
     SMUSlotCapability,
     SweepMode,
+    compute_sweep_grid,
     expected_slots_for_mainframe,
     parse_unt_inventory,
     validate_manual_slots,
@@ -196,6 +199,23 @@ class SweepExecutionOutcome:
 
 
 @dataclass(frozen=True)
+class _ArmedSourceSpec:
+    """Accepted sweep source configuration captured on successful configure_sweep()."""
+
+    slot: int
+    zero_rng: int
+    v_range: int
+    start_v: float
+    stop_v: float
+    peak_v: float
+    icomp_a: float
+    pcomp_w: float | None
+    mode: SweepMode
+    steps: int
+    expected_grid: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class _AbortReadbackResult:
     """Result of reading back the instrument output buffer after abort."""
 
@@ -250,6 +270,7 @@ class SMUInstrumentBackend(ABC):
         self._abort_escalated_session_generation: int | None = None
         self._cl_attempted_gen: tuple[int, int] | None = None
         self._acquisition_active: bool = False
+        self._unresolved_operation: bool = False
         self._outputs_may_be_energized: bool = False
         self._session_had_stimulus_or_mutation: bool = False
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
@@ -272,7 +293,7 @@ class SMUInstrumentBackend(ABC):
         self._active_run_owner_tid: int | None = None
         self._in_before_close_hook: bool = False
         self._armed_session_generation: int | None = None
-        self._armed_source_spec: tuple[int, int, float, float, SweepMode, int] | None = None
+        self._armed_source_spec: _ArmedSourceSpec | None = None
         self._initialized_session_generation: int | None = None
         self._energization_generation: int = 0
         self._no_reset_unexpected_output: bool = False
@@ -280,6 +301,7 @@ class SMUInstrumentBackend(ABC):
         self._bound_latch_identity: tuple[int, str, frozenset[str], int] | None = None
         self._channel_programmed_state: dict[int, tuple[int, float, float]] = {}
         self._channel_attempted_nonzero: dict[int, tuple[int, float, float]] = {}
+        self._channel_attempted_min_icomp: dict[int, tuple[int, float]] = {}
         self.session._on_before_close = self._handle_session_before_close
         self.session._on_check_owner = self._assert_run_lease_owner
         self.session._on_external_io = self._handle_external_io
@@ -413,18 +435,96 @@ class SMUInstrumentBackend(ABC):
         self._initialized_session_generation = None
         self._armed_session_generation = None
         self._armed_source_spec = None
+        self._acquisition_active = False
+        self._unresolved_operation = False
         self._channel_programmed_state.clear()
         self._channel_attempted_nonzero.clear()
+        self._channel_attempted_min_icomp.clear()
         self._no_reset_unexpected_output = False
         self._external_io_seen = False
         self._session_had_stimulus_or_mutation = False
+        self._session_unconfirmed_shutdown = None
         self._cl_attempted_gen = None
         self._reset_abort_tracking()
         self._last_shutdown_interrupted = None
         self._last_shutdown_sigint_state = None
         self._sync_session_latch_identity(force=True)
-        if self.safety_latch.in_memory_state != SafetyState.UNKNOWN_OUTPUT_STATE:
-            self._session_unconfirmed_shutdown = None
+
+    def _assert_no_unresolved_operation(self, op_name: str) -> None:
+        if self._acquisition_active or self._unresolved_operation:
+            raise InstrumentError(
+                f"Cannot {op_name}(): prior sweep acquisition or XE delivery is unresolved; "
+                "abort or run verified_safe_shutdown() before issuing new commands"
+            )
+
+    def _record_attempted_min_icomp(self, slot: int, v_range: int, icomp_a: float) -> None:
+        ic = float(icomp_a)
+        if not math.isfinite(ic) or ic <= 0.0:
+            return
+        prev = self._channel_attempted_min_icomp.get(slot)
+        if prev is None or ic < prev[1]:
+            self._channel_attempted_min_icomp[slot] = (int(v_range), ic)
+
+    @staticmethod
+    def _select_pre_zero_range_and_icomp(
+        slot: int,
+        inv: MainframeInventory | None,
+        acc: tuple[int, float, float] | None,
+        att: tuple[int, float, float] | None,
+        att_min: tuple[int, float] | None,
+    ) -> tuple[int, float]:
+        ic_cands = [
+            float(val)
+            for val in (
+                acc[2] if acc is not None else None,
+                att[2] if att is not None else None,
+                att_min[1] if att_min is not None else None,
+            )
+            if val is not None and math.isfinite(float(val)) and float(val) > 0.0
+        ]
+        use_ic = min(ic_cands) if ic_cands else 0.001
+
+        pref: list[int] = []
+        if acc is not None:
+            pref.append(acc[0])
+        if att_min is not None:
+            pref.append(att_min[0])
+        if att is not None:
+            pref.append(att[0])
+        pref.append(0)
+
+        if inv is not None and slot in inv.slots:
+            cap = inv.slots[slot]
+            allowed = cap.valid_v_source_ranges
+
+            def _is_valid_zero_range(r: int) -> bool:
+                if r not in allowed:
+                    return False
+                if r == 0:
+                    return cap.max_icomp_for_voltage(0.0) >= use_ic - 1e-15
+                if r < 0 or r not in VOLTAGE_RANGE_FULLSCALE_V:
+                    return False
+                fs = VOLTAGE_RANGE_FULLSCALE_V[r]
+                return (
+                    fs <= cap.max_voltage_v + 1e-12
+                    and cap.max_icomp_for_voltage(0.0, output_range_v=fs) >= use_ic - 1e-15
+                )
+
+            for cand in pref:
+                if _is_valid_zero_range(cand):
+                    return cand, use_ic
+            for cand in sorted(
+                (r for r in allowed if r > 0 and r in VOLTAGE_RANGE_FULLSCALE_V),
+                key=lambda r: VOLTAGE_RANGE_FULLSCALE_V[r],
+            ):
+                if _is_valid_zero_range(cand):
+                    return cand, use_ic
+            return (0 if 0 in allowed else (acc[0] if acc is not None else 0)), use_ic
+
+        for cand in pref:
+            if cand == 0 or (cand > 0 and cand in VOLTAGE_RANGE_FULLSCALE_V):
+                return cand, use_ic
+        return 0, use_ic
 
     def _handle_external_io(self, op_name: str, is_mutating: bool) -> None:
         self._assert_run_lease_owner(f"transport.{op_name}")
@@ -432,8 +532,8 @@ class SMUInstrumentBackend(ABC):
         if is_mutating and op_name != "close":
             self.safety_latch.mark_energized()
         self._external_io_seen = True
-        self._energization_generation += 1
         if is_mutating:
+            self._energization_generation += 1
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._armed_source_spec = None
@@ -478,8 +578,11 @@ class SMUInstrumentBackend(ABC):
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._armed_source_spec = None
+            self._acquisition_active = False
+            self._unresolved_operation = False
             self._channel_programmed_state.clear()
             self._channel_attempted_nonzero.clear()
+            self._channel_attempted_min_icomp.clear()
             self._bound_latch_identity = None
             self._cl_attempted_gen = None
             self._session_had_stimulus_or_mutation = False
@@ -863,6 +966,7 @@ class SMUInstrumentBackend(ABC):
     ) -> None:
         """Establish a deterministic, clean session state before configuring channels."""
         self._assert_run_lease_owner("initialize_session")
+        self._assert_no_unresolved_operation("initialize_session")
         self._sync_session_latch_identity()
         self.safety_latch.assert_can_energize()
         self.session.set_deadline_s(self.timeouts.command_s)
@@ -891,6 +995,7 @@ class SMUInstrumentBackend(ABC):
                 self._io.write(fc.cmd_reset())
                 self._channel_programmed_state.clear()
                 self._channel_attempted_nonzero.clear()
+                self._channel_attempted_min_icomp.clear()
                 _configure_init_state()
             except BaseException as init_exc:
                 try:
@@ -950,6 +1055,7 @@ class SMUInstrumentBackend(ABC):
         self._verify_outputs_off_readonly()
         self._channel_programmed_state.clear()
         self._channel_attempted_nonzero.clear()
+        self._channel_attempted_min_icomp.clear()
         try:
             self._io.write(fc.cmd_clear_channel_mapping())
             opc_resp = self._io.query(fc.cmd_query_opc()).strip()
@@ -976,6 +1082,7 @@ class SMUInstrumentBackend(ABC):
     ) -> None:
         """Configure ADC, filters, ranges, timing, channels, and primary WV sweep."""
         self._assert_run_lease_owner("configure_sweep")
+        self._assert_no_unresolved_operation("configure_sweep")
         self._sync_session_latch_identity()
         if (
             not self.session.is_open
@@ -1095,6 +1202,9 @@ class SMUInstrumentBackend(ABC):
             if target_icomp is None and spec.slot == setup.inner_slot:
                 target_icomp = setup.inner_icomp_a
             if target_icomp is not None:
+                self._record_attempted_min_icomp(
+                    spec.slot, spec.zero_bias_v_range, float(target_icomp)
+                )
                 self._io.write(
                     fc.cmd_force_voltage(
                         channel=spec.slot,
@@ -1116,6 +1226,7 @@ class SMUInstrumentBackend(ABC):
             for slot_z, state_z in pending_zero_updates.items():
                 self._channel_programmed_state[slot_z] = state_z
                 self._channel_attempted_nonzero.pop(slot_z, None)
+                self._channel_attempted_min_icomp.pop(slot_z, None)
         if _cancelled():
             return
         self._io.write(
@@ -1135,13 +1246,24 @@ class SMUInstrumentBackend(ABC):
             return
         self._raise_if_errors()
         self._armed_session_generation = self.session.session_generation
-        self._armed_source_spec = (
-            setup.inner_slot,
-            inner_zero_rng,
-            max(abs(float(setup.inner_start_v)), abs(float(setup.inner_stop_v))),
-            float(setup.inner_icomp_a),
+        armed_grid = compute_sweep_grid(
             setup.inner_mode,
+            float(setup.inner_start_v),
+            float(setup.inner_stop_v),
             setup.inner_steps,
+        )
+        self._armed_source_spec = _ArmedSourceSpec(
+            slot=setup.inner_slot,
+            zero_rng=inner_zero_rng,
+            v_range=setup.inner_v_range,
+            start_v=float(setup.inner_start_v),
+            stop_v=float(setup.inner_stop_v),
+            peak_v=max(abs(float(setup.inner_start_v)), abs(float(setup.inner_stop_v))),
+            icomp_a=float(setup.inner_icomp_a),
+            pcomp_w=None if setup.inner_pcomp_w is None else float(setup.inner_pcomp_w),
+            mode=setup.inner_mode,
+            steps=setup.inner_steps,
+            expected_grid=armed_grid,
         )
 
     def set_constant_biases(
@@ -1152,6 +1274,7 @@ class SMUInstrumentBackend(ABC):
     ) -> None:
         """Apply outer/constant DV voltages safely, establishing 0 V compliance first."""
         self._assert_run_lease_owner("set_constant_biases")
+        self._assert_no_unresolved_operation("set_constant_biases")
         self._sync_session_latch_identity()
         if (
             not self.session.is_open
@@ -1186,6 +1309,9 @@ class SMUInstrumentBackend(ABC):
             if _cancelled():
                 return
             if bias.voltage_v == 0.0:
+                self._record_attempted_min_icomp(
+                    bias.slot, bias.source_range_code, bias.current_compliance_a
+                )
                 self._io.write(
                     fc.cmd_force_voltage(
                         channel=bias.slot,
@@ -1209,6 +1335,9 @@ class SMUInstrumentBackend(ABC):
                     and bias.slot not in self._channel_attempted_nonzero
                     and cur_state[2] > bias.current_compliance_a + 1e-15
                 ):
+                    self._record_attempted_min_icomp(
+                        bias.slot, bias.source_range_code, bias.current_compliance_a
+                    )
                     self._io.write(
                         fc.cmd_force_voltage(
                             channel=bias.slot,
@@ -1233,11 +1362,15 @@ class SMUInstrumentBackend(ABC):
             for slot_z, state_z in pending_zero_updates.items():
                 self._channel_programmed_state[slot_z] = state_z
                 self._channel_attempted_nonzero.pop(slot_z, None)
+                self._channel_attempted_min_icomp.pop(slot_z, None)
             pending_zero_updates.clear()
         written_nonzero: list[BiasCommandSpec] = []
         for bias in nonzero_biases:
             if _cancelled():
                 return
+            self._record_attempted_min_icomp(
+                bias.slot, bias.source_range_code, bias.current_compliance_a
+            )
             self._channel_attempted_nonzero[bias.slot] = (
                 bias.source_range_code,
                 float(bias.voltage_v),
@@ -1260,6 +1393,7 @@ class SMUInstrumentBackend(ABC):
         for slot_z, state_z in pending_zero_updates.items():
             self._channel_programmed_state[slot_z] = state_z
             self._channel_attempted_nonzero.pop(slot_z, None)
+            self._channel_attempted_min_icomp.pop(slot_z, None)
         for bias in written_nonzero:
             self._channel_programmed_state[bias.slot] = (
                 bias.source_range_code,
@@ -1267,6 +1401,7 @@ class SMUInstrumentBackend(ABC):
                 float(bias.current_compliance_a),
             )
             self._channel_attempted_nonzero.pop(bias.slot, None)
+            self._channel_attempted_min_icomp.pop(bias.slot, None)
 
     def execute_inner_sweep(
         self,
@@ -1277,6 +1412,7 @@ class SMUInstrumentBackend(ABC):
     ) -> SweepExecutionOutcome:
         """Trigger `XE` standalone and wait via bounded out-of-band serial polling."""
         self._assert_run_lease_owner("execute_inner_sweep")
+        self._assert_no_unresolved_operation("execute_inner_sweep")
         self._sync_session_latch_identity()
         self.safety_latch.assert_can_energize()
         if (
@@ -1289,34 +1425,124 @@ class SMUInstrumentBackend(ABC):
                 "Cannot execute_inner_sweep(): current session generation does not own an "
                 "armed sweep configuration"
             )
-        armed_slot, armed_z_rng, armed_peak_v, armed_icomp, armed_mode, armed_steps = (
-            self._armed_source_spec
-        )
+        armed = self._armed_source_spec
         if schema.source_type != "V":
             raise InstrumentError(
                 f"ExpectedSweepSchema source_type {schema.source_type!r} disagrees with "
                 "armed voltage sweep"
             )
-        if schema.source_channel is not None and schema.source_channel != armed_slot:
+        if schema.source_channel is not None and schema.source_channel != armed.slot:
             raise InstrumentError(
                 f"ExpectedSweepSchema source_channel {schema.source_channel} disagrees with "
-                f"armed inner sweep slot {armed_slot}"
+                f"armed inner sweep slot {armed.slot}"
             )
-        if schema.sweep_mode != armed_mode or schema.steps != armed_steps:
+        if schema.sweep_mode != armed.mode or schema.steps != armed.steps:
             raise InstrumentError(
                 f"ExpectedSweepSchema ({schema.sweep_mode.name}, steps={schema.steps}) "
-                f"disagrees with armed sweep ({armed_mode.name}, steps={armed_steps})"
+                f"disagrees with armed sweep ({armed.mode.name}, steps={armed.steps})"
             )
+        if (
+            schema.source_current_compliance_a is not None
+            and not math.isclose(
+                float(schema.source_current_compliance_a),
+                armed.icomp_a,
+                rel_tol=1e-9,
+                abs_tol=1e-15,
+            )
+        ):
+            raise InstrumentError(
+                f"ExpectedSweepSchema source_current_compliance_a "
+                f"({schema.source_current_compliance_a!r}) disagrees with armed compliance "
+                f"({armed.icomp_a!r})"
+            )
+        if schema.source_power_compliance_w is not None and (
+            armed.pcomp_w is None
+            or not math.isclose(
+                float(schema.source_power_compliance_w),
+                armed.pcomp_w,
+                rel_tol=1e-9,
+                abs_tol=1e-15,
+            )
+        ):
+            raise InstrumentError(
+                f"ExpectedSweepSchema source_power_compliance_w "
+                f"({schema.source_power_compliance_w!r}) disagrees with armed power compliance "
+                f"({armed.pcomp_w!r})"
+            )
+        if (
+            schema.source_peak_v is not None
+            and not math.isclose(
+                abs(float(schema.source_peak_v)),
+                armed.peak_v,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            )
+        ):
+            raise InstrumentError(
+                f"ExpectedSweepSchema source_peak_v ({schema.source_peak_v!r}) disagrees with "
+                f"armed peak voltage ({armed.peak_v!r})"
+            )
+        if (
+            schema.fmt_mode == 1 or schema.source_range_code != 0
+        ) and schema.source_range_code != armed.v_range:
+            raise InstrumentError(
+                f"ExpectedSweepSchema source_range_code ({schema.source_range_code}) disagrees "
+                f"with armed range ({armed.v_range})"
+            )
+        if schema.source_module_type is not None and self._inventory is not None:
+            armed_cap = self._inventory.slots.get(armed.slot)
+            if armed_cap is not None and schema.source_module_type != armed_cap.module_type:
+                raise InstrumentError(
+                    f"ExpectedSweepSchema source_module_type ({schema.source_module_type.value}) "
+                    f"disagrees with armed slot {armed.slot} module ({armed_cap.module_type.value})"
+                )
+        if schema.expected_source_values is not None:
+            if len(schema.expected_source_values) != len(armed.expected_grid) or any(
+                not math.isclose(float(act), float(exp), rel_tol=1e-9, abs_tol=1e-12)
+                for act, exp in zip(schema.expected_source_values, armed.expected_grid)
+            ):
+                raise InstrumentError(
+                    "ExpectedSweepSchema expected_source_values disagrees with armed sweep grid"
+                )
+
+        if schema.fmt_mode == 1:
+            parse_schema = replace(
+                schema,
+                source_channel=(
+                    schema.source_channel if schema.source_channel is not None else armed.slot
+                ),
+                expected_source_values=(
+                    schema.expected_source_values
+                    if schema.expected_source_values is not None
+                    else armed.expected_grid
+                ),
+                source_current_compliance_a=(
+                    schema.source_current_compliance_a
+                    if schema.source_current_compliance_a is not None
+                    else armed.icomp_a
+                ),
+                source_power_compliance_w=(
+                    schema.source_power_compliance_w
+                    if schema.source_power_compliance_w is not None
+                    else armed.pcomp_w
+                ),
+                source_peak_v=(
+                    schema.source_peak_v if schema.source_peak_v is not None else armed.peak_v
+                ),
+            )
+        else:
+            parse_schema = schema
+
         token = cancel_token or CancellationToken()
         self._reset_abort_tracking()
 
         def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
             return SweepExecutionOutcome(
-                parsed=parse_sweep_response("", schema, raw_bytes=b""),
+                parsed=parse_sweep_response("", parse_schema, raw_bytes=b""),
                 aborted_by_user=True,
                 sweep_interrupted=False,
                 salvaged_points=0,
-                expected_points=schema.expected_points,
+                expected_points=parse_schema.expected_points,
                 abort_readback_ok=True,
                 abort_readback_error=None,
                 abort_latency_s=0.0,
@@ -1327,7 +1553,7 @@ class SMUInstrumentBackend(ABC):
             return _pre_xe_cancel_outcome()
 
         self.session.set_deadline_s(self.timeouts.command_s)
-        if schema.timestamps_enabled:
+        if parse_schema.timestamps_enabled:
             self._io.write(fc.cmd_timestamp_reset())
 
         if token.is_cancelled:
@@ -1340,23 +1566,27 @@ class SMUInstrumentBackend(ABC):
         self._energization_generation += 1
         if token.is_cancelled:
             return _pre_xe_cancel_outcome()
-        self._channel_attempted_nonzero[armed_slot] = (
-            armed_z_rng,
-            armed_peak_v if armed_peak_v != 0.0 else 1.0,
-            armed_icomp,
+        self._record_attempted_min_icomp(armed.slot, armed.zero_rng, armed.icomp_a)
+        self._channel_attempted_nonzero[armed.slot] = (
+            armed.zero_rng,
+            armed.peak_v if armed.peak_v != 0.0 else 1.0,
+            armed.icomp_a,
         )
-        # CRITICAL (E5260-90010 p. 4-19): Send XE alone; NEVER queue *OPC? behind XE.
-        self._acquisition_active = True
-        self._io.write(fc.cmd_execute())
 
         start_t = time.monotonic()
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
+        abort_attempted_in_try = False
         xe_in_flight_notified = False
         abort_wake = threading.Event()
         unsub_abort = token._register_wake_event(abort_wake, active_abort_only=True)
 
         try:
+            # CRITICAL (E5260-90010 p. 4-19): Send XE alone; NEVER queue *OPC? behind XE.
+            self._acquisition_active = True
+            self._unresolved_operation = True
+            self._io.write(fc.cmd_execute())
+
             while True:
                 abort_wake.clear()
                 if token.is_active_abort:
@@ -1366,6 +1596,7 @@ class SMUInstrumentBackend(ABC):
                 stb = self._io.read_stb()
                 if stb & 128:  # Shutdown bit
                     if not (stb & 16):
+                        abort_attempted_in_try = True
                         self._interrupt_active_operation()
                     else:
                         self._acquisition_active = False
@@ -1379,6 +1610,7 @@ class SMUInstrumentBackend(ABC):
                     )
                 if stb & 8:  # Interlock open
                     if not (stb & 16):
+                        abort_attempted_in_try = True
                         self._interrupt_active_operation()
                     else:
                         self._acquisition_active = False
@@ -1392,6 +1624,7 @@ class SMUInstrumentBackend(ABC):
                     )
                 if stb & 16:  # Set Ready: XE completed
                     self._acquisition_active = False
+                    self._unresolved_operation = False
                     break
 
                 if not xe_in_flight_notified and on_xe_in_flight is not None:
@@ -1477,6 +1710,7 @@ class SMUInstrumentBackend(ABC):
                 now = time.monotonic()
                 if now >= sweep_deadline:
                     # Sweep timed out: perform active abort + device clear.
+                    abort_attempted_in_try = True
                     self._interrupt_active_operation()
                     raise InstrumentTimeoutError(
                         f"Sweep execution exceeded finite deadline {self.timeouts.sweep_s:.1f}s"
@@ -1486,31 +1720,53 @@ class SMUInstrumentBackend(ABC):
                     timeout=min(self.timeouts.poll_interval_s, max(0.001, sweep_deadline - now))
                 )
         except BaseException:
-            if self._acquisition_active:
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            if self._acquisition_active and not abort_attempted_in_try:
                 self._interrupt_active_operation()
+            if self._acquisition_active or (
+                abort_attempted_in_try and not self._last_abort_command_ack
+            ):
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+            else:
+                self._unresolved_operation = False
             raise
         finally:
             unsub_abort()
 
         if aborted_by_user:
             self._interrupt_active_operation()
-            readback = self._salvage_partial_buffer(schema)
+            if self._last_abort_command_ack:
+                self._unresolved_operation = False
+            else:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+            readback = self._salvage_partial_buffer(parse_schema)
             abort_readback_ok = readback.readback_ok
             abort_readback_error = readback.readback_error
 
             if readback.readback_ok and readback.raw_text.strip():
                 parsed = parse_sweep_response(
                     readback.raw_text,
-                    schema,
+                    parse_schema,
                     expected_nub=readback.expected_nub,
                     raw_bytes=readback.raw_bytes,
+                    allow_abort_trailing_comma=True,
                 )
             elif readback.readback_ok:
                 raw_fallback = readback.raw_bytes if readback.raw_bytes is not None else b""
-                parsed = parse_sweep_response("", schema, raw_bytes=raw_fallback)
+                parsed = parse_sweep_response(
+                    "",
+                    parse_schema,
+                    raw_bytes=raw_fallback,
+                    allow_abort_trailing_comma=True,
+                )
             else:
                 parsed = ParsedSweepResult(
-                    schema=schema,
+                    schema=parse_schema,
                     raw_text=readback.raw_text,
                     points=(),
                     is_complete=False,
@@ -1519,10 +1775,11 @@ class SMUInstrumentBackend(ABC):
                     total_tokens_parsed=0,
                     raw_tokens=(),
                     raw_bytes=readback.raw_bytes,
+                    abort_salvage_framing=True,
                 )
 
             salvaged_pts = len(parsed.points)
-            expected_pts = schema.expected_points
+            expected_pts = parse_schema.expected_points
 
             if (
                 readback.readback_ok
@@ -1567,7 +1824,7 @@ class SMUInstrumentBackend(ABC):
             )
 
         # Normal XE completion (or WM 2 auto-abort code 227).
-        all_codes = self._raise_if_errors(ignore_codes=frozenset({227}))
+        all_codes = list(self._raise_if_errors(ignore_codes=frozenset({227})))
         auto_aborted = 227 in all_codes
 
         nub_raw = self._io.query(fc.cmd_query_nub()).strip()
@@ -1575,7 +1832,7 @@ class SMUInstrumentBackend(ABC):
         readback_incomplete_reason: str | None = None
         if not nub_raw:
             expected_nub: int | None = None
-            if schema.fmt not in FMT_COMMA_TERMINATED:
+            if parse_schema.fmt not in FMT_COMMA_TERMINATED:
                 readback_anomalies.append(
                     "Blank NUB? response: missing output item count"
                 )
@@ -1589,6 +1846,35 @@ class SMUInstrumentBackend(ABC):
         if expected_nub is not None and (expected_nub < 0 or expected_nub > _MAX_EXPECTED_NUB):
             raise ProtocolError(f"Out-of-range NUB? response: {expected_nub}")
 
+        def _check_post_read_fatal_stb(stb_val: int) -> None:
+            nonlocal readback_incomplete_reason
+            if not (stb_val & (128 | 8)):
+                return
+            try:
+                post_codes = self._query_errors()
+            except Exception:
+                post_codes = []
+            for code in post_codes:
+                if code not in all_codes:
+                    all_codes.append(code)
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            self._initialized_session_generation = None
+            self._unresolved_operation = True
+            if stb_val & 128:
+                readback_anomalies.append(
+                    f"{self.family.value} reported hardware Shutdown bit after readback "
+                    f"(STB={stb_val})"
+                )
+                if readback_incomplete_reason is None:
+                    readback_incomplete_reason = "hardware_shutdown"
+            if stb_val & 8:
+                readback_anomalies.append(
+                    f"{self.family.value} interlock open after readback (STB={stb_val})"
+                )
+                if readback_incomplete_reason is None:
+                    readback_incomplete_reason = "interlock_open"
+
         self.session.set_deadline_s(self.timeouts.command_s)
         raw_bytes: bytes
         if expected_nub == 0:
@@ -1596,6 +1882,7 @@ class SMUInstrumentBackend(ABC):
             raw_data = ""
             try:
                 stb_after = self._io.read_stb()
+                _check_post_read_fatal_stb(stb_after)
                 if stb_after & 1:
                     self._io.write(fc.cmd_clear_buffer())
                     readback_anomalies.append(
@@ -1606,28 +1893,31 @@ class SMUInstrumentBackend(ABC):
                 readback_anomalies.append(
                     f"Failed verifying empty output buffer after NUB?=0: {exc}"
                 )
-        elif schema.fmt in FMT_COMMA_TERMINATED:
+        elif parse_schema.fmt in FMT_COMMA_TERMINATED:
             if expected_nub is None:
                 raise ProtocolError(
-                    f"FMT {schema.fmt} requires integer NUB? for counted VISA read, got {nub_raw!r}"
+                    f"FMT {parse_schema.fmt} requires integer NUB? for counted VISA read, "
+                    f"got {nub_raw!r}"
                 )
             byte_count = expected_ascii_byte_count(
-                schema.fmt, expected_nub, include_trailing_comma=True
+                parse_schema.fmt, expected_nub, include_trailing_comma=True
             )
             raw_bytes = self._io.read_bytes(byte_count, break_on_termchar=False)
             raw_data = raw_bytes.decode("ascii", errors="replace")
             if len(raw_bytes) != byte_count:
                 readback_anomalies.append(
-                    f"Counted VISA read length mismatch for FMT {schema.fmt}: "
+                    f"Counted VISA read length mismatch for FMT {parse_schema.fmt}: "
                     f"expected {byte_count} bytes for NUB?={expected_nub}, got {len(raw_bytes)}"
                 )
             if not raw_bytes.endswith(b","):
                 readback_anomalies.append(
-                    f"Comma-terminated FMT {schema.fmt} readback missing trailing "
+                    f"Comma-terminated FMT {parse_schema.fmt} readback missing trailing "
                     f"comma terminator for NUB?={expected_nub}"
                 )
             try:
-                if self._io.read_stb() & 1:
+                stb_after = self._io.read_stb()
+                _check_post_read_fatal_stb(stb_after)
+                if stb_after & 1:
                     try:
                         rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
                     except Exception:
@@ -1639,45 +1929,51 @@ class SMUInstrumentBackend(ABC):
                     )
             except Exception as exc:
                 readback_anomalies.append(
-                    f"Failed verifying frame boundary after FMT {schema.fmt} readback: {exc}"
+                    f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
                 )
         else:
             if hasattr(self._io, "read_raw"):
                 raw_bytes = self._io.read_raw()
                 raw_data = raw_bytes.decode("ascii", errors="replace")
-                if raw_bytes and not raw_bytes.endswith((b"\n", b"\r")):
+                if raw_bytes and not raw_bytes.endswith(b"\n"):
                     readback_anomalies.append(
-                        f"Line-terminated FMT {schema.fmt} readback missing line terminator"
+                        f"Line-terminated FMT {parse_schema.fmt} readback missing LF line "
+                        "terminator"
                     )
             else:
                 raw_data = self._io.read()
                 raw_bytes = raw_data.encode("utf-8")
             try:
-                if self._io.read_stb() & 1:
+                stb_after = self._io.read_stb()
+                _check_post_read_fatal_stb(stb_after)
+                if stb_after & 1:
                     try:
                         rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
                     except Exception:
                         rem_nub_raw = "<error>"
                     self._io.write(fc.cmd_clear_buffer())
                     readback_anomalies.append(
-                        f"Unread data remained in output buffer after FMT {schema.fmt} "
+                        f"Unread data remained in output buffer after FMT {parse_schema.fmt} "
                         f"readback (remaining NUB?={rem_nub_raw!r})"
                     )
             except Exception as exc:
                 readback_anomalies.append(
-                    f"Failed verifying frame boundary after FMT {schema.fmt} readback: {exc}"
+                    f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
                 )
 
         parsed = parse_sweep_response(
-            raw_data, schema, expected_nub=expected_nub, raw_bytes=raw_bytes
+            raw_data, parse_schema, expected_nub=expected_nub, raw_bytes=raw_bytes
         )
         if readback_anomalies:
+            eff_reason = (
+                readback_incomplete_reason
+                if readback_incomplete_reason in ("hardware_shutdown", "interlock_open")
+                else (parsed.incomplete_reason or readback_incomplete_reason or "protocol_anomaly")
+            )
             parsed = replace(
                 parsed,
                 is_complete=False,
-                incomplete_reason=(
-                    parsed.incomplete_reason or readback_incomplete_reason or "protocol_anomaly"
-                ),
+                incomplete_reason=eff_reason,
                 anomalies=tuple(dict.fromkeys((*parsed.anomalies, *readback_anomalies))),
             )
         if auto_aborted and parsed.is_complete:
@@ -1691,7 +1987,7 @@ class SMUInstrumentBackend(ABC):
         return SweepExecutionOutcome(
             parsed=parsed,
             salvaged_points=len(parsed.points),
-            expected_points=schema.expected_points,
+            expected_points=parse_schema.expected_points,
             auto_aborted_by_instrument=auto_aborted,
             instrument_errors=tuple(all_codes),
         )
@@ -1783,7 +2079,8 @@ class SMUInstrumentBackend(ABC):
             self._last_abort_command_ack = bool(ready_confirmed or dcl_succeeded)
             self._last_abort_latency_s = time.monotonic() - t0
         finally:
-            self._acquisition_active = False
+            if ready_confirmed or dcl_succeeded:
+                self._acquisition_active = False
 
     def _salvage_partial_buffer(self, schema: ExpectedSweepSchema) -> _AbortReadbackResult:
         collected_raw = bytearray()
@@ -1922,12 +2219,13 @@ class SMUInstrumentBackend(ABC):
                     readback_error=f"Empty readback despite NUB?={nub}",
                     raw_bytes=raw_all if raw_all else None,
                 )
+            full_wire_bytes = bytes(collected_raw)
             return _AbortReadbackResult(
-                raw_text=raw,
+                raw_text=full_wire_bytes.decode("ascii", errors="replace"),
                 expected_nub=nub,
                 readback_ok=True,
                 buffer_empty_confirmed=False,
-                raw_bytes=bytes(collected_raw),
+                raw_bytes=full_wire_bytes,
             )
         except Exception as exc:
             self._deferred_shutdown_logs.append(
@@ -2011,9 +2309,6 @@ class SMUInstrumentBackend(ABC):
         interrupts unwind, and defers diagnostic logging until after electrical shutdown.
         """
         self._assert_run_lease_owner("verified_safe_shutdown")
-        armed_slot_cur = (
-            self._armed_source_spec[0] if self._armed_source_spec is not None else None
-        )
         self._armed_session_generation = None
         self._armed_source_spec = None
         defer_side_effects = self._deferred_shutdown_depth > 0
@@ -2085,8 +2380,11 @@ class SMUInstrumentBackend(ABC):
                             except Exception:
                                 pass
                         self._outputs_may_be_energized = False
+                        self._acquisition_active = False
+                        self._unresolved_operation = False
                         self._channel_programmed_state.clear()
                         self._channel_attempted_nonzero.clear()
+                        self._channel_attempted_min_icomp.clear()
                         report = ShutdownReport(
                             confirmed_safe=False,
                             reason=reason,
@@ -2211,17 +2509,20 @@ class SMUInstrumentBackend(ABC):
                     ):
                         acc = self._channel_programmed_state.get(slot)
                         att = self._channel_attempted_nonzero.get(slot)
-                        if acc is not None and acc[1] != 0.0:
-                            sort_v = max(abs(acc[1]), abs(att[1]) if att is not None else 0.0)
-                            nonzero_entries.append((slot, acc[0], sort_v, acc[2]))
-                        elif att is not None:
-                            if acc is not None and slot != armed_slot_cur:
-                                use_rng = acc[0]
-                                use_ic = min(acc[2], att[2]) if acc[2] > 0.0 else att[2]
-                            else:
-                                use_rng = att[0]
-                                use_ic = att[2]
-                            nonzero_entries.append((slot, use_rng, abs(att[1]), use_ic))
+                        if not ((acc is not None and acc[1] != 0.0) or att is not None):
+                            continue
+                        sort_v = max(
+                            abs(acc[1]) if acc is not None else 0.0,
+                            abs(att[1]) if att is not None else 0.0,
+                        )
+                        use_rng, use_ic = self._select_pre_zero_range_and_icomp(
+                            slot,
+                            inv,
+                            acc,
+                            att,
+                            self._channel_attempted_min_icomp.get(slot),
+                        )
+                        nonzero_entries.append((slot, use_rng, sort_v, use_ic))
                     nonzero_tracked = sorted(
                         nonzero_entries,
                         key=lambda item: (-abs(item[2]), item[0]),
@@ -2432,8 +2733,11 @@ class SMUInstrumentBackend(ABC):
                         and (not check_wz or ("WZ?" in steps and wz_resp is not None))
                     )
                     if disconnect_verified:
+                        self._acquisition_active = False
+                        self._unresolved_operation = False
                         self._channel_programmed_state.clear()
                         self._channel_attempted_nonzero.clear()
+                        self._channel_attempted_min_icomp.clear()
                         self._cl_attempted_gen = None
                     dedup_errors = tuple(dict.fromkeys(errors))
                     dedup_trans = tuple(dict.fromkeys(transition_errors))
@@ -2570,6 +2874,7 @@ class SMUInstrumentBackend(ABC):
                         or self._acquisition_active
                         or (
                             self._session_unconfirmed_shutdown is not None
+                            and self._session_had_stimulus_or_mutation
                             and not no_reset_latched
                         )
                     )

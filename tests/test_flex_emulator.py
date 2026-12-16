@@ -284,3 +284,67 @@ def test_emulator_table_4_6_dv_wv_icomp_range_distinction():
     assert 123 in _check_no_err(emu_hpsmu)
     emu_hpsmu.handle_write("WV 4,1,14,0.0,1.0,3,0.125")
     assert _check_no_err(emu_hpsmu) == []
+
+
+def test_review_6371868258_emulator_quantized_held_endpoints():
+    """Verify Finding 10b: held post-sweep start/stop voltages match Table 4-6 DAC quantization."""
+    import time
+
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.instruments.flex_parser import quantize_dac_voltage_v
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+
+    # E5287A on 100 V fixed range (14): 5 mV step -> 0.003 quantizes to 0.005, 0.012 to 0.010.
+    start_q = quantize_dac_voltage_v(0.003, source_range_code=14)
+    stop_q = quantize_dac_voltage_v(0.012, source_range_code=14)
+    assert start_q == pytest.approx(0.005)
+    assert stop_q == pytest.approx(0.010)
+
+    for post_mode, expected_held in ((1, start_q), (2, stop_q)):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        emu.handle_write("CN 4,5")
+        emu.handle_write("DV 5,0,0.0,0.01")
+        emu.handle_write("FMT 21,1")
+        emu.handle_write("MM 1,4")
+        emu.handle_write(f"WM 1,{post_mode}")
+        emu.handle_write("WV 4,1,14,0.003,0.012,3,0.01")
+        emu.handle_write("XE")
+        assert emu.forced_voltages[4] == pytest.approx(expected_held, abs=1e-12)
+
+    # Auto-abort returns held voltage to quantized start_actual.
+    emu_aa = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1.0),
+    )
+    emu_aa.handle_write("CN 4,5")
+    emu_aa.handle_write("DV 5,0,0.0,1.0")
+    emu_aa.handle_write("FMT 21,1")
+    emu_aa.handle_write("MM 1,4")
+    emu_aa.handle_write("WM 2,2")
+    emu_aa.handle_write("WV 4,1,14,0.003,5.0,10,0.0001")
+    emu_aa.handle_write("XE")
+    assert emu_aa.forced_voltages[4] == pytest.approx(start_q, abs=1e-12)
+
+    # User AB abort returns held voltage to quantized start_actual.
+    emu_ab = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    emu_ab.handle_write("CN 4,5")
+    emu_ab.handle_write("DV 5,0,0.0,0.01")
+    emu_ab.handle_write("FMT 21,1")
+    emu_ab.handle_write("MM 1,4")
+    emu_ab.handle_write("WM 1,2")
+    emu_ab.handle_write("WV 4,1,14,0.003,0.012,20,0.01")
+    emu_ab.handle_write("XE")
+    time.sleep(0.03)
+    emu_ab.handle_write("AB")
+    deadline = time.monotonic() + 2.0
+    while emu_ab.executing_xe and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert emu_ab.forced_voltages[4] == pytest.approx(start_q, abs=1e-12)

@@ -404,6 +404,13 @@ def _validate_status_metadata(
                         )
 
     if state in ("COMPLETED", "FINALIZING"):
+        if state == "COMPLETED":
+            for rec in committed_records:
+                if rec.get("abort_salvage_framing") is True:
+                    errors.append(
+                        f"status.json claims COMPLETED despite abort_salvage_framing on "
+                        f"chunk {rec.get('chunk_id')}"
+                    )
         if sd_confirmed is not True:
             errors.append(
                 f"status.json claims {state} without verified shutdown_report.confirmed_safe=True"
@@ -1826,16 +1833,24 @@ def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str
 
 
 def _candidate_column_lists(rec: dict[str, Any], spec: RecoverySpec | None) -> list[list[str]]:
-    """Return canonical column schema list plus legacy v2 schema (without ``reported_*``)."""
+    """Return canonical column schema list plus legacy v2 schema variants."""
     if spec is None:
         return []
     cols = _expected_chunk_columns(rec, spec)
     if cols is None:
         return []
-    candidates = [cols]
+    candidates: list[list[str]] = [cols]
     rep_col = f"reported_{spec[0]}_V"
+    no_pt = [c for c in cols if c != "is_point_valid"]
+    if no_pt != cols and no_pt not in candidates:
+        candidates.append(no_pt)
     if rep_col in cols:
-        candidates.append([c for c in cols if c != rep_col])
+        no_rep = [c for c in cols if c != rep_col]
+        if no_rep not in candidates:
+            candidates.append(no_rep)
+        no_both = [c for c in no_rep if c != "is_point_valid"]
+        if no_both not in candidates:
+            candidates.append(no_both)
     return candidates
 
 
@@ -1872,6 +1887,18 @@ def _candidate_span_lengths(
     return cands
 
 
+def _resolve_abort_salvage_framing(rec: dict[str, Any]) -> tuple[bool, str | None]:
+    if "abort_salvage_framing" not in rec:
+        return False, None
+    val = rec["abort_salvage_framing"]
+    if not isinstance(val, bool):
+        cid = rec.get("chunk_id")
+        return False, (
+            f"Committed chunk {cid} has invalid abort_salvage_framing type: {type(val).__name__}"
+        )
+    return val, None
+
+
 def _rebuild_single_chunk_from_raw(
     rec: dict[str, Any],
     raw_source: bytes | Path,
@@ -1905,7 +1932,15 @@ def _rebuild_single_chunk_from_raw(
         chunk_errors.append(f"Failed reading raw chunk {cid} ({label}): {exc}")
         return None, chunk_errors
 
-    parsed: ParsedSweepResult = parse_sweep_response(raw_text, schema, raw_bytes=raw_wire)
+    allow_abort_comma, salvage_flag_err = _resolve_abort_salvage_framing(rec)
+    if salvage_flag_err is not None:
+        chunk_errors.append(salvage_flag_err)
+    parsed: ParsedSweepResult = parse_sweep_response(
+        raw_text,
+        schema,
+        raw_bytes=raw_wire,
+        allow_abort_trailing_comma=allow_abort_comma,
+    )
 
     journal_complete = rec.get("is_complete")
     if journal_complete is False and parsed.is_complete:
@@ -2197,6 +2232,19 @@ def _compare_csv_chunk_with_rebuilt_raw(
                     f"({exp!r})"
                 )
                 break
+
+    if "is_point_valid" in csv_df.columns:
+        actual_vals = csv_df["is_point_valid"].tolist()
+        exp_vals = rebuilt_df["is_point_valid"].tolist()
+        for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+            if not _strict_bool_match(act, exp):
+                errors.append(
+                    f"Chunk {cid} CSV is_point_valid row {row_idx} ({act!r}) disagrees with "
+                    f"verified raw ({exp!r})"
+                )
+                break
+    elif not allow_missing_reported:
+        errors.append(f"CSV missing is_point_valid column for chunk {cid}")
 
     if "timestamp_utc" not in csv_df.columns:
         errors.append(f"CSV missing timestamp_utc column for chunk {cid}")
@@ -2491,8 +2539,16 @@ def _validate_committed_chunks_against_spec(
                 raw_label=str(rec.get("raw_file") or f"chunk_{cid}"),
             )
             errors.extend(raw_errs)
+            allow_abort_comma, salvage_flag_err = _resolve_abort_salvage_framing(rec)
+            if salvage_flag_err is not None:
+                errors.append(salvage_flag_err)
             raw_text = raw_map[cid].decode("ascii", errors="replace")
-            raw_parsed = parse_sweep_response(raw_text, schema, raw_bytes=raw_map[cid])
+            raw_parsed = parse_sweep_response(
+                raw_text,
+                schema,
+                raw_bytes=raw_map[cid],
+                allow_abort_trailing_comma=allow_abort_comma,
+            )
             if rec.get("is_complete") is True and not raw_parsed.is_complete:
                 detail = raw_parsed.incomplete_reason or "; ".join(raw_parsed.anomalies)
                 msg = (
@@ -2980,6 +3036,8 @@ class RunStore:
                 "completed_utc": chunk.completed_utc,
                 "monotonic_s": chunk.monotonic_s,
             }
+            if chunk.parsed.abort_salvage_framing:
+                pre_rec["abort_salvage_framing"] = True
             is_forensic_abort_readback = (
                 not chunk.parsed.is_complete
                 and chunk.parsed.incomplete_reason == "abort_readback_error"
@@ -3089,6 +3147,8 @@ class RunStore:
             "committed_utc": committed_utc,
             "monotonic_s": chunk.monotonic_s,
         }
+        if chunk.parsed.abort_salvage_framing:
+            record["abort_salvage_framing"] = True
         record_body = json.dumps(record, ensure_ascii=False)
         record_line = record_body + "\n"
         line_sha256 = hashlib.sha256(record_body.encode("utf-8")).hexdigest()
@@ -3663,6 +3723,12 @@ class RunStore:
                 "Cannot finalize COMPLETED: committed chunk_id sequence "
                 f"{actual_ids!r} disagrees with expected range 0..{self.expected_chunks - 1}"
             )
+        for rec in audit.records:
+            if rec.get("abort_salvage_framing") is True:
+                raise StorageError(
+                    f"Cannot finalize COMPLETED: chunk {rec.get('chunk_id')} used abort salvage "
+                    "framing"
+                )
 
         if manifest_raw_bytes is None:
             if not self.manifest_path.is_file():

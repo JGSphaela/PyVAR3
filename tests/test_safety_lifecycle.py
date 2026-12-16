@@ -14346,7 +14346,7 @@ def test_review_6363979391_findings_1_to_6_safety_and_wire_evidence(tmp_path):
         emu6.data_buffer.append(payload6)
         rb_ok = b6._salvage_partial_buffer(schema6)
         assert rb_ok.readback_ok is True
-        assert rb_ok.raw_text == payload6[:-1]
+        assert rb_ok.raw_text == payload6
         assert rb_ok.raw_bytes == payload6.encode("ascii")
 
         emu6.data_buffer.clear()
@@ -14789,3 +14789,452 @@ def test_review_6366389619_and_6371276878_safety_and_abort_invariants(tmp_path):
         assert rep6_next.abort_escalated_to_device_clear is False
     finally:
         b6_abort.close()
+
+
+def test_review_6371868258_safety_lifecycle_and_sdk_invariants(tmp_path):
+    """Verify Review #6371868258 Findings 1, 2, 3, 4, 5a, 5b, and 6 end-to-end."""
+    from dataclasses import replace
+
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.base import BiasCommandSpec
+    from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+    from pyvar3.instruments.flex_parser import ExpectedSweepSchema
+
+    plan = _resistor_plan()
+
+    # Finding 1: Reopening in durable UNKNOWN_OUTPUT_STATE for a read-only session must NOT
+    # auto-issue IN/CL/CM 0 on __exit__ and must keep UNKNOWN_OUTPUT_STATE intact.
+    res1 = "MOCK::R42_F1"
+    emu1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults1 = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    tr1_list: list[MockVisaTransport] = []
+
+    def _fac1(_r, _t) -> MockVisaTransport:
+        t = MockVisaTransport(emu1, faults=faults1)
+        tr1_list.append(t)
+        return t
+
+    latch1 = SafetyLatch(res1, state_dir=tmp_path / "latch_r42_f1")
+    b1 = E5270BBackend(res1, safety_latch=latch1, transport_factory=_fac1)
+    inv1 = default_lab_e5270b_inventory(verified_via_discovery=True)
+    comp1 = PlanCompiler.compile(plan, inv1)
+    try:
+        with pytest.raises(ShutdownError):
+            with b1:
+                b1.initialize_session()
+                b1.configure_sweep(comp1.execution_config)
+        assert latch1.state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+        # Second read-only session must exit quietly without sending IN/CL/CM 0/*RST.
+        faults1.fail_shutdown_cmd_prefix = None
+        with b1:
+            st_ro = b1.probe_readonly_status()
+            assert st_ro["wz"] == "0"
+            assert b1.discover_inventory().model == "E5270B"
+        writes_ro = [cmd for op, cmd in tr1_list[-1].history if op == "WRITE"]
+        assert not any(c in ("IN", "CL", "CM 0", "*RST") for c in writes_ro)
+        assert latch1.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    finally:
+        latch1.acknowledge_recovery("Test F1 cleanup")
+
+    # Finding 2: (a) Ambiguous XE write failure runs abort + invalidates arm so direct retry
+    # fails; (b) double AB+DCL failure keeps _unresolved_operation=True blocking ordinary commands.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend(
+        "MOCK::R42_F2",
+        safety_latch=SafetyLatch("MOCK::R42_F2", state_dir=tmp_path / "latch_r42_f2"),
+        transport_factory=lambda _r, _t: tr2,
+    )
+    b2.connect()
+    try:
+        b2.initialize_session()
+        inv2 = b2.discover_inventory()
+        cfg2 = PlanCompiler.compile(plan, inv2).execution_config
+        b2.configure_sweep(cfg2)
+        orig_w2 = tr2.write
+        fail_state2 = {"fail_xe": True, "fail_ab": False, "fail_dcl": False}
+
+        def _w2(cmd: str) -> None:
+            if fail_state2["fail_xe"] and cmd.strip() == "XE":
+                raise TransportError("ambiguous XE delivery")
+            if fail_state2["fail_ab"] and cmd.strip() == "AB":
+                raise TransportError("AB failed")
+            orig_w2(cmd)
+
+        orig_clr2 = tr2.clear
+
+        def _clr2() -> None:
+            if fail_state2["fail_dcl"]:
+                raise TransportError("DCL failed")
+            orig_clr2()
+
+        tr2.write = _w2  # type: ignore[method-assign]
+        tr2.clear = _clr2  # type: ignore[method-assign]
+        with pytest.raises(TransportError, match="ambiguous XE delivery"):
+            b2.execute_inner_sweep(cfg2.expected_schema)
+        assert any(op == "WRITE" and cmd == "AB" for op, cmd in tr2.history)
+        assert b2._armed_session_generation is None
+        with pytest.raises(InstrumentError, match="armed sweep configuration"):
+            b2.execute_inner_sweep(cfg2.expected_schema)
+
+        # Now fail XE AND fail both AB and DCL -> unresolved_operation blocks all ordinary ops.
+        fail_state2["fail_xe"] = True
+        fail_state2["fail_ab"] = True
+        fail_state2["fail_dcl"] = True
+        b2.configure_sweep(cfg2)
+        with pytest.raises(TransportError, match="ambiguous XE delivery"):
+            b2.execute_inner_sweep(cfg2.expected_schema)
+        assert b2._unresolved_operation is True
+        assert b2._acquisition_active is True
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b2.execute_inner_sweep(cfg2.expected_schema)
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b2.configure_sweep(cfg2)
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b2.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5, voltage_v=0.0, current_compliance_a=0.01, source_range_code=0
+                    )
+                ]
+            )
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b2.initialize_session()
+
+        fail_state2["fail_ab"] = False
+        fail_state2["fail_dcl"] = False
+        rep2 = b2.verified_safe_shutdown("resolve_xe")
+        assert rep2.confirmed_safe is True
+        assert b2._unresolved_operation is False
+        assert b2._acquisition_active is False
+    finally:
+        b2.close()
+
+    # Finding 3: Uncertain compliance-tightening bias write (both nonzero and 0 V) never loosens
+    # pre-zero compliance back to the older accepted higher value.
+    for test_v, tag_f3 in ((1.5, "nz"), (0.0, "zero")):
+        emu3 = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr3 = MockVisaTransport(emu3)
+        b3 = E5270BBackend(
+            f"MOCK::R42_F3_{tag_f3}",
+            safety_latch=SafetyLatch(
+                f"MOCK::R42_F3_{tag_f3}", state_dir=tmp_path / f"latch_r42_f3_{tag_f3}"
+            ),
+            transport_factory=lambda _r, _t, _tr=tr3: _tr,
+        )
+        b3.connect()
+        try:
+            b3.initialize_session()
+            b3.discover_inventory()
+            # Enable slots and accept 0.1 A compliance at 1.0 V on slot 5.
+            cfg3 = PlanCompiler.compile(plan, inv1).execution_config
+            b3.configure_sweep(cfg3)
+            b3.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5, voltage_v=1.0, current_compliance_a=0.1, source_range_code=12
+                    )
+                ]
+            )
+            assert b3._channel_programmed_state[5] == (12, 1.0, 0.1)
+
+            orig_w3 = tr3.write
+
+            def _ambig_tighten(cmd: str, _orig=orig_w3) -> None:
+                _orig(cmd)
+                if cmd.startswith("DV 5,12,") and ",0.001" in cmd:
+                    raise TransportError("ambiguous tightened DV")
+
+            tr3.write = _ambig_tighten  # type: ignore[method-assign]
+            with pytest.raises(TransportError):
+                b3.set_constant_biases(
+                    [
+                        BiasCommandSpec(
+                            slot=5,
+                            voltage_v=test_v,
+                            current_compliance_a=0.001,
+                            source_range_code=12,
+                        )
+                    ]
+                )
+            tr3.write = orig_w3  # type: ignore[method-assign]
+            hist_before_sd3 = len(tr3.history)
+            rep3 = b3.verified_safe_shutdown(f"strict_icomp_{tag_f3}")
+            assert rep3.confirmed_safe is True
+            sd_writes3 = [cmd for op, cmd in tr3.history[hist_before_sd3:] if op == "WRITE"]
+            in_idx3 = next(i for i, cmd in enumerate(sd_writes3) if cmd == "IN")
+            pre_zero_slot5 = [c for c in sd_writes3[:in_idx3] if c.startswith("DV 5,")]
+            assert len(pre_zero_slot5) == 1
+            assert pre_zero_slot5[0].endswith(",0.001")
+        finally:
+            b3.close()
+
+    # Finding 4: Fatal Shutdown (128) or Interlock (8) on post-read poll preserves data and stops
+    # 2-curve sweep before starting curve 1 (also invalidating direct SDK arm).
+    plan_2c = replace(
+        plan,
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        constant_biases=(),
+    )
+    for fatal_bit, exp_reason, exp_msg in (
+        (128, "hardware_shutdown", "hardware Shutdown bit after readback"),
+        (8, "interlock_open", "interlock open after readback"),
+    ):
+        emu4 = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr4 = MockVisaTransport(emu4)
+        orig_stb4 = tr4.read_stb
+        orig_rr4 = tr4.read_raw
+        post_read_flag4 = {"seen": False, "xe_count": 0}
+        orig_w4 = tr4.write
+
+        def _w4_count(cmd: str, _orig=orig_w4, _flag=post_read_flag4) -> None:
+            if cmd.strip() == "XE":
+                _flag["xe_count"] += 1
+            _orig(cmd)
+
+        def _rr4_mark(_orig=orig_rr4, _flag=post_read_flag4) -> bytes:
+            _flag["seen"] = True
+            return _orig()
+
+        def _stb4_fatal(_orig=orig_stb4, _flag=post_read_flag4, _bit=fatal_bit) -> int:
+            val = _orig()
+            if _flag["seen"]:
+                _flag["seen"] = False
+                return val | _bit
+            return val
+
+        tr4.write = _w4_count  # type: ignore[method-assign]
+        tr4.read_raw = _rr4_mark  # type: ignore[method-assign]
+        tr4.read_stb = _stb4_fatal  # type: ignore[method-assign]
+        with pytest.raises(MeasurementAbortedError) as exc4:
+            SweepEngine(
+                E5270BBackend(
+                    f"MOCK::R42_F4_{fatal_bit}",
+                    safety_latch=SafetyLatch(
+                        f"MOCK::R42_F4_{fatal_bit}",
+                        state_dir=tmp_path / f"latch_r42_f4_{fatal_bit}",
+                    ),
+                    transport_factory=lambda _r, _t, _tr=tr4: _tr,
+                )
+            ).run(plan_2c, tmp_path / f"run_r42_f4_{fatal_bit}")
+        assert post_read_flag4["xe_count"] == 1
+        assert exc4.value.run_dir is not None
+        rec4 = RunStore.recover(exc4.value.run_dir)
+        assert rec4.status["state"] == "ABORTED"
+        assert len(rec4.committed_chunks) == 1
+        assert rec4.committed_chunks[0]["incomplete_reason"] == exp_reason
+        assert any(exp_msg in a for a in rec4.committed_chunks[0]["anomalies"])
+        assert len(rec4.dataframe) == plan.inner_sweep.steps
+
+    # Finding 5a & 5b: Mid-step cancel PRE_ZERO_FAILED survives terminal teardown without retrying
+    # verified disconnect, AND read-only transport poll does not erase abort latency/DCL evidence.
+    emu5 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.0,
+    )
+    tr5 = MockVisaTransport(emu5)
+    orig_w5 = tr5.write
+    pz_state5 = {"failed_once": False}
+
+    def _w5(cmd: str) -> None:
+        if cmd.startswith("DV 5,0,0.2,"):
+            tok5.request_active_abort("mid-step cancel before curve 1")
+        if (
+            cmd.startswith(("DV 5,0,0,", "DV 5,0,0.0,"))
+            and emu5.forced_voltages.get(5, 0.0) != 0.0
+            and not pz_state5["failed_once"]
+        ):
+            pz_state5["failed_once"] = True
+            raise TransportError("transient pre-zero fail")
+        orig_w5(cmd)
+
+    tr5.write = _w5  # type: ignore[method-assign]
+    b5 = E5270BBackend(
+        "MOCK::R42_F5",
+        safety_latch=SafetyLatch("MOCK::R42_F5", state_dir=tmp_path / "latch_r42_f5"),
+        transport_factory=lambda _r, _t: tr5,
+    )
+    tok5 = CancellationToken()
+    in_calls_before = [0]
+
+    def _count_in_w5(cmd: str) -> None:
+        if cmd.strip() == "IN":
+            in_calls_before[0] += 1
+        _w5(cmd)
+
+    tr5.write = _count_in_w5  # type: ignore[method-assign]
+
+    long_plan5 = replace(
+        plan,
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.5, steps=3, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Return", values_v=(0.5, 0.2), current_compliance_a=0.01),
+        ),
+        constant_biases=(),
+        acquisition=AcquisitionSettings(output_format=21, step_delay_s=0.0),
+    )
+    with pytest.raises(MeasurementAbortedError) as exc5:
+        SweepEngine(b5).run(
+            long_plan5,
+            tmp_path / "run_r42_f5",
+            cancel_token=tok5,
+        )
+    sd5 = exc5.value.shutdown_report
+    assert sd5 is not None
+    assert sd5.confirmed_safe is False
+    assert sd5.disconnect_verified is True
+    assert "PRE_ZERO_FAILED" in sd5.steps_executed
+    assert any("Pre-IN compliant zeroing" in e for e in sd5.transition_errors)
+    assert in_calls_before[0] == 1  # Not redundantly restarted once disconnect was verified.
+
+    # Also confirm direct read-only transport.read_stb() after abort leaves abort metrics
+    # and failed-DCL transition error evidence intact.
+    emu5b = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr5b = MockVisaTransport(emu5b)
+    b5b = E5270BBackend(
+        "MOCK::R42_F5B",
+        safety_latch=SafetyLatch("MOCK::R42_F5B", state_dir=tmp_path / "latch_r42_f5b"),
+        transport_factory=lambda _r, _t: tr5b,
+    )
+    b5b.connect()
+    try:
+        b5b.initialize_session()
+        b5b.configure_sweep(PlanCompiler.compile(plan, inv1).execution_config)
+        b5b._acquisition_active = True
+        b5b._interrupt_active_operation()
+        _ = b5b.transport.read_stb()
+        rep5b = b5b.verified_safe_shutdown("ro_poll_preserves_abort_metrics")
+        assert rep5b.confirmed_safe is True
+        assert rep5b.abort_latency_s is not None
+
+        b5b.initialize_session()
+        b5b.configure_sweep(PlanCompiler.compile(plan, inv1).execution_config)
+        orig_w5b = tr5b.write
+        orig_clr5b = tr5b.clear
+        dcl_fail_flags = {"fail_ab": True, "fail_dcl": False}
+
+        def _w5b(cmd: str) -> None:
+            if dcl_fail_flags["fail_ab"] and cmd.strip() == "AB":
+                raise TransportError("AB failed")
+            orig_w5b(cmd)
+
+        def _clr5b() -> None:
+            if dcl_fail_flags["fail_dcl"]:
+                raise TransportError("DCL failed")
+            orig_clr5b()
+
+        tr5b.write = _w5b  # type: ignore[method-assign]
+        tr5b.clear = _clr5b  # type: ignore[method-assign]
+        b5b._acquisition_active = True
+        b5b._interrupt_active_operation()
+        _ = b5b.transport.read_stb()
+        rep5b_escalated = b5b.verified_safe_shutdown("ro_poll_preserves_dcl_escalation")
+        assert rep5b_escalated.confirmed_safe is True
+        assert rep5b_escalated.abort_escalated_to_device_clear is True
+        assert rep5b_escalated.abort_latency_s is not None
+
+        b5b.initialize_session()
+        b5b.configure_sweep(PlanCompiler.compile(plan, inv1).execution_config)
+        dcl_fail_flags["fail_ab"] = True
+        dcl_fail_flags["fail_dcl"] = True
+        b5b._acquisition_active = True
+        rep5b_fail = b5b.verified_safe_shutdown("active_ab_dcl_both_fail")
+        assert rep5b_fail.confirmed_safe is False
+        assert rep5b_fail.disconnect_verified is False
+        assert rep5b_fail.abort_escalated_to_device_clear is True
+        assert any("Active sweep interrupt DCL failed" in e for e in rep5b_fail.errors)
+        assert any(
+            "Active sweep interrupt DCL failed" in e for e in rep5b_fail.transition_errors
+        )
+    finally:
+        b5b.close()
+
+    # Finding 6: Direct SDK execute_inner_sweep rejects contradictory explicit compliance, pcomp,
+    # peak, range, and expected_source_values before transport I/O.
+    emu6 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr6 = MockVisaTransport(emu6)
+    b6 = E5270BBackend(
+        "MOCK::R42_F6",
+        safety_latch=SafetyLatch("MOCK::R42_F6", state_dir=tmp_path / "latch_r42_f6"),
+        transport_factory=lambda _r, _t: tr6,
+    )
+    plan6 = replace(
+        plan,
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.5,
+            steps=3,
+            source_range_code=11,
+            current_compliance_a=0.01,
+            power_compliance_w=0.5,
+        ),
+    )
+    b6.connect()
+    try:
+        b6.initialize_session()
+        inv6 = b6.discover_inventory()
+        cfg6 = PlanCompiler.compile(plan6, inv6).execution_config
+        b6.configure_sweep(cfg6)
+        good_schema6 = cfg6.expected_schema
+        bad_variants = [
+            (
+                replace(good_schema6, source_current_compliance_a=0.02),
+                "source_current_compliance_a",
+            ),
+            (replace(good_schema6, source_power_compliance_w=1.0), "source_power_compliance_w"),
+            (replace(good_schema6, source_peak_v=2.0), "source_peak_v"),
+            (replace(good_schema6, source_range_code=12), "source_range_code"),
+            (
+                replace(good_schema6, expected_source_values=(0.0, 0.9, 0.5)),
+                "expected_source_values",
+            ),
+        ]
+        hist_b6 = len(tr6.history)
+        for bad_sch, err_pat in bad_variants:
+            with pytest.raises(InstrumentError, match=err_pat):
+                b6.execute_inner_sweep(bad_sch)
+        assert tr6.history[hist_b6:] == []
+
+        # Omitted metadata in fmt_mode=0 remains permitted.
+        b6.initialize_session(fmt=21, fmt_mode=0)
+        b6.configure_sweep(cfg6)
+        mode0_schema = ExpectedSweepSchema(
+            fmt=21,
+            fmt_mode=0,
+            measured_channels=(4, 5),
+            measured_types={4: "I", 5: "I"},
+            source_channel=None,
+            source_type="V",
+            sweep_mode=SweepMode.LINEAR_SINGLE,
+            steps=3,
+        )
+        out6 = b6.execute_inner_sweep(mode0_schema)
+        assert out6.parsed.is_complete is True
+        assert b6.verified_safe_shutdown("r42_f6_clean").confirmed_safe is True
+    finally:
+        b6.close()

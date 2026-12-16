@@ -22,6 +22,7 @@ from pyvar3.instruments.capabilities import (
     InstrumentFamily,
     MainframeInventory,
     SweepMode,
+    compute_sweep_grid,
     default_b1500_inventory,
     default_lab_e5270b_inventory,
     max_sweep_steps_for_family,
@@ -32,7 +33,6 @@ from pyvar3.instruments.flex_parser import (
     SLOT_TO_CHANNEL_CHAR,
     StatusFlag,
     quantize_dac_voltage_v,
-    source_dac_resolution_v,
 )
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, ResistorDUT
 
@@ -775,27 +775,7 @@ class FlexInstrumentEmulator:
         self._push_error(100)
 
     def _compute_sweep_grid(self, cfg: _SweepConfig) -> list[float]:
-        if cfg.steps == 1:
-            forward = [cfg.start_v]
-        elif cfg.mode.is_log:
-            s0 = math.log10(abs(cfg.start_v))
-            s1 = math.log10(abs(cfg.stop_v))
-            sign = 1.0 if cfg.start_v > 0 else -1.0
-            forward = [
-                sign * (10.0 ** (s0 + (s1 - s0) * i / (cfg.steps - 1)))
-                for i in range(cfg.steps)
-            ]
-        else:
-            step_v = (cfg.stop_v - cfg.start_v) / (cfg.steps - 1)
-            forward = [cfg.start_v + i * step_v for i in range(cfg.steps)]
-
-        if cfg.steps >= 2:
-            forward[0] = cfg.start_v
-            forward[-1] = cfg.stop_v
-
-        if cfg.mode.is_double:
-            return forward + list(reversed(forward))
-        return forward
+        return list(compute_sweep_grid(cfg.mode, cfg.start_v, cfg.stop_v, cfg.steps))
 
     def _format_num(self, value: float, *, digits: int) -> str:
         # Format 12-char (FMT 1/5) or 13-char (FMT 11/15/21/25) mantissa/exponent.
@@ -1120,12 +1100,28 @@ class FlexInstrumentEmulator:
         sweep_cap = self.inventory.slots.get(cfg.channel)
         sweep_mod = sweep_cap.module_type if sweep_cap is not None else None
         peak_v = max(abs(cfg.start_v), abs(cfg.stop_v))
+        start_actual = quantize_dac_voltage_v(
+            cfg.start_v,
+            source_range_code=cfg.v_range,
+            source_module_type=sweep_mod,
+            sweep_peak_v=peak_v,
+            power_compliance_w=cfg.pcomp_w,
+            current_compliance_a=cfg.icomp_a,
+        )
+        stop_actual = quantize_dac_voltage_v(
+            cfg.stop_v,
+            source_range_code=cfg.v_range,
+            source_module_type=sweep_mod,
+            sweep_peak_v=peak_v,
+            power_compliance_w=cfg.pcomp_w,
+            current_compliance_a=cfg.icomp_a,
+        )
         tokens: list[str] = []
         t_step = 0.0
         step_delay = self._effective_step_delay_s()
 
         for idx, v_sweep in enumerate(grid):
-            dac_res_v = source_dac_resolution_v(
+            v_actual = quantize_dac_voltage_v(
                 v_sweep,
                 source_range_code=cfg.v_range,
                 source_module_type=sweep_mod,
@@ -1133,16 +1129,13 @@ class FlexInstrumentEmulator:
                 power_compliance_w=cfg.pcomp_w,
                 current_compliance_a=cfg.icomp_a,
             )
-            v_actual = round(v_sweep / dac_res_v) * dac_res_v
-            if abs(v_actual) <= 1e-18:
-                v_actual = 0.0
 
             if self._abort_event.is_set():
                 # AB stops sweep and returns sweep channel to start value (no dummy fill).
                 with self._lock:
                     if clear_gen != self._clear_generation:
                         return
-                    self.forced_voltages[cfg.channel] = cfg.start_v
+                    self.forced_voltages[cfg.channel] = start_actual
                     if tokens:
                         self.data_buffer.append(
                             self._format_buffer_payload(tokens, aborted=True)
@@ -1157,7 +1150,7 @@ class FlexInstrumentEmulator:
                     with self._lock:
                         if clear_gen != self._clear_generation:
                             return
-                        self.forced_voltages[cfg.channel] = cfg.start_v
+                        self.forced_voltages[cfg.channel] = start_actual
                         if tokens:
                             self.data_buffer.append(
                                 self._format_buffer_payload(tokens, aborted=True)
@@ -1287,7 +1280,7 @@ class FlexInstrumentEmulator:
                     if clear_gen != self._clear_generation:
                         return
                     self._push_error(227)
-                    self.forced_voltages[cfg.channel] = cfg.start_v
+                    self.forced_voltages[cfg.channel] = start_actual
                     self.data_buffer.append(self._format_buffer_payload(tokens))
                     self.executing_xe = False
                     self.set_ready = True
@@ -1296,7 +1289,7 @@ class FlexInstrumentEmulator:
         with self._lock:
             if clear_gen != self._clear_generation:
                 return
-            self.forced_voltages[cfg.channel] = cfg.stop_v if self.wm_post == 2 else cfg.start_v
+            self.forced_voltages[cfg.channel] = stop_actual if self.wm_post == 2 else start_actual
             self.data_buffer.append(self._format_buffer_payload(tokens))
             self.executing_xe = False
             self.set_ready = True

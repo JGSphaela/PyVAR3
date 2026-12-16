@@ -120,6 +120,7 @@ def test_run_store_detects_torn_jsonl_duplicate_chunks_and_checksum_tamper(tmp_p
             "timestamp_utc": ["2026-12-08T00:00:01Z"] * 5,
             "monotonic_s": [1.0] * 5,
             "is_chunk_complete": [True] * 5,
+            "is_point_valid": [True] * 5,
             "set_Force_V": [0.0, 0.1, 0.2, 0.3, 0.4],
             "reported_Force_V": [0.0, 0.1, 0.2, 0.3, 0.4],
             "set_Sense_V": [0.0] * 5,
@@ -3222,3 +3223,193 @@ def test_review_6371276878_sealed_archive_immutability_and_peak_validation(tmp_p
     assert not any("cannot be distinguished" in e for e in errs_with_peak)
     # Build dummy single check with parsed/build to keep imports used.
     assert len(df_p) == tiny_log_steps
+
+
+def test_review_6371868258_late_abort_framing_and_point_valid_exports(tmp_path):
+    """Verify Review #6371868258 Findings 7 (late-abort framing) & 8 (point-level validity)."""
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import SweepEngine
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.capabilities import InstrumentFamily, default_lab_e5270b_inventory
+    from pyvar3.instruments.e5270b import E5270BBackend
+    from pyvar3.instruments.flex_parser import parse_sweep_response
+    from pyvar3.instruments.safety import CancellationToken
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+    from pyvar3.storage.dataframe import build_chunk_dataframe
+    from pyvar3.storage.exporters import export_derivative_csv, read_derivative_csv
+
+    plan = ExperimentPlan(
+        name="r42_store_check",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=5, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 2.0, "Return": 2.0},
+            max_abs_current_by_role={"Force": 0.05, "Return": 0.05},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 1. Finding 7: Complete FMT 21 frame ending in trailing comma during late abort salvage
+    # commits and recovers cleanly without raw/live contradiction, while normal FMT 21 & COMPLETED
+    # still forbid trailing commas.
+    complete_comma_wire = (
+        b"000DI+0.000000E+00,  WDv+0.000000E+00,"
+        b"000DI+1.000000E-04,  WDv+1.000000E-01,"
+        b"000DI+2.000000E-04,  WDv+2.000000E-01,"
+        b"000DI+3.000000E-04,  WDv+3.000000E-01,"
+        b"000DI+4.000000E-04,  EDv+4.000000E-01,"
+    )
+    compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory())
+    schema = compiled.execution_config.expected_schema
+    assert (
+        parse_sweep_response(
+            complete_comma_wire.decode("ascii"), schema, allow_abort_trailing_comma=False
+        ).is_complete
+        is False
+    )
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.02,
+    )
+    tr = MockVisaTransport(emu)
+    tok = CancellationToken()
+    orig_salvage = E5270BBackend._salvage_partial_buffer
+    backend = E5270BBackend("MOCK::LATE_ABORT_COMMA", transport_factory=lambda _r, _t: tr)
+    # Feed a complete FMT 21 frame carrying trailing comma when AB salvage runs.
+    def _inject_complete_buffer(self_b, sch):
+        emu.data_buffer.clear()
+        emu.data_buffer.append(complete_comma_wire.decode("ascii"))
+        return orig_salvage(self_b, sch)
+
+    backend._salvage_partial_buffer = (  # type: ignore[method-assign]
+        lambda sch: _inject_complete_buffer(backend, sch)
+    )
+    with pytest.raises(MeasurementAbortedError) as exc_abort:
+        SweepEngine(backend).run(
+            plan,
+            tmp_path / "run_late_comma",
+            cancel_token=tok,
+            on_xe_in_flight=lambda: tok.request_active_abort("late complete frame comma"),
+        )
+    rec_comma = RunStore.recover(exc_abort.value.run_dir)
+    assert rec_comma.status["state"] == "ABORTED"
+    assert len(rec_comma.committed_chunks) == 1
+    assert rec_comma.committed_chunks[0].get("abort_salvage_framing") is True
+    assert len(rec_comma.dataframe) == 5
+    assert rec_comma.integrity_errors == ()
+    assert (exc_abort.value.run_dir / rec_comma.committed_chunks[0]["raw_file"]).read_bytes() == (
+        complete_comma_wire
+    )
+
+    # COMPLETED finalization must still reject abort_salvage_framing=True chunks.
+    store_comp = RunStore.create_run(
+        tmp_path / "store_comp_reject", compiled, emu.inventory, plan
+    )
+    parsed_salvaged = parse_sweep_response(
+        complete_comma_wire.decode("ascii"),
+        schema,
+        expected_nub=10,
+        raw_bytes=complete_comma_wire,
+        allow_abort_trailing_comma=True,
+    )
+    df_salvaged = build_chunk_dataframe(
+        0, compiled.curves[0], compiled, parsed_salvaged, monotonic_s=0.1, timestamp_utc="T"
+    )
+    store_comp.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={},
+            constant_biases={"Return": 0.0},
+            parsed=parsed_salvaged,
+            dataframe=df_salvaged,
+            started_utc="T",
+            completed_utc="T",
+            monotonic_s=0.1,
+        )
+    )
+    with pytest.raises(StorageError, match="abort salvage framing"):
+        store_comp.finalize(
+            "COMPLETED",
+            shutdown_report=ShutdownReport(
+                confirmed_safe=True,
+                reason="test",
+                steps_executed=("PRE_ZERO", "IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+                lop_response="LOP00,00,00,00,00,00,00,00",
+                wz_response="0",
+                err_response="0,0,0,0",
+                disconnect_verified=True,
+            ),
+        )
+
+    # 2. Finding 8: include_invalid=False filters by is_point_valid + valid_*, keeping valid
+    # prefix points while excluding bad-source, wrong-grid, and bad-timestamp points.
+    ts_plan = replace(
+        plan,
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.3, steps=4, current_compliance_a=0.01
+        ),
+        acquisition=AcquisitionSettings(output_format=21, timestamps_enabled=True),
+    )
+    ts_comp = PlanCompiler.compile(ts_plan, default_lab_e5270b_inventory())
+    ts_schema = ts_comp.execution_config.expected_schema
+    ts_raw = (
+        "000DT+0.001000E+00,000DI+0.000000E+00,  WDv+0.000000E+00,"  # pt 0: fully valid
+        "000DT+0.002000E+00,000DI+1.000000E-04,  WDv+5.000000E-01,"  # pt 1: wrong grid 0.5 vs 0.1
+        "132DT+0.003000E+00,000DI+2.000000E-04,  WDv+2.000000E-01"   # pt 2: bad timestamp status
+    )
+    parsed_ts = parse_sweep_response(ts_raw, ts_schema)
+    assert parsed_ts.is_complete is False
+    df_ts = build_chunk_dataframe(
+        0, ts_comp.curves[0], ts_comp, parsed_ts, monotonic_s=0.1, timestamp_utc="T"
+    )
+    assert list(df_ts["is_chunk_complete"]) == [False, False, False]
+    assert list(df_ts["valid_Force_I"]) == [True, True, True]
+    assert list(df_ts["is_point_valid"]) == [True, False, False]
+
+    store_pt = RunStore.create_run(
+        tmp_path / "store_pt_valid", ts_comp, emu.inventory, ts_plan
+    )
+    store_pt.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={},
+            constant_biases={"Return": 0.0},
+            parsed=parsed_ts,
+            dataframe=df_ts,
+            started_utc="T",
+            completed_utc="T",
+            monotonic_s=0.1,
+        )
+    )
+    store_pt.finalize(
+        "ABORTED",
+        shutdown_report=ShutdownReport(confirmed_safe=True, reason="abort"),
+        error="aborted",
+    )
+    export_path = tmp_path / "filtered.csv"
+    export_derivative_csv(store_pt.run_dir, export_path, include_invalid=False)
+    exported_df, _meta = read_derivative_csv(export_path)
+    assert list(exported_df["point_index"]) == [0]
+    assert list(exported_df["is_point_valid"]) == [True]

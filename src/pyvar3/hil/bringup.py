@@ -1463,20 +1463,6 @@ def run_capture_golden(
                         f"{chunk_rec.get('chunk_id')!r}"
                     )
 
-                allowed_integrity_errors: set[str] = set()
-                if aborted and chunk_rec.get("is_complete") is False:
-                    allowed_integrity_errors.add(
-                        f"Chunk 0 marked incomplete ({chunk_rec.get('incomplete_reason')})"
-                    )
-                unexpected_integrity_errors = [
-                    err for err in rec.integrity_errors if err not in allowed_integrity_errors
-                ]
-                if unexpected_integrity_errors:
-                    raise ProtocolError(
-                        f"Golden capture scenario {label!r} failed evidence integrity check: "
-                        + "; ".join(unexpected_integrity_errors)
-                    )
-
                 raw_rel = chunk_rec.get("raw_file")
                 if not isinstance(raw_rel, str) or not raw_rel.strip():
                     raise ProtocolError(
@@ -1523,6 +1509,26 @@ def run_capture_golden(
                         f"expected_rows={expected_rows!r})"
                     )
 
+                allowed_integrity_errors: set[str] = set()
+                if aborted and chunk_rec.get("is_complete") is False:
+                    inc_reason = chunk_rec.get("incomplete_reason")
+                    if inc_reason in (
+                        "auto_aborted_sentinel",
+                        "point_count_mismatch",
+                        "instrument_error_227",
+                    ):
+                        allowed_integrity_errors.add(
+                            f"Chunk 0 marked incomplete ({inc_reason})"
+                        )
+                unexpected_integrity_errors = [
+                    err for err in rec.integrity_errors if err not in allowed_integrity_errors
+                ]
+                if unexpected_integrity_errors:
+                    raise ProtocolError(
+                        f"Golden capture scenario {label!r} failed evidence integrity check: "
+                        + "; ".join(unexpected_integrity_errors)
+                    )
+
                 _, _, _, rec_schema, _ = _build_recovery_spec(rec.manifest)
                 parsed_raw = parse_sweep_response(
                     raw_bytes.decode("ascii", errors="replace"),
@@ -1565,6 +1571,39 @@ def run_capture_golden(
                             f"clamp_ok={comp_eval['clamp_current_within_tolerance']})"
                         )
                 elif expect_auto_abort:
+                    allowed_auto_abort_anomalies = {
+                        "Sentinel overflow/auto-abort reading (199.999E+99) encountered",
+                        "Instrument reported error 227 (auto-abort)",
+                    }
+                    if 0 < len(parsed_raw.points) < rec_schema.expected_points:
+                        allowed_auto_abort_anomalies.add(
+                            f"Expected {rec_schema.expected_points} sweep points, parsed "
+                            f"{len(parsed_raw.points)}"
+                        )
+                    live_anomalies = [
+                        str(a) for a in (chunk_rec.get("anomalies") or ())
+                    ]
+                    bad_anomalies = [
+                        a
+                        for a in (*live_anomalies, *parsed_raw.anomalies)
+                        if a not in allowed_auto_abort_anomalies
+                    ]
+                    if (
+                        bad_anomalies
+                        or parsed_raw.incomplete_reason
+                        not in (None, "auto_aborted_sentinel", "point_count_mismatch")
+                        or len(parsed_raw.points) > rec_schema.expected_points
+                        or len(rec.dataframe) != len(parsed_raw.points)
+                        or any(
+                            (not pt.is_complete) or (not pt.source_matches_expected)
+                            for pt in parsed_raw.points
+                        )
+                    ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} auto-abort chunk contains "
+                            "unexpected protocol, count, grid, or timestamp anomalies: "
+                            + ("; ".join(bad_anomalies) or str(parsed_raw.incomplete_reason))
+                        )
                     clamp_tol_gold = max(0.05, 0.15) * tight_icomp + gold_noise_floor_a
                     max_valid_fi = (
                         float(

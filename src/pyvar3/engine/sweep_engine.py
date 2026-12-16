@@ -1123,6 +1123,9 @@ class SweepEngine:
                         sd_exc,
                     )
 
+            run_transition_errors: list[str] = []
+            run_saw_pre_zero_failed = False
+
             def _ensure_verified_shutdown(
                 sd_reason: str,
                 *,
@@ -1130,35 +1133,36 @@ class SweepEngine:
                 seed_transition_errors: Sequence[str] = (),
                 seed_steps: Sequence[str] = (),
             ) -> ShutdownReport:
-                nonlocal primary_exc, shutdown_report_gen
+                nonlocal primary_exc, shutdown_report_gen, run_saw_pre_zero_failed
                 attempts_here = 0
                 report: ShutdownReport | None = None
                 last_exc: Exception | None = None
-                preserved_transition_errors: list[str] = list(
-                    dict.fromkeys(seed_transition_errors)
-                )
-                saw_pre_zero_failed = "PRE_ZERO_FAILED" in seed_steps
+                for err_item in seed_transition_errors:
+                    if err_item not in run_transition_errors:
+                        run_transition_errors.append(err_item)
+                if "PRE_ZERO_FAILED" in seed_steps:
+                    run_saw_pre_zero_failed = True
                 while True:
                     attempts_here += 1
                     report, last_exc = _attempt_verified_shutdown(sd_reason)
                     for err_item in self.backend.extract_transition_faults(report):
-                        if err_item not in preserved_transition_errors:
-                            preserved_transition_errors.append(err_item)
+                        if err_item not in run_transition_errors:
+                            run_transition_errors.append(err_item)
                     if "PRE_ZERO_FAILED" in report.steps_executed:
-                        saw_pre_zero_failed = True
+                        run_saw_pre_zero_failed = True
                     disconnect_ok = self.backend.is_disconnect_verified_report(report)
                     if disconnect_ok and report.confirmed_safe:
-                        if preserved_transition_errors:
+                        if run_transition_errors:
                             merged_trans = tuple(
                                 dict.fromkeys(
-                                    (*preserved_transition_errors, *report.transition_errors)
+                                    (*run_transition_errors, *report.transition_errors)
                                 )
                             )
                             merged_errs = tuple(
                                 dict.fromkeys((*merged_trans, *report.errors))
                             )
                             merged_steps = tuple(report.steps_executed)
-                            if saw_pre_zero_failed and "PRE_ZERO_FAILED" not in merged_steps:
+                            if run_saw_pre_zero_failed and "PRE_ZERO_FAILED" not in merged_steps:
                                 merged_steps = (*merged_steps, "PRE_ZERO_FAILED")
                             report = replace(
                                 report,
@@ -1206,15 +1210,15 @@ class SweepEngine:
                 if last_exc is not None and primary_exc is None:
                     primary_exc = last_exc
                 assert report is not None
-                if preserved_transition_errors:
+                if run_transition_errors:
                     merged_trans = tuple(
                         dict.fromkeys(
-                            (*preserved_transition_errors, *report.transition_errors)
+                            (*run_transition_errors, *report.transition_errors)
                         )
                     )
                     merged_errs = tuple(dict.fromkeys((*merged_trans, *report.errors)))
                     merged_steps = tuple(report.steps_executed)
-                    if saw_pre_zero_failed and "PRE_ZERO_FAILED" not in merged_steps:
+                    if run_saw_pre_zero_failed and "PRE_ZERO_FAILED" not in merged_steps:
                         merged_steps = (*merged_steps, "PRE_ZERO_FAILED")
                     if (
                         merged_trans != report.transition_errors
@@ -1429,8 +1433,25 @@ class SweepEngine:
                                             if self.backend.outputs_may_be_energized or (
                                                 shutdown_report is not None
                                                 and not shutdown_report.confirmed_safe
+                                                and not self.backend.is_disconnect_verified_report(
+                                                    shutdown_report
+                                                )
                                             ):
-                                                shutdown_report = _ensure_verified_shutdown("abort")
+                                                shutdown_report = _ensure_verified_shutdown(
+                                                    "abort",
+                                                    seed_transition_errors=(
+                                                        self.backend.extract_transition_faults(
+                                                            shutdown_report
+                                                        )
+                                                        if shutdown_report is not None
+                                                        else ()
+                                                    ),
+                                                    seed_steps=(
+                                                        shutdown_report.steps_executed
+                                                        if shutdown_report is not None
+                                                        else ()
+                                                    ),
+                                                )
 
                                     is_user_abort = outcome.aborted_by_user
                                     is_auto_or_incomplete = (
@@ -1501,10 +1522,25 @@ class SweepEngine:
                                         or (
                                             shutdown_report is not None
                                             and not shutdown_report.confirmed_safe
+                                            and not self.backend.is_disconnect_verified_report(
+                                                shutdown_report
+                                            )
                                         )
                                     ):
                                         shutdown_report = _ensure_verified_shutdown(
-                                            "abort" if aborted_flag else "normal_completion"
+                                            "abort" if aborted_flag else "normal_completion",
+                                            seed_transition_errors=(
+                                                self.backend.extract_transition_faults(
+                                                    shutdown_report
+                                                )
+                                                if shutdown_report is not None
+                                                else ()
+                                            ),
+                                            seed_steps=(
+                                                shutdown_report.steps_executed
+                                                if shutdown_report is not None
+                                                else ()
+                                            ),
                                         )
 
                                     df = build_chunk_dataframe(
@@ -1939,9 +1975,25 @@ class SweepEngine:
                     if teardown_interrupt is None:
                         teardown_interrupt = ki
                     if (
-                        shutdown_report is None or not shutdown_report.confirmed_safe
+                        shutdown_report is None
+                        or (
+                            not shutdown_report.confirmed_safe
+                            and not self.backend.is_disconnect_verified_report(shutdown_report)
+                        )
                     ) and self.backend.session.is_open:
-                        shutdown_report = _ensure_verified_shutdown(reason)
+                        shutdown_report = _ensure_verified_shutdown(
+                            reason,
+                            seed_transition_errors=(
+                                self.backend.extract_transition_faults(shutdown_report)
+                                if shutdown_report is not None
+                                else ()
+                            ),
+                            seed_steps=(
+                                shutdown_report.steps_executed
+                                if shutdown_report is not None
+                                else ()
+                            ),
+                        )
                     elif shutdown_report is None:
                         shutdown_report = ShutdownReport(
                             confirmed_safe=False,

@@ -41,6 +41,7 @@ def build_chunk_dataframe_from_spec(
             "timestamp_utc": timestamp_utc,
             "monotonic_s": monotonic_s,
             "is_chunk_complete": parsed.is_complete and p.is_complete,
+            "is_point_valid": bool(p.is_complete and 0 <= p.point_index < len(inner_grid)),
             f"set_{inner_role}_V": cmd_inner_v,
             f"reported_{inner_role}_V": reported_inner_v,
         }
@@ -86,6 +87,7 @@ def build_chunk_dataframe_from_spec(
             "timestamp_utc",
             "monotonic_s",
             "is_chunk_complete",
+            "is_point_valid",
             f"set_{inner_role}_V",
             f"reported_{inner_role}_V",
         ]

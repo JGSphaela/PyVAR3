@@ -1311,6 +1311,44 @@ def default_lab_e5270b_inventory(
     )
 
 
+def compute_sweep_grid(
+    mode: SweepMode,
+    start_v: float,
+    stop_v: float,
+    steps: int,
+) -> tuple[float, ...]:
+    """Compute the exact staircase sweep grid with pinned ``start_v``/``stop_v`` endpoints."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps!r}")
+    s_start = float(start_v)
+    s_stop = float(stop_v)
+    if not (math.isfinite(s_start) and math.isfinite(s_stop)):
+        raise ValueError(f"Sweep endpoints must be finite, got ({start_v!r}, {stop_v!r})")
+    if steps == 1:
+        forward = [s_start]
+    elif mode.is_log:
+        if s_start == 0.0 or s_stop == 0.0 or (s_start * s_stop) < 0.0:
+            raise ValueError(
+                "Log sweep start_v and stop_v must be non-zero and have identical polarity"
+            )
+        s0 = math.log10(abs(s_start))
+        s1 = math.log10(abs(s_stop))
+        sign = 1.0 if s_start > 0 else -1.0
+        forward = [
+            sign * (10.0 ** (s0 + (s1 - s0) * i / (steps - 1)))
+            for i in range(steps)
+        ]
+    else:
+        delta = (s_stop - s_start) / (steps - 1)
+        forward = [s_start + i * delta for i in range(steps)]
+    if steps >= 2:
+        forward[0] = s_start
+        forward[-1] = s_stop
+    if mode.is_double:
+        return tuple(forward + list(reversed(forward)))
+    return tuple(forward)
+
+
 def default_b1500_inventory(
     *,
     asu_slots: frozenset[int] = frozenset(),

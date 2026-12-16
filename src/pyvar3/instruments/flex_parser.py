@@ -630,6 +630,7 @@ class ParsedSweepResult:
     total_tokens_parsed: int = 0
     raw_tokens: tuple[str, ...] = field(default_factory=tuple)
     raw_bytes: bytes | None = None
+    abort_salvage_framing: bool = False
 
 
 def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
@@ -740,13 +741,20 @@ def decode_token(raw_token: str, *, fmt: int) -> ParsedToken:
     )
 
 
-def _split_raw_tokens(raw_text: str, *, fmt: int) -> list[str]:
+def _split_raw_tokens(
+    raw_text: str,
+    *,
+    fmt: int,
+    allow_abort_trailing_comma: bool = False,
+) -> list[str]:
     stripped = raw_text.strip("\r\n\t ")
     if not stripped:
         return []
-    # FMT 5/15/25 use comma (',') as response terminator (E5260-90010 Table 4-11 p. 4-60).
-    # Strip at most one terminal comma while keeping interior/double commas strict.
-    if fmt in (5, 15, 25) and stripped.endswith(","):
+    # FMT 5/15/25 use comma (',') as response terminator (E5260-90010 Table 4-11 p. 4-60);
+    # abort-salvaged frames on FMT 1/11/21 may also include a single optional trailing comma
+    # between tokens or before CR/LF. Strip at most one terminal comma while keeping interior/
+    # double commas strict.
+    if (fmt in (5, 15, 25) or allow_abort_trailing_comma) and stripped.endswith(","):
         stripped = stripped[:-1]
         if not stripped:
             return [""]
@@ -759,6 +767,7 @@ def parse_sweep_response(
     *,
     expected_nub: int | None = None,
     raw_bytes: bytes | None = None,
+    allow_abort_trailing_comma: bool = False,
 ) -> ParsedSweepResult:
     """Strictly parse and validate a sweep response against ``ExpectedSweepSchema``.
 
@@ -771,7 +780,9 @@ def parse_sweep_response(
       ``is_complete=False`` with an explicit ``incomplete_reason``.
     """
     anomalies: list[str] = []
-    raw_segments = _split_raw_tokens(raw_text, fmt=schema.fmt)
+    raw_segments = _split_raw_tokens(
+        raw_text, fmt=schema.fmt, allow_abort_trailing_comma=allow_abort_trailing_comma
+    )
     if not raw_segments:
         return ParsedSweepResult(
             schema=schema,
@@ -783,6 +794,7 @@ def parse_sweep_response(
             total_tokens_parsed=0,
             raw_tokens=(),
             raw_bytes=raw_bytes,
+            abort_salvage_framing=bool(allow_abort_trailing_comma),
         )
 
     other_anomalies_seen = False
@@ -1228,4 +1240,5 @@ def parse_sweep_response(
         total_tokens_parsed=len(decoded_tokens),
         raw_tokens=tuple(raw_segments),
         raw_bytes=raw_bytes,
+        abort_salvage_framing=bool(allow_abort_trailing_comma),
     )

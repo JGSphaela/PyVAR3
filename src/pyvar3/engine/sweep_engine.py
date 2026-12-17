@@ -1868,7 +1868,11 @@ class SweepEngine:
                                 ),
                             )
                         )
-                    elif self.backend.outputs_may_be_energized:
+                    elif (
+                        self.backend.outputs_may_be_energized
+                        or self.backend._acquisition_active
+                        or self.backend._unresolved_operation
+                    ):
                         shutdown_report = _ensure_verified_shutdown(reason)
                     elif (
                         self.backend._external_io_seen
@@ -1881,7 +1885,12 @@ class SweepEngine:
                         and self.backend.session_unconfirmed_shutdown is not None
                         and self.backend.session.is_open
                     ):
-                        shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
+                        if self.backend.is_disconnect_verified_report(
+                            self.backend.session_unconfirmed_shutdown
+                        ):
+                            shutdown_report = self.backend.session_unconfirmed_shutdown
+                        else:
+                            shutdown_report = _ensure_verified_shutdown(reason, max_attempts=1)
                     elif self.backend._external_io_seen:
                         ext_rep = (
                             self.backend.session_unconfirmed_shutdown

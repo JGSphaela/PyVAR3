@@ -14142,12 +14142,19 @@ def test_review_6363979391_findings_1_to_6_safety_and_wire_evidence(tmp_path):
 
         fail_state2["lop"] = False
         rep_f2_2 = b2.verified_safe_shutdown("f2_verified_off_retry")
-        assert rep_f2_2.confirmed_safe is True
+        assert rep_f2_2.confirmed_safe is False
         assert b2.is_disconnect_verified_report(rep_f2_2) is True
+        assert rep_f2_2.disconnect_verified is True
+        assert any("Pre-IN compliant zeroing" in e for e in rep_f2_2.transition_errors)
+        assert "PRE_ZERO_FAILED" in rep_f2_2.steps_executed
+        assert len(rep_f2_2.failed_attempts) == 1
         assert b2._channel_programmed_state == {}
 
-        # Also verify single-attempt PRE_ZERO_FAILED + LOP? OK clears state but keeps unsafe latch.
+        # Explicit follow-up recovery after verified disconnect recovers to SAFE.
         fail_state2["slot4_dv0"] = False
+        assert b2.verified_safe_shutdown("f2_verified_off_recover").confirmed_safe is True
+
+        # Also verify single-attempt PRE_ZERO_FAILED + LOP? OK clears state but keeps unsafe latch.
         b2.configure_sweep(PlanCompiler.compile(plan_f2, b2.discover_inventory()).execution_config)
         b2.set_constant_biases(
             [
@@ -14927,9 +14934,15 @@ def test_review_6371868258_safety_lifecycle_and_sdk_invariants(tmp_path):
         fail_state2["fail_ab"] = False
         fail_state2["fail_dcl"] = False
         rep2 = b2.verified_safe_shutdown("resolve_xe")
-        assert rep2.confirmed_safe is True
+        assert rep2.confirmed_safe is False
+        assert rep2.disconnect_verified is True
+        assert any("Device Clear failed" in e for e in rep2.transition_errors)
+        assert len(rep2.failed_attempts) == 1
         assert b2._unresolved_operation is False
         assert b2._acquisition_active is False
+        rep2_recover = b2.verified_safe_shutdown("resolve_xe_recover")
+        assert rep2_recover.confirmed_safe is True
+        assert rep2_recover.failed_attempts == ()
     finally:
         b2.close()
 
@@ -15338,9 +15351,14 @@ def test_review_6387408395_unresolved_reinit_inventory_and_retry_history(tmp_pat
         flags1a["fail_ab"] = False
         flags1a["fail_dcl"] = False
         rep1a = b1a.verified_safe_shutdown("r43_1a_recover")
-        assert rep1a.confirmed_safe is True
+        assert rep1a.confirmed_safe is False
+        assert rep1a.disconnect_verified is True
+        assert any("Device Clear failed" in e for e in rep1a.transition_errors)
         assert b1a._unresolved_operation is False
         assert len(rep1a.failed_attempts) == 1
+        rep1a_recover = b1a.verified_safe_shutdown("r43_1a_recover_clean")
+        assert rep1a_recover.confirmed_safe is True
+        assert rep1a_recover.failed_attempts == ()
     finally:
         b1a.close()
 
@@ -15586,8 +15604,12 @@ def test_review_6387408395_unresolved_reinit_inventory_and_retry_history(tmp_pat
             )
         assert any("hardware Shutdown bit" in e for e in b1b_xe._op_abort_failures)
         rep_xe_sd = b1b_xe.verified_safe_shutdown("r43_1b_xe_sd")
-        assert rep_xe_sd.confirmed_safe is True
+        assert rep_xe_sd.confirmed_safe is False
+        assert rep_xe_sd.disconnect_verified is True
+        assert any("hardware Shutdown bit" in e for e in rep_xe_sd.transition_errors)
         assert b1b_xe._unresolved_operation is False
+        rep_xe_recover = b1b_xe.verified_safe_shutdown("r43_1b_xe_recover")
+        assert rep_xe_recover.confirmed_safe is True
     finally:
         b1b_xe.close()
 
@@ -15698,5 +15720,407 @@ def test_review_6387408395_unresolved_reinit_inventory_and_retry_history(tmp_pat
         assert b2.safety_latch.state == SafetyState.ENERGIZED
         assert b2.verified_safe_shutdown("r43_2b_clean").confirmed_safe is True
         assert b2.safety_latch.state == SafetyState.SAFE
+    finally:
+        b2.close()
+
+
+def test_review_6394737227_post_ready_classification_quarantine_and_shutdown_schema(tmp_path):
+    """Verify Findings 1 & 2: post-Ready classification quarantine & unified shutdown schema."""
+    from pyvar3.exceptions import InstrumentError, ProtocolError, ShutdownError, TransportError
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        ExperimentPlan,
+        InnerSweepAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+    )
+    from pyvar3.instruments.base import BiasCommandSpec
+    from pyvar3.storage.run_store import RunStore
+
+    plan = ExperimentPlan(
+        name="r44_f1_f2",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.4, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(
+            ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Return": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Return": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=25),
+    )
+
+    plan_fmt21 = ExperimentPlan(
+        name="r44_f1_fmt21",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=plan.terminals,
+        inner_sweep=plan.inner_sweep,
+        constant_biases=plan.constant_biases,
+        protection=plan.protection,
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # Finding 1: Post-Ready failures in primary ERR?, NUB?, counted read_bytes, and line read_raw
+    # keep _unresolved_operation=True, clear armed/init state, and block reuse pre-I/O.
+    for fail_stage in (
+        "err_nonzero",
+        "err_exc",
+        "nub_invalid",
+        "nub_out_of_range",
+        "nub_exc",
+        "read_bytes_exc",
+        "read_raw_exc",
+    ):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        b = E5270BBackend(
+            f"MOCK::R44_F1_{fail_stage}",
+            safety_latch=SafetyLatch(
+                f"MOCK::R44_F1_{fail_stage}", state_dir=tmp_path / f"l_f1_{fail_stage}"
+            ),
+            transport_factory=lambda _r, _t, _tr=tr: _tr,
+        )
+        use_plan = plan_fmt21 if fail_stage == "read_raw_exc" else plan
+        b.connect()
+        try:
+            inv = b.discover_inventory()
+            cfg = PlanCompiler.compile(use_plan, inv).execution_config
+            b.initialize_session()
+            b.configure_sweep(cfg)
+
+            orig_q = tr.query
+            orig_rb = tr.read_bytes
+            orig_rr = tr.read_raw
+            in_post_ready = {"active": False}
+            orig_stb = tr.read_stb
+
+            def _stb(_orig=orig_stb, _pr=in_post_ready) -> int:
+                val = _orig()
+                if val & 16:
+                    _pr["active"] = True
+                return val
+
+            def _q(cmd: str, _orig=orig_q, _pr=in_post_ready, _st=fail_stage) -> str:
+                u = cmd.strip().upper()
+                if _pr["active"]:
+                    if _st == "err_nonzero" and u.startswith("ERR?"):
+                        return "124,0,0,0\r\n"
+                    if _st == "err_exc" and u.startswith("ERR?"):
+                        raise TransportError("ERR? timed out post-Ready")
+                    if _st == "nub_invalid" and u == "NUB?":
+                        return "NOT_AN_INT\r\n"
+                    if _st == "nub_out_of_range" and u == "NUB?":
+                        return "-5\r\n"
+                    if _st == "nub_exc" and u == "NUB?":
+                        raise TransportError("NUB? timed out post-Ready")
+                return _orig(cmd)
+
+            def _rb(count: int, *, break_on_termchar: bool = False, _orig=orig_rb, _st=fail_stage):
+                if _st == "read_bytes_exc":
+                    raise TransportError("payload read_bytes timed out post-Ready")
+                return _orig(count, break_on_termchar=break_on_termchar)
+
+            def _rr(_orig=orig_rr, _st=fail_stage) -> bytes:
+                if _st == "read_raw_exc":
+                    raise TransportError("payload read_raw timed out post-Ready")
+                return _orig()
+
+            tr.read_stb = _stb  # type: ignore[method-assign]
+            tr.query = _q  # type: ignore[method-assign]
+            tr.read_bytes = _rb  # type: ignore[method-assign]
+            tr.read_raw = _rr  # type: ignore[method-assign]
+
+            exp_exc = (
+                (ProtocolError,)
+                if fail_stage in ("nub_invalid", "nub_out_of_range")
+                else (InstrumentError, TransportError)
+            )
+            with pytest.raises(exp_exc):
+                b.execute_inner_sweep(cfg.expected_schema)
+
+            assert b._acquisition_active is False
+            assert b._unresolved_operation is True
+            assert b._armed_session_generation is None
+            assert b._armed_source_spec is None
+            assert b._initialized_session_generation is None
+
+            in_post_ready["active"] = False
+            tr.read_stb = orig_stb  # type: ignore[method-assign]
+            tr.query = orig_q  # type: ignore[method-assign]
+            tr.read_bytes = orig_rb  # type: ignore[method-assign]
+            tr.read_raw = orig_rr  # type: ignore[method-assign]
+
+            snap_h = len(tr.history)
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.execute_inner_sweep(cfg.expected_schema)
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.set_constant_biases(
+                    [
+                        BiasCommandSpec(
+                            slot=5,
+                            voltage_v=0.1,
+                            current_compliance_a=0.01,
+                            source_range_code=0,
+                        )
+                    ]
+                )
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.discover_inventory()
+            assert len(tr.history) == snap_h
+
+            assert b.verified_safe_shutdown(f"r44_recover_{fail_stage}").confirmed_safe is True
+            assert b._unresolved_operation is False
+        finally:
+            b.close()
+
+    # Non-raising post-Ready readback anomaly (e.g. blank NUB? in FMT 21) also quarantines.
+    emu_anom = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr_anom = MockVisaTransport(emu_anom)
+    b_anom = E5270BBackend(
+        "MOCK::R44_F1_ANOM",
+        safety_latch=SafetyLatch("MOCK::R44_F1_ANOM", state_dir=tmp_path / "l_f1_anom"),
+        transport_factory=lambda _r, _t: tr_anom,
+    )
+    b_anom.connect()
+    try:
+        inv_a = b_anom.discover_inventory()
+        cfg_a = PlanCompiler.compile(plan_fmt21, inv_a).execution_config
+        b_anom.initialize_session()
+        b_anom.configure_sweep(cfg_a)
+        orig_qa = tr_anom.query
+
+        def _q_blank_nub(cmd: str) -> str:
+            if cmd.strip().upper() == "NUB?":
+                return ""
+            return orig_qa(cmd)
+
+        tr_anom.query = _q_blank_nub  # type: ignore[method-assign]
+        out_anom = b_anom.execute_inner_sweep(cfg_a.expected_schema)
+        assert out_anom.parsed.is_complete is False
+        assert out_anom.parsed.incomplete_reason == "missing_nub_count"
+        assert b_anom._unresolved_operation is True
+        assert b_anom._armed_session_generation is None
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b_anom.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5,
+                        voltage_v=0.0,
+                        current_compliance_a=0.01,
+                        source_range_code=0,
+                    )
+                ]
+            )
+        tr_anom.query = orig_qa  # type: ignore[method-assign]
+        assert b_anom.verified_safe_shutdown("r44_recover_anom").confirmed_safe is True
+        assert b_anom._unresolved_operation is False
+    finally:
+        b_anom.close()
+
+    # Finding 1 (abort path): failure inside _salvage_partial_buffer stays unresolved & clears arm.
+    emu_ab = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    tr_ab = MockVisaTransport(emu_ab)
+    b_ab = E5270BBackend(
+        "MOCK::R44_F1_ABORT_FAIL",
+        safety_latch=SafetyLatch("MOCK::R44_F1_ABORT_FAIL", state_dir=tmp_path / "l_f1_ab"),
+        transport_factory=lambda _r, _t: tr_ab,
+    )
+    b_ab.connect()
+    try:
+        inv_ab = b_ab.discover_inventory()
+        cfg_ab = PlanCompiler.compile(plan_fmt21, inv_ab).execution_config
+        b_ab.initialize_session()
+        b_ab.configure_sweep(cfg_ab)
+        orig_wab = tr_ab.write
+        orig_stbab = tr_ab.read_stb
+        orig_qab = tr_ab.query
+        ab_tok = CancellationToken()
+        ab_salvage_state = {"ab_sent": False, "ab_ready": False}
+
+        def _w_ab_salvage(cmd: str) -> None:
+            if cmd.strip().upper() == "AB":
+                ab_salvage_state["ab_sent"] = True
+            orig_wab(cmd)
+
+        def _stb_ab_salvage() -> int:
+            val = orig_stbab()
+            if ab_salvage_state["ab_ready"]:
+                ab_salvage_state["ab_ready"] = False
+                return val | 1
+            if ab_salvage_state["ab_sent"] and (val & 16):
+                ab_salvage_state["ab_sent"] = False
+                ab_salvage_state["ab_ready"] = True
+                return 16
+            return val
+
+        def _q_ab_fail(cmd: str) -> str:
+            if ab_tok.is_active_abort and cmd.strip().upper() == "NUB?":
+                return "BAD_NUB"
+            return orig_qab(cmd)
+
+        tr_ab.write = _w_ab_salvage  # type: ignore[method-assign]
+        tr_ab.read_stb = _stb_ab_salvage  # type: ignore[method-assign]
+        tr_ab.query = _q_ab_fail  # type: ignore[method-assign]
+        out_ab = b_ab.execute_inner_sweep(
+            cfg_ab.expected_schema,
+            cancel_token=ab_tok,
+            on_xe_in_flight=lambda: ab_tok.request_active_abort("abort salvage invalid nub"),
+        )
+        assert out_ab.abort_readback_ok is False
+        assert "Invalid NUB?" in str(out_ab.abort_readback_error)
+        assert b_ab._unresolved_operation is True
+        assert b_ab._armed_session_generation is None
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b_ab.discover_inventory()
+        assert b_ab.verified_safe_shutdown("r44_recover_ab_salvage").confirmed_safe is True
+        assert b_ab._unresolved_operation is False
+    finally:
+        b_ab.close()
+
+    # Finding 2: Direct SDK shutdown schema matches RunStore validation, __exit__ preserves
+    # disconnect_verified=True + confirmed_safe=False, and explicit recovery transitions to SAFE.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    f2_flags = {"fail_dv0": False, "fail_lop": False, "fail_cl": False}
+
+    def _f2_transport_factory(_r, _t) -> MockVisaTransport:
+        tr = MockVisaTransport(emu2)
+        orig_w = tr.write
+        orig_q = tr.query
+
+        def _w(cmd: str) -> None:
+            u = cmd.strip().upper()
+            if f2_flags["fail_dv0"] and u.startswith("DV 5,0,0"):
+                raise TransportError("PRE_ZERO write failed")
+            if f2_flags["fail_cl"] and u == "CL":
+                raise TransportError("transient CL error")
+            orig_w(cmd)
+
+        def _q(cmd: str) -> str:
+            if f2_flags["fail_lop"] and cmd.strip().upper() == "LOP?":
+                raise TransportError("LOP? timed out")
+            return orig_q(cmd)
+
+        tr.write = _w  # type: ignore[method-assign]
+        tr.query = _q  # type: ignore[method-assign]
+        return tr
+
+    latch2 = SafetyLatch("MOCK::R44_F2_SCHEMA", state_dir=tmp_path / "l_f2_schema")
+    b2 = E5270BBackend(
+        "MOCK::R44_F2_SCHEMA",
+        safety_latch=latch2,
+        transport_factory=_f2_transport_factory,
+    )
+    with pytest.raises(ShutdownError) as exc_exit:
+        with b2:
+            inv2 = b2.discover_inventory()
+            compiled2 = PlanCompiler.compile(plan_fmt21, inv2)
+            b2.initialize_session()
+            b2.configure_sweep(compiled2.execution_config)
+            b2.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5,
+                        voltage_v=0.5,
+                        current_compliance_a=0.01,
+                        source_range_code=0,
+                    )
+                ]
+            )
+            f2_flags["fail_dv0"] = True
+            f2_flags["fail_lop"] = True
+            rep_fail = b2.verified_safe_shutdown("r44_attempt1_fail")
+            assert rep_fail.confirmed_safe is False
+            assert rep_fail.disconnect_verified is False
+
+            f2_flags["fail_lop"] = False
+            rep_disc = b2.verified_safe_shutdown("r44_attempt2_disconnect")
+            assert rep_disc.confirmed_safe is False
+            assert rep_disc.disconnect_verified is True
+            assert "PRE_ZERO_FAILED" in rep_disc.steps_executed
+            assert any("PRE_ZERO" in e or "zeroing" in e for e in rep_disc.transition_errors)
+            assert len(rep_disc.failed_attempts) == 1
+            assert latch2.state == SafetyState.UNKNOWN_OUTPUT_STATE
+            # Exiting the `with` block must NOT silently wipe the transition fault latch.
+
+    exit_sd = exc_exit.value.shutdown_report
+    assert exit_sd is not None
+    assert exit_sd.confirmed_safe is False
+    assert exit_sd.disconnect_verified is True
+    assert latch2.state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+    # RunStore accepts UNKNOWN_OUTPUT_STATE + disconnect_verified + failed_attempts.
+    compiled_rs = PlanCompiler.compile(plan_fmt21, default_lab_e5270b_inventory())
+    store_rs = RunStore.create_run(
+        tmp_path / "r44_unified_schema", compiled_rs, default_lab_e5270b_inventory(), plan_fmt21
+    )
+    store_rs.finalize(
+        "ABORTED",
+        shutdown_report=exit_sd,
+        error="transition fault persisted alongside verified disconnect",
+    )
+    rec_rs = RunStore.recover(store_rs.run_dir)
+    assert rec_rs.status_valid is True
+    assert rec_rs.status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert rec_rs.status["shutdown_report"]["disconnect_verified"] is True
+    assert len(rec_rs.status["shutdown_report"]["failed_attempts"]) == 1
+
+    # Explicit recovery after disconnect recovers to SAFE without re-flagging prior faults.
+    f2_flags["fail_dv0"] = False
+    b2.connect()
+    try:
+        rep_clean = b2.verified_safe_shutdown("r44_explicit_recovery")
+        assert rep_clean.confirmed_safe is True
+        assert rep_clean.failed_attempts == ()
+        assert latch2.state == SafetyState.SAFE
+
+        # Non-transition retry (CL fail -> retry) yields confirmed_safe=True with failed_attempts
+        # accepted by RunStore.recover().
+        b2.initialize_session()
+        b2.configure_sweep(
+            PlanCompiler.compile(plan_fmt21, b2.discover_inventory()).execution_config
+        )
+        f2_flags["fail_cl"] = True
+        rep_cl_fail = b2.verified_safe_shutdown("r44_non_trans_fail")
+        assert rep_cl_fail.confirmed_safe is False
+        assert rep_cl_fail.transition_errors == ()
+        f2_flags["fail_cl"] = False
+        rep_cl_ok = b2.verified_safe_shutdown("r44_non_trans_retry")
+        assert rep_cl_ok.confirmed_safe is True
+        assert len(rep_cl_ok.failed_attempts) == 1
+        assert "CL failed" in " ".join(rep_cl_ok.failed_attempts[0]["errors"])
+
+        store_nontrans = RunStore.create_run(
+            tmp_path / "r44_non_trans_ok",
+            compiled_rs,
+            default_lab_e5270b_inventory(),
+            plan_fmt21,
+        )
+        store_nontrans.finalize("ABORTED", shutdown_report=rep_cl_ok, error="clean retry")
+        rec_nt = RunStore.recover(store_nontrans.run_dir)
+        assert rec_nt.status_valid is True
+        assert rec_nt.status["state"] == "ABORTED"
+        assert len(rec_nt.status["shutdown_report"]["failed_attempts"]) == 1
     finally:
         b2.close()

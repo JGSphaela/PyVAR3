@@ -278,6 +278,7 @@ class SMUInstrumentBackend(ABC):
         self._op_transition_errors: list[str] = []
         self._op_saw_pre_zero_failed: bool = False
         self._op_failed_shutdown_attempts: list[dict[str, Any]] = []
+        self._abort_faults_consumed_gen: tuple[int, int] | None = None
         self._cl_attempted_gen: tuple[int, int] | None = None
         self._acquisition_active: bool = False
         self._unresolved_operation: bool = False
@@ -601,6 +602,7 @@ class SMUInstrumentBackend(ABC):
         self._abort_escalated_session_generation = None
         self._last_abort_fatal_stb = None
         self._last_abort_fatal_stb_errors = ()
+        self._abort_faults_consumed_gen = None
 
     def _internal_device_clear(self) -> None:
         self._initialized_session_generation = None
@@ -1709,9 +1711,8 @@ class SMUInstrumentBackend(ABC):
                         msg_il,
                         error_codes=tuple(codes),
                     )
-                if stb & 16:  # Set Ready: XE completed
+                if stb & 16:  # Set Ready: keep _unresolved_operation until result classified
                     self._acquisition_active = False
-                    self._unresolved_operation = False
                     break
 
                 if not xe_in_flight_notified and on_xe_in_flight is not None:
@@ -1827,9 +1828,7 @@ class SMUInstrumentBackend(ABC):
 
         if aborted_by_user:
             self._interrupt_active_operation()
-            if self._last_abort_command_ack and not self._last_abort_fatal_stb_errors:
-                self._unresolved_operation = False
-            else:
+            if not self._last_abort_command_ack or self._last_abort_fatal_stb_errors:
                 self._armed_session_generation = None
                 self._armed_source_spec = None
                 self._initialized_session_generation = None
@@ -1885,73 +1884,95 @@ class SMUInstrumentBackend(ABC):
                     abort_escalated_to_device_clear=self._last_abort_escalated,
                 )
 
-            readback = self._salvage_partial_buffer(parse_schema)
-            abort_readback_ok = readback.readback_ok
-            abort_readback_error = readback.readback_error
+            try:
+                readback = self._salvage_partial_buffer(parse_schema)
+                abort_readback_ok = readback.readback_ok
+                abort_readback_error = readback.readback_error
 
-            if readback.readback_ok and readback.raw_text.strip():
-                parsed = parse_sweep_response(
-                    readback.raw_text,
-                    parse_schema,
-                    expected_nub=readback.expected_nub,
-                    raw_bytes=readback.raw_bytes,
-                    allow_abort_trailing_comma=True,
-                )
-            elif readback.readback_ok:
-                raw_fallback = readback.raw_bytes if readback.raw_bytes is not None else b""
-                parsed = parse_sweep_response(
-                    "",
-                    parse_schema,
-                    raw_bytes=raw_fallback,
-                    allow_abort_trailing_comma=True,
-                )
-            else:
-                parsed = ParsedSweepResult(
-                    schema=parse_schema,
-                    raw_text=readback.raw_text,
-                    points=(),
-                    is_complete=False,
-                    incomplete_reason=readback.fatal_reason or "abort_readback_error",
-                    anomalies=(f"Abort readback failed: {readback.readback_error}",),
-                    total_tokens_parsed=0,
-                    raw_tokens=(),
-                    raw_bytes=readback.raw_bytes,
-                    abort_salvage_framing=True,
-                )
+                if readback.readback_ok and readback.raw_text.strip():
+                    parsed = parse_sweep_response(
+                        readback.raw_text,
+                        parse_schema,
+                        expected_nub=readback.expected_nub,
+                        raw_bytes=readback.raw_bytes,
+                        allow_abort_trailing_comma=True,
+                    )
+                elif readback.readback_ok:
+                    raw_fallback = readback.raw_bytes if readback.raw_bytes is not None else b""
+                    parsed = parse_sweep_response(
+                        "",
+                        parse_schema,
+                        raw_bytes=raw_fallback,
+                        allow_abort_trailing_comma=True,
+                    )
+                else:
+                    parsed = ParsedSweepResult(
+                        schema=parse_schema,
+                        raw_text=readback.raw_text,
+                        points=(),
+                        is_complete=False,
+                        incomplete_reason=readback.fatal_reason or "abort_readback_error",
+                        anomalies=(f"Abort readback failed: {readback.readback_error}",),
+                        total_tokens_parsed=0,
+                        raw_tokens=(),
+                        raw_bytes=readback.raw_bytes,
+                        abort_salvage_framing=True,
+                    )
 
-            salvaged_pts = len(parsed.points)
+                salvaged_pts = len(parsed.points)
 
-            if (
-                readback.readback_ok
-                and not readback.buffer_empty_confirmed
-                and not parsed.is_complete
-                and parsed.incomplete_reason != "point_count_mismatch"
-            ):
-                abort_readback_ok = False
-                detail = "; ".join(parsed.anomalies) or str(parsed.incomplete_reason)
-                abort_readback_error = (
-                    f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
-                )
+                if (
+                    readback.readback_ok
+                    and not readback.buffer_empty_confirmed
+                    and not parsed.is_complete
+                    and parsed.incomplete_reason != "point_count_mismatch"
+                ):
+                    abort_readback_ok = False
+                    detail = "; ".join(parsed.anomalies) or str(parsed.incomplete_reason)
+                    abort_readback_error = (
+                        f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
+                    )
 
-            if readback.fatal_reason is not None:
-                sweep_interrupted = False
-            elif self._last_abort_escalated:
-                sweep_interrupted = bool(self._last_abort_dcl_succeeded)
-            else:
-                valid_short_payload = abort_readback_ok and (
-                    readback.buffer_empty_confirmed
-                    or (
-                        salvaged_pts < expected_pts
-                        and parsed.incomplete_reason == "point_count_mismatch"
-                        and all(p.is_complete for p in parsed.points)
-                        and not any(p.step_boundary == StepBoundary.FINAL for p in parsed.points)
-                        and (
-                            readback.expected_nub is None
-                            or readback.expected_nub == len(parsed.raw_tokens)
+                if readback.fatal_reason is not None:
+                    sweep_interrupted = False
+                elif self._last_abort_escalated:
+                    sweep_interrupted = bool(self._last_abort_dcl_succeeded)
+                else:
+                    valid_short_payload = abort_readback_ok and (
+                        readback.buffer_empty_confirmed
+                        or (
+                            salvaged_pts < expected_pts
+                            and parsed.incomplete_reason == "point_count_mismatch"
+                            and all(p.is_complete for p in parsed.points)
+                            and not any(
+                                p.step_boundary == StepBoundary.FINAL for p in parsed.points
+                            )
+                            and (
+                                readback.expected_nub is None
+                                or readback.expected_nub == len(parsed.raw_tokens)
+                            )
                         )
                     )
-                )
-                sweep_interrupted = bool(self._last_abort_command_ack and valid_short_payload)
+                    sweep_interrupted = bool(self._last_abort_command_ack and valid_short_payload)
+            except BaseException:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+                raise
+
+            if (
+                abort_readback_ok
+                and readback.fatal_reason is None
+                and self._last_abort_command_ack
+                and not self._last_abort_fatal_stb_errors
+            ):
+                self._unresolved_operation = False
+            else:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
 
             return SweepExecutionOutcome(
                 parsed=parsed,
@@ -1966,35 +1987,21 @@ class SMUInstrumentBackend(ABC):
                 instrument_errors=readback.instrument_errors,
             )
 
-        # Normal XE completion (or WM 2 auto-abort code 227).
-        all_codes = list(self._raise_if_errors(ignore_codes=frozenset({227})))
-        auto_aborted = 227 in all_codes
-
-        nub_raw = self._io.query(fc.cmd_query_nub()).strip()
+        # Normal XE completion (or WM 2 auto-abort code 227): keep _unresolved_operation
+        # active through error query, NUB?, payload readback, post-read STB, and parsing.
+        all_codes: list[int] = []
+        auto_aborted = False
         readback_anomalies: list[str] = []
         readback_incomplete_reason: str | None = None
-        if not nub_raw:
-            expected_nub: int | None = None
-            if parse_schema.fmt not in FMT_COMMA_TERMINATED:
-                readback_anomalies.append(
-                    "Blank NUB? response: missing output item count"
-                )
-                readback_incomplete_reason = "missing_nub_count"
-        else:
-            try:
-                expected_nub = int(nub_raw)
-            except ValueError as exc:
-                raise ProtocolError(f"Invalid NUB? response: {nub_raw!r}") from exc
-
-        if expected_nub is not None and (expected_nub < 0 or expected_nub > _MAX_EXPECTED_NUB):
-            raise ProtocolError(f"Out-of-range NUB? response: {expected_nub}")
+        post_read_quarantined = False
 
         def _check_post_read_fatal_stb(stb_val: int) -> bool:
-            nonlocal auto_aborted, readback_incomplete_reason
+            nonlocal auto_aborted, readback_incomplete_reason, post_read_quarantined
             has_fatal = bool(stb_val & (128 | 8))
             has_err_bit = bool(stb_val & 32)
             if not (has_fatal or has_err_bit):
                 return False
+            post_read_quarantined = True
             post_codes: list[int] = []
             err_query_exc: Exception | None = None
             try:
@@ -2060,139 +2067,183 @@ class SMUInstrumentBackend(ABC):
                         readback_incomplete_reason = "post_read_instrument_error"
             return has_fatal
 
-        self.session.set_deadline_s(self.timeouts.command_s)
-        raw_bytes: bytes
-        if expected_nub == 0:
-            raw_bytes = b""
-            raw_data = ""
-            try:
-                stb_after = self._io.read_stb()
-                fatal_stb = _check_post_read_fatal_stb(stb_after)
-                if not fatal_stb and (stb_after & 1):
-                    self._io.write(fc.cmd_clear_buffer())
+        try:
+            all_codes = list(self._raise_if_errors(ignore_codes=frozenset({227})))
+            auto_aborted = 227 in all_codes
+
+            nub_raw = self._io.query(fc.cmd_query_nub()).strip()
+            if not nub_raw:
+                expected_nub: int | None = None
+                if parse_schema.fmt not in FMT_COMMA_TERMINATED:
                     readback_anomalies.append(
-                        "NUB?=0 disagreed with output buffer: "
-                        f"STB Data Ready bit remained set (STB={stb_after})"
+                        "Blank NUB? response: missing output item count"
                     )
-            except Exception as exc:
-                self._armed_session_generation = None
-                self._armed_source_spec = None
-                self._initialized_session_generation = None
-                self._unresolved_operation = True
-                if readback_incomplete_reason is None:
-                    readback_incomplete_reason = "post_read_error"
-                readback_anomalies.append(
-                    f"Failed verifying empty output buffer after NUB?=0: {exc}"
-                )
-        elif parse_schema.fmt in FMT_COMMA_TERMINATED:
-            if expected_nub is None:
-                raise ProtocolError(
-                    f"FMT {parse_schema.fmt} requires integer NUB? for counted VISA read, "
-                    f"got {nub_raw!r}"
-                )
-            byte_count = expected_ascii_byte_count(
-                parse_schema.fmt, expected_nub, include_trailing_comma=True
-            )
-            raw_bytes = self._io.read_bytes(byte_count, break_on_termchar=False)
-            raw_data = raw_bytes.decode("ascii", errors="replace")
-            if len(raw_bytes) != byte_count:
-                readback_anomalies.append(
-                    f"Counted VISA read length mismatch for FMT {parse_schema.fmt}: "
-                    f"expected {byte_count} bytes for NUB?={expected_nub}, got {len(raw_bytes)}"
-                )
-            if not raw_bytes.endswith(b","):
-                readback_anomalies.append(
-                    f"Comma-terminated FMT {parse_schema.fmt} readback missing trailing "
-                    f"comma terminator for NUB?={expected_nub}"
-                )
-            try:
-                stb_after = self._io.read_stb()
-                fatal_stb = _check_post_read_fatal_stb(stb_after)
-                if not fatal_stb and (stb_after & 1):
-                    try:
-                        rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
-                    except Exception:
-                        rem_nub_raw = "<error>"
-                    self._io.write(fc.cmd_clear_buffer())
+                    readback_incomplete_reason = "missing_nub_count"
+            else:
+                try:
+                    expected_nub = int(nub_raw)
+                except ValueError as exc:
+                    raise ProtocolError(f"Invalid NUB? response: {nub_raw!r}") from exc
+
+            if expected_nub is not None and (expected_nub < 0 or expected_nub > _MAX_EXPECTED_NUB):
+                raise ProtocolError(f"Out-of-range NUB? response: {expected_nub}")
+
+            self.session.set_deadline_s(self.timeouts.command_s)
+            raw_bytes: bytes
+            if expected_nub == 0:
+                raw_bytes = b""
+                raw_data = ""
+                try:
+                    stb_after = self._io.read_stb()
+                    fatal_stb = _check_post_read_fatal_stb(stb_after)
+                    if not fatal_stb and (stb_after & 1):
+                        self._io.write(fc.cmd_clear_buffer())
+                        readback_anomalies.append(
+                            "NUB?=0 disagreed with output buffer: "
+                            f"STB Data Ready bit remained set (STB={stb_after})"
+                        )
+                except Exception as exc:
+                    post_read_quarantined = True
+                    self._armed_session_generation = None
+                    self._armed_source_spec = None
+                    self._initialized_session_generation = None
+                    self._unresolved_operation = True
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_error"
                     readback_anomalies.append(
-                        f"NUB?={expected_nub} disagreed with output buffer: unread data remained "
-                        f"after counted read (remaining NUB?={rem_nub_raw!r})"
+                        f"Failed verifying empty output buffer after NUB?=0: {exc}"
                     )
-            except Exception as exc:
-                self._armed_session_generation = None
-                self._armed_source_spec = None
-                self._initialized_session_generation = None
-                self._unresolved_operation = True
-                if readback_incomplete_reason is None:
-                    readback_incomplete_reason = "post_read_error"
-                readback_anomalies.append(
-                    f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
+            elif parse_schema.fmt in FMT_COMMA_TERMINATED:
+                if expected_nub is None:
+                    raise ProtocolError(
+                        f"FMT {parse_schema.fmt} requires integer NUB? for counted VISA read, "
+                        f"got {nub_raw!r}"
+                    )
+                byte_count = expected_ascii_byte_count(
+                    parse_schema.fmt, expected_nub, include_trailing_comma=True
                 )
-        else:
-            if hasattr(self._io, "read_raw"):
-                raw_bytes = self._io.read_raw()
+                raw_bytes = self._io.read_bytes(byte_count, break_on_termchar=False)
                 raw_data = raw_bytes.decode("ascii", errors="replace")
-                if raw_bytes and not raw_bytes.endswith(b"\n"):
+                if len(raw_bytes) != byte_count:
                     readback_anomalies.append(
-                        f"Line-terminated FMT {parse_schema.fmt} readback missing LF line "
-                        "terminator"
+                        f"Counted VISA read length mismatch for FMT {parse_schema.fmt}: "
+                        f"expected {byte_count} bytes for NUB?={expected_nub}, got {len(raw_bytes)}"
+                    )
+                if not raw_bytes.endswith(b","):
+                    readback_anomalies.append(
+                        f"Comma-terminated FMT {parse_schema.fmt} readback missing trailing "
+                        f"comma terminator for NUB?={expected_nub}"
+                    )
+                try:
+                    stb_after = self._io.read_stb()
+                    fatal_stb = _check_post_read_fatal_stb(stb_after)
+                    if not fatal_stb and (stb_after & 1):
+                        try:
+                            rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
+                        except Exception:
+                            rem_nub_raw = "<error>"
+                        self._io.write(fc.cmd_clear_buffer())
+                        readback_anomalies.append(
+                            f"NUB?={expected_nub} disagreed with output buffer: unread data "
+                            f"remained after counted read (remaining NUB?={rem_nub_raw!r})"
+                        )
+                except Exception as exc:
+                    post_read_quarantined = True
+                    self._armed_session_generation = None
+                    self._armed_source_spec = None
+                    self._initialized_session_generation = None
+                    self._unresolved_operation = True
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_error"
+                    readback_anomalies.append(
+                        f"Failed verifying frame boundary after FMT {parse_schema.fmt} "
+                        f"readback: {exc}"
                     )
             else:
-                raw_data = self._io.read()
-                raw_bytes = raw_data.encode("utf-8")
-            try:
-                stb_after = self._io.read_stb()
-                fatal_stb = _check_post_read_fatal_stb(stb_after)
-                if not fatal_stb and (stb_after & 1):
-                    try:
-                        rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
-                    except Exception:
-                        rem_nub_raw = "<error>"
-                    self._io.write(fc.cmd_clear_buffer())
+                if hasattr(self._io, "read_raw"):
+                    raw_bytes = self._io.read_raw()
+                    raw_data = raw_bytes.decode("ascii", errors="replace")
+                    if raw_bytes and not raw_bytes.endswith(b"\n"):
+                        readback_anomalies.append(
+                            f"Line-terminated FMT {parse_schema.fmt} readback missing LF line "
+                            "terminator"
+                        )
+                else:
+                    raw_data = self._io.read()
+                    raw_bytes = raw_data.encode("utf-8")
+                try:
+                    stb_after = self._io.read_stb()
+                    fatal_stb = _check_post_read_fatal_stb(stb_after)
+                    if not fatal_stb and (stb_after & 1):
+                        try:
+                            rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
+                        except Exception:
+                            rem_nub_raw = "<error>"
+                        self._io.write(fc.cmd_clear_buffer())
+                        readback_anomalies.append(
+                            f"Unread data remained in output buffer after FMT {parse_schema.fmt} "
+                            f"readback (remaining NUB?={rem_nub_raw!r})"
+                        )
+                except Exception as exc:
+                    post_read_quarantined = True
+                    self._armed_session_generation = None
+                    self._armed_source_spec = None
+                    self._initialized_session_generation = None
+                    self._unresolved_operation = True
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_error"
                     readback_anomalies.append(
-                        f"Unread data remained in output buffer after FMT {parse_schema.fmt} "
-                        f"readback (remaining NUB?={rem_nub_raw!r})"
+                        f"Failed verifying frame boundary after FMT {parse_schema.fmt} "
+                        f"readback: {exc}"
                     )
-            except Exception as exc:
-                self._armed_session_generation = None
-                self._armed_source_spec = None
-                self._initialized_session_generation = None
-                self._unresolved_operation = True
-                if readback_incomplete_reason is None:
-                    readback_incomplete_reason = "post_read_error"
-                readback_anomalies.append(
-                    f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
-                )
 
-        parsed = parse_sweep_response(
-            raw_data, parse_schema, expected_nub=expected_nub, raw_bytes=raw_bytes
-        )
-        if readback_anomalies:
-            eff_reason = (
-                readback_incomplete_reason
-                if readback_incomplete_reason
-                in (
-                    "hardware_shutdown",
-                    "interlock_open",
-                    "post_read_instrument_error",
-                    "post_read_error",
+            parsed = parse_sweep_response(
+                raw_data, parse_schema, expected_nub=expected_nub, raw_bytes=raw_bytes
+            )
+            if readback_anomalies:
+                eff_reason = (
+                    readback_incomplete_reason
+                    if readback_incomplete_reason
+                    in (
+                        "hardware_shutdown",
+                        "interlock_open",
+                        "post_read_instrument_error",
+                        "post_read_error",
+                    )
+                    else (
+                        parsed.incomplete_reason
+                        or readback_incomplete_reason
+                        or "protocol_anomaly"
+                    )
                 )
-                else (parsed.incomplete_reason or readback_incomplete_reason or "protocol_anomaly")
-            )
-            parsed = replace(
-                parsed,
-                is_complete=False,
-                incomplete_reason=eff_reason,
-                anomalies=tuple(dict.fromkeys((*parsed.anomalies, *readback_anomalies))),
-            )
-        if auto_aborted and parsed.is_complete:
-            # Guard: if instrument flagged error 227, chunk cannot be treated complete.
-            parsed = replace(
-                parsed,
-                is_complete=False,
-                incomplete_reason="instrument_error_227",
-                anomalies=parsed.anomalies + ("Instrument reported error 227 (auto-abort)",),
-            )
+                parsed = replace(
+                    parsed,
+                    is_complete=False,
+                    incomplete_reason=eff_reason,
+                    anomalies=tuple(dict.fromkeys((*parsed.anomalies, *readback_anomalies))),
+                )
+            if auto_aborted and parsed.is_complete:
+                # Guard: if instrument flagged error 227, chunk cannot be treated complete.
+                parsed = replace(
+                    parsed,
+                    is_complete=False,
+                    incomplete_reason="instrument_error_227",
+                    anomalies=parsed.anomalies + ("Instrument reported error 227 (auto-abort)",),
+                )
+        except BaseException:
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            self._initialized_session_generation = None
+            self._unresolved_operation = True
+            raise
+
+        if post_read_quarantined or readback_anomalies:
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            self._initialized_session_generation = None
+            self._unresolved_operation = True
+        else:
+            self._unresolved_operation = False
         return SweepExecutionOutcome(
             parsed=parsed,
             salvaged_points=len(parsed.points),
@@ -2215,6 +2266,7 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_dcl_succeeded = False
         self._last_abort_fatal_stb = None
         self._last_abort_fatal_stb_errors = ()
+        self._abort_faults_consumed_gen = None
 
         try:
             try:
@@ -2749,6 +2801,7 @@ class SMUInstrumentBackend(ABC):
                 _note_ki(ki)
                 return fn()
 
+        cur_gen = (self.session.session_generation, self._energization_generation)
         abort_this_op = (
             self._last_abort_latency_s is not None
             and self._last_abort_session_generation == self.session.session_generation
@@ -2760,6 +2813,37 @@ class SMUInstrumentBackend(ABC):
         )
         prior_failed_attempts = tuple(dict(a) for a in self._op_failed_shutdown_attempts)
         prior_ever_escalated = bool(self._op_abort_ever_escalated)
+        prior_saw_pre_zero_failed = bool(self._op_saw_pre_zero_failed)
+        extra_prior_trans: list[str] = list(
+            dict.fromkeys((*self._op_abort_failures, *self._op_transition_errors))
+        )
+        for att in prior_failed_attempts:
+            att_steps = att.get("steps_executed") or ()
+            if isinstance(att_steps, (list, tuple)) and "PRE_ZERO_FAILED" in att_steps:
+                prior_saw_pre_zero_failed = True
+            att_trans = att.get("transition_errors") or ()
+            if isinstance(att_trans, (list, tuple)) and att_trans:
+                for msg in att_trans:
+                    s_msg = str(msg)
+                    if s_msg not in extra_prior_trans:
+                        extra_prior_trans.append(s_msg)
+            elif isinstance(att_steps, (list, tuple)) and (
+                "PRE_ZERO_FAILED" in att_steps or "DCL_FAILED" in att_steps
+            ):
+                att_errs = att.get("errors") or ()
+                if isinstance(att_errs, (list, tuple)) and att_errs:
+                    for msg in att_errs:
+                        s_msg = str(msg)
+                        if s_msg not in extra_prior_trans:
+                            extra_prior_trans.append(s_msg)
+                else:
+                    fallback_msg = (
+                        "Prior shutdown attempt recorded transition failure in steps "
+                        f"{list(att_steps)}"
+                    )
+                    if fallback_msg not in extra_prior_trans:
+                        extra_prior_trans.append(fallback_msg)
+        prior_trans_faults = tuple(extra_prior_trans)
 
         try:
             with _defer_sigint_during_shutdown() as sigint_state:
@@ -2807,7 +2891,7 @@ class SMUInstrumentBackend(ABC):
                         self._channel_attempted_nonzero.clear()
                         self._channel_attempted_min_icomp.clear()
                         closed_trans = tuple(
-                            dict.fromkeys((*self._op_abort_failures, *self._op_transition_errors))
+                            dict.fromkeys((*prior_trans_faults, *self._op_transition_errors))
                         )
                         closed_errs = tuple(
                             dict.fromkeys(
@@ -2925,7 +3009,7 @@ class SMUInstrumentBackend(ABC):
                         abort_dcl_succeeded_this_op = (
                             abort_dcl_requested_this_op and self._last_abort_dcl_succeeded
                         )
-                    elif abort_this_op:
+                    elif abort_this_op and self._abort_faults_consumed_gen != cur_gen:
                         if abort_dcl_requested_this_op and not abort_dcl_succeeded_this_op:
                             msg = (
                                 "Prior active sweep interrupt Device Clear failed; "
@@ -2948,7 +3032,7 @@ class SMUInstrumentBackend(ABC):
                     except Exception as exc:
                         errors.append(f"Failed to set shutdown deadline: {exc}")
 
-                    cur_gen = (self.session.session_generation, self._energization_generation)
+                    cur_gen_open = (self.session.session_generation, self._energization_generation)
                     inv = self._current_session_inventory()
                     check_lop = True if inv is None else inv.supports_lop_query
                     check_wz = True if inv is None else inv.supports_wz_query
@@ -2979,7 +3063,7 @@ class SMUInstrumentBackend(ABC):
                     if (
                         nonzero_tracked
                         and not abort_dcl_succeeded_this_op
-                        and self._cl_attempted_gen != cur_gen
+                        and self._cl_attempted_gen != cur_gen_open
                     ):
                         steps.append("PRE_ZERO")
                         pre_zero_deadline = time.monotonic() + self.timeouts.shutdown_s
@@ -3075,7 +3159,7 @@ class SMUInstrumentBackend(ABC):
                             lambda: self._io.write(fc.cmd_disable_channels())
                         )
                         steps.append("CL")
-                        self._cl_attempted_gen = cur_gen
+                        self._cl_attempted_gen = cur_gen_open
                     except (Exception, KeyboardInterrupt) as exc:
                         if isinstance(exc, KeyboardInterrupt):
                             _note_ki(exc)
@@ -3192,8 +3276,18 @@ class SMUInstrumentBackend(ABC):
                         self._channel_attempted_nonzero.clear()
                         self._channel_attempted_min_icomp.clear()
                         self._cl_attempted_gen = None
-                    dedup_errors = tuple(dict.fromkeys(errors))
-                    dedup_trans = tuple(dict.fromkeys(transition_errors))
+                    if prior_saw_pre_zero_failed and "PRE_ZERO_FAILED" not in steps:
+                        steps.append("PRE_ZERO_FAILED")
+                    combined_trans = list(prior_trans_faults)
+                    for t_err in transition_errors:
+                        if t_err not in combined_trans:
+                            combined_trans.append(t_err)
+                    combined_errors = list(combined_trans)
+                    for err_item in errors:
+                        if err_item not in combined_errors:
+                            combined_errors.append(err_item)
+                    dedup_trans = tuple(combined_trans)
+                    dedup_errors = tuple(combined_errors)
                     confirmed = (
                         len(dedup_errors) == 0
                         and len(dedup_trans) == 0
@@ -3223,7 +3317,9 @@ class SMUInstrumentBackend(ABC):
                         self._session_unconfirmed_shutdown = None
                         self._no_reset_unexpected_output = False
                         self._external_io_seen = False
-                        self._reset_operation_shutdown_history()
+                    elif disconnect_verified:
+                        # Preserve transition-fault UNKNOWN_OUTPUT_STATE on latch & session.
+                        self._session_unconfirmed_shutdown = report
                     else:
                         self._session_unconfirmed_shutdown = report
                         self._op_failed_shutdown_attempts.append(
@@ -3257,6 +3353,12 @@ class SMUInstrumentBackend(ABC):
                                 dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
                             ),
                         )
+                    else:
+                        if confirmed or disconnect_verified:
+                            # Retire operation history only after latch persistence succeeds so a
+                            # SafetyLatchError never drops prior transition history.
+                            self._abort_faults_consumed_gen = cur_gen_open
+                            self._reset_operation_shutdown_history()
 
             if sigint_state.received:
                 self._last_shutdown_sigint_state = sigint_state
@@ -3336,13 +3438,23 @@ class SMUInstrumentBackend(ABC):
                         and not self._outputs_may_be_energized
                         and not self._acquisition_active
                     )
+                    already_disconnected_unconfirmed = (
+                        not self._outputs_may_be_energized
+                        and not self._acquisition_active
+                        and not self._unresolved_operation
+                        and self._session_unconfirmed_shutdown is not None
+                        and self.is_disconnect_verified_report(self._session_unconfirmed_shutdown)
+                        and not no_reset_latched
+                    )
                     need_shutdown = (
                         self._outputs_may_be_energized
                         or self._acquisition_active
+                        or self._unresolved_operation
                         or (
                             self._session_unconfirmed_shutdown is not None
                             and self._session_had_stimulus_or_mutation
                             and not no_reset_latched
+                            and not already_disconnected_unconfirmed
                         )
                     )
                     latch_read_exc: Exception | None = None
@@ -3370,6 +3482,29 @@ class SMUInstrumentBackend(ABC):
                                         "shutdown_report",
                                         self._session_unconfirmed_shutdown,
                                     )
+                                except Exception:
+                                    pass
+                    elif already_disconnected_unconfirmed:
+                        exit_latch_state = self.safety_latch.in_memory_state
+                        sd_existing = self._session_unconfirmed_shutdown
+                        exit_shutdown_report = sd_existing
+                        assert sd_existing is not None
+                        detail = "; ".join(sd_existing.errors) or sd_existing.reason
+                        msg_dc = (
+                            "Hardware disconnect was verified, but prior transition faults remain "
+                            "unconfirmed (UNKNOWN_OUTPUT_STATE requires explicit verified "
+                            f"recovery): {detail}"
+                        )
+                        if exc_type is None:
+                            err_sd = ShutdownError(msg_dc, shutdown_report=sd_existing)
+                            exit_to_raise = err_sd
+                            active_exc = err_sd
+                        else:
+                            exit_logs.append((logging.CRITICAL, "%s", (msg_dc,)))
+                            if exc_val is not None:
+                                attach_exception_note(exc_val, msg_dc)
+                                try:
+                                    setattr(exc_val, "shutdown_report", sd_existing)
                                 except Exception:
                                     pass
                     elif not need_shutdown:

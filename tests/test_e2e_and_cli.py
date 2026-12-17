@@ -2968,3 +2968,163 @@ def test_review_6387408395_cli_example_hil_and_golden_evidence(tmp_path, capsys,
                 transport_factory=_bad_auto_abort_4b,
             )
         assert not dest_4b.exists()
+
+
+def test_review_6394737227_golden_evidence_move_fsync_split_and_cli_reporting(
+    tmp_path, monkeypatch, capsys
+):
+    """Verify Finding 4: separate move vs fsync error reporting and CLI preserved-path output."""
+    from pyvar3 import cli as cli_mod
+    from pyvar3.exceptions import TransportError
+    from pyvar3.hil import bringup as bringup_mod
+    from pyvar3.hil.bringup import run_capture_golden
+    from pyvar3.instruments.capabilities import InstrumentFamily
+    from pyvar3.sim.dut_models import ResistorDUT
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+    from pyvar3.sim.transport import MockVisaTransport
+
+    def _fail_at_4_factory_builder():
+        cnt = {"n": 0}
+
+        def _fac(_res, _to):
+            idx = cnt["n"]
+            cnt["n"] += 1
+            emu = FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+            tr = MockVisaTransport(emu)
+            if idx == 3:
+                orig_w = tr.write
+
+                def _boom(cmd: str) -> None:
+                    if cmd.strip() == "XE":
+                        raise TransportError("injected XE failure on scenario 4")
+                    orig_w(cmd)
+
+                tr.write = _boom  # type: ignore[method-assign]
+            return tr
+
+        return _fac
+
+    # 4a: Move succeeds -> _fsync_directory fails -> preserved_raw_runs_dir points to the NEW
+    # failed-runs dir, stage_dir is removed, fsync error attribute + note are recorded.
+    dest_fsync = tmp_path / "gold_fsync_fail"
+    orig_fsync = bringup_mod._fsync_directory
+    fsync_state = {"armed": True}
+
+    def _fail_parent_fsync(path: Path) -> None:
+        if fsync_state["armed"] and Path(path).resolve() == tmp_path.resolve():
+            # Trigger on the parent fsync after staging dir is already created.
+            if any(p.name.startswith("gold_fsync_fail.failed-runs-") for p in tmp_path.iterdir()):
+                raise OSError("injected parent fsync failure")
+        orig_fsync(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bringup_mod, "_fsync_directory", _fail_parent_fsync)
+        with pytest.raises(TransportError, match="injected XE failure") as exc_fsync:
+            run_capture_golden(
+                "MOCK::R44_FSYNC",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=dest_fsync,
+                expected_ohms=1000.0,
+                max_v=0.5,
+                icomp_a=0.01,
+                confirm_sacrificial_load=True,
+                transport_factory=_fail_at_4_factory_builder(),
+            )
+    landed = getattr(exc_fsync.value, "preserved_raw_runs_dir", None)
+    assert isinstance(landed, Path)
+    assert landed.is_dir()
+    assert landed.name.startswith("gold_fsync_fail.failed-runs-")
+    assert landed.parent == tmp_path
+    assert isinstance(getattr(exc_fsync.value, "preserved_raw_runs_fsync_error", None), OSError)
+    assert getattr(exc_fsync.value, "preserved_raw_runs_move_error", None) is None
+    assert not any(p.name.startswith(".gold_fsync_fail.staging-") for p in tmp_path.iterdir())
+    notes_str = " ".join(getattr(exc_fsync.value, "__notes__", ()))
+    assert str(landed) in notes_str
+    assert "fsync" in notes_str.lower()
+
+    # 4b: os.replace fails -> preserved_raw_runs_dir points to staging _raw_runs dir and stage_dir
+    # is NOT deleted.
+    dest_mv = tmp_path / "gold_mv_fail"
+    orig_replace = bringup_mod.os.replace
+
+    def _fail_failed_runs_replace(src, dst):
+        if "failed-runs-" in str(dst):
+            raise OSError("injected cross-device move failure")
+        return orig_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bringup_mod.os, "replace", _fail_failed_runs_replace)
+        with pytest.raises(TransportError, match="injected XE failure") as exc_mv:
+            run_capture_golden(
+                "MOCK::R44_MV",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=dest_mv,
+                expected_ohms=1000.0,
+                max_v=0.5,
+                icomp_a=0.01,
+                confirm_sacrificial_load=True,
+                transport_factory=_fail_at_4_factory_builder(),
+            )
+    staged_kept = getattr(exc_mv.value, "preserved_raw_runs_dir", None)
+    assert isinstance(staged_kept, Path)
+    assert staged_kept.is_dir()
+    assert staged_kept.name == "_raw_runs"
+    assert any(staged_kept.iterdir())
+    assert isinstance(getattr(exc_mv.value, "preserved_raw_runs_move_error", None), OSError)
+
+    # 4c: CLI `capture-golden` reports actual landed path on both ordinary & fsync-failure rescue.
+    for fail_fsync_cli in (False, True):
+        tag = "cli_fsync" if fail_fsync_cli else "cli_ok"
+        cli_dest = tmp_path / tag
+        fac_fn = _fail_at_4_factory_builder()
+
+        def _cli_wrap_capture(*args, _fac=fac_fn, _fail_fs=fail_fsync_cli, **kwargs):
+            with monkeypatch.context() as inner_mp:
+                if _fail_fs:
+
+                    def _fsync_fail_cli(path: Path) -> None:
+                        if any(
+                            p.name.startswith(f"{tag}.failed-runs-") for p in tmp_path.iterdir()
+                        ):
+                            raise OSError("cli parent fsync failure")
+                        orig_fsync(path)
+
+                    inner_mp.setattr(bringup_mod, "_fsync_directory", _fsync_fail_cli)
+                return bringup_mod.run_capture_golden(*args, transport_factory=_fac, **kwargs)
+
+        capsys.readouterr()
+        with monkeypatch.context() as mp_cli:
+            mp_cli.setattr(cli_mod, "run_capture_golden", _cli_wrap_capture)
+            rc = cli_mod.main(
+                [
+                    "capture-golden",
+                    "--resource",
+                    f"MOCK::R44_{tag}",
+                    "--backend",
+                    "e5270b",
+                    "--force-slot",
+                    "4",
+                    "--sense-slot",
+                    "5",
+                    "--out-dir",
+                    str(cli_dest),
+                    "--confirm-sacrificial-load",
+                ]
+            )
+        assert rc == 2
+        captured = capsys.readouterr()
+        preserved_hits = [
+            p for p in tmp_path.iterdir() if p.name.startswith(f"{tag}.failed-runs-")
+        ]
+        assert len(preserved_hits) == 1
+        assert str(preserved_hits[0]) in captured.err
+        assert "Preserved raw RunStore evidence at:" in captured.err
+        if fail_fsync_cli:
+            assert "fsync failed" in captured.err

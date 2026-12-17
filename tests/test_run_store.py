@@ -3522,3 +3522,194 @@ def test_review_6387408395_legacy_export_restores_point_validity_from_raw(tmp_pa
     export_derivative_csv(store.run_dir, out_all, include_invalid=True)
     all_df, _ = read_derivative_csv(out_all)
     assert list(all_df["point_index"]) == [0, 1, 2]
+
+
+def test_review_6394737227_mixed_legacy_archive_valid_only_export(tmp_path):
+    """Verify Finding 3: mixed legacy + raw-rebuilt archives restore per-chunk validity."""
+    import hashlib
+    from dataclasses import replace
+
+    from pyvar3.engine.sweep_engine import build_chunk_dataframe
+    from pyvar3.storage.exporters import read_derivative_csv
+    from pyvar3.storage.run_store import RecoveryReport, reconstruct_legacy_point_validity
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    plan_2c = ExperimentPlan(
+        name="r44_mixed_legacy",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Sense", values_v=(0.0, 0.1), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan_2c, inv)
+    schema = compiled.execution_config.expected_schema
+
+    # Chunk 0: point 1 has wrong source voltage (0.15 V vs 0.10 V -> is_point_valid=False) while
+    # valid_* columns are all True. Chunk 1: all 3 points valid.
+    raw0 = (
+        "000DI+0.000000E+00,000EV+0.000000E+00,  WDv+0.000000E+00,"
+        "000DI+1.000000E-04,000EV+0.000000E+00,  WDv+1.500000E-01,"
+        "000DI+2.000000E-04,000EV+0.000000E+00,  EDv+2.000000E-01"
+    )
+    raw1 = (
+        "000DI+0.000000E+00,000EV+1.000000E-01,  WDv+0.000000E+00,"
+        "000DI+1.000000E-04,000EV+1.000000E-01,  WDv+1.000000E-01,"
+        "000DI+2.000000E-04,000EV+1.000000E-01,  EDv+2.000000E-01"
+    )
+    parsed0 = parse_sweep_response(raw0, schema, raw_bytes=raw0.encode("ascii"))
+    parsed1 = parse_sweep_response(raw1, schema, raw_bytes=raw1.encode("ascii"))
+    df0 = build_chunk_dataframe(
+        0, compiled.curves[0], compiled, parsed0, monotonic_s=0.1, timestamp_utc="T0"
+    )
+    df1 = build_chunk_dataframe(
+        1, compiled.curves[1], compiled, parsed1, monotonic_s=0.2, timestamp_utc="T1"
+    )
+
+    store = RunStore.create_run(tmp_path / "mixed_legacy_run", compiled, emu.inventory, plan_2c)
+    store.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={"Sense": 0.0},
+            constant_biases={},
+            parsed=parsed0,
+            dataframe=df0,
+            started_utc="T0",
+            completed_utc="T0",
+            monotonic_s=0.1,
+        )
+    )
+    store.commit_chunk(
+        SweepChunk(
+            chunk_id=1,
+            outer_coords={"Sense": 0.1},
+            constant_biases={},
+            parsed=parsed1,
+            dataframe=df1,
+            started_utc="T1",
+            completed_utc="T1",
+            monotonic_s=0.2,
+        )
+    )
+    store.finalize(
+        "ABORTED",
+        shutdown_report=ShutdownReport(
+            confirmed_safe=True,
+            reason="abort",
+            steps_executed=("PRE_ZERO", "IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+            lop_response="LOP00,00,00,00,00,00,00,00",
+            wz_response="0",
+            err_response="0,0,0,0",
+            disconnect_verified=True,
+        ),
+    )
+
+    # Convert data.csv to legacy format (no `is_point_valid` column), update chunk 0's csv_sha256,
+    # and corrupt chunk 1's CSV bytes so RunStore.recover mixes chunk 0 (verified legacy CSV) and
+    # chunk 1 (rebuilt from verified raw with `is_point_valid`).
+    data_csv = store.run_dir / "data.csv"
+    rows_in = list(csv.reader(io.StringIO(data_csv.read_text(encoding="utf-8"))))
+    drop_idx = rows_in[0].index("is_point_valid")
+    hdr_legacy = [v for i, v in enumerate(rows_in[0]) if i != drop_idx]
+    c0_rows = [[v for i, v in enumerate(r) if i != drop_idx] for r in rows_in[1:4]]
+    c1_rows = [[v for i, v in enumerate(r) if i != drop_idx] for r in rows_in[4:7]]
+
+    def _csv_bytes(rows: list[list[str]]) -> bytes:
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerows(rows)
+        return buf.getvalue().encode("utf-8")
+
+    hdr_b = _csv_bytes([hdr_legacy])
+    c0_b = _csv_bytes(c0_rows)
+    corrupt_c1_rows = [list(r) for r in c1_rows]
+    corrupt_c1_rows[0][0] = "99"  # Force chunk 1 CSV mismatch -> raw fallback
+    c1_b = _csv_bytes(corrupt_c1_rows)
+    data_csv.write_bytes(hdr_b + c0_b + c1_b)
+
+    chunks_jsonl = store.run_dir / "chunks.jsonl"
+    raw_lines = chunks_jsonl.read_text(encoding="utf-8").splitlines()
+    recs = [json.loads(line) for line in raw_lines if line]
+    recs[0]["csv_sha256"] = hashlib.sha256(hdr_b + c0_b).hexdigest()
+    chunks_jsonl.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8"
+    )
+
+    # Case A: Chunk 0 verified legacy CSV + verified raw; Chunk 1 raw-rebuilt with is_point_valid.
+    rec_mixed = RunStore.recover(store.run_dir)
+    assert len(rec_mixed.dataframe) == 6
+    assert "is_point_valid" in rec_mixed.dataframe.columns
+    assert not rec_mixed.dataframe["is_point_valid"].isna().any()
+
+    out_a = tmp_path / "mixed_a_valid.csv"
+    export_derivative_csv(store.run_dir, out_a, include_invalid=False)
+    df_a, _ = read_derivative_csv(out_a)
+    pairs_a = list(zip(df_a["chunk_id"].tolist(), df_a["point_index"].tolist()))
+    assert pairs_a == [(0, 0), (0, 2), (1, 0), (1, 1), (1, 2)]
+
+    # Case B: Simulate an unbackfilled mixed RecoveryReport where chunk 0 has NaN in
+    # `is_point_valid` (both with verified raw available AND with raw removed).
+    mixed_nan_df = rec_mixed.dataframe.copy()
+    mixed_nan_df["is_point_valid"] = mixed_nan_df["is_point_valid"].astype(object)
+    mixed_nan_df.loc[mixed_nan_df["chunk_id"] == 0, "is_point_valid"] = float("nan")
+    mixed_nan_df.loc[
+        (mixed_nan_df["chunk_id"] == 1) & (mixed_nan_df["point_index"] == 1),
+        "is_point_valid",
+    ] = False
+    rep_with_raw = replace(
+        rec_mixed,
+        dataframe=mixed_nan_df,
+        legacy_chunks_without_point_valid=frozenset({0}),
+    )
+    series_with_raw = reconstruct_legacy_point_validity(rep_with_raw)
+    assert series_with_raw is not None
+    assert series_with_raw.tolist() == [True, False, True, True, False, True]
+
+    # Now remove chunk 0's raw file so RunStore.recover creates genuine NaN for chunk 0 while
+    # chunk 1 rebuilds `is_point_valid` from raw; valid-only export must NOT drop chunk 0's rows.
+    raw0_path = store.run_dir / recs[0]["raw_file"]
+    raw0_bytes = raw0_path.read_bytes()
+    raw0_path.unlink()
+    rec_missing_raw = RunStore.recover(store.run_dir)
+    assert 0 in rec_missing_raw.legacy_chunks_without_point_valid
+    assert rec_missing_raw.dataframe.loc[
+        rec_missing_raw.dataframe["chunk_id"] == 0, "is_point_valid"
+    ].isna().all()
+    out_b = tmp_path / "mixed_b_valid.csv"
+    export_derivative_csv(store.run_dir, out_b, include_invalid=False)
+    df_b, _ = read_derivative_csv(out_b)
+    pairs_b = list(zip(df_b["chunk_id"].tolist(), df_b["point_index"].tolist()))
+    assert pairs_b == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+
+    # Case C: Modern chunk (not in legacy_chunks_without_point_valid) with missing raw and NaN in
+    # `is_point_valid` drops the corrupt NaN rows instead of treating them as valid.
+    raw0_path.write_bytes(raw0_bytes)
+    modern_nan_rep = RecoveryReport(
+        run_dir=store.run_dir,
+        manifest=rec_mixed.manifest,
+        status=rec_mixed.status,
+        committed_chunks=tuple(r for r in rec_mixed.committed_chunks if r["chunk_id"] == 1),
+        dataframe=mixed_nan_df,
+        integrity_errors=(),
+        status_valid=True,
+        manifest_valid=True,
+        shutdown_verified=True,
+        legacy_chunks_without_point_valid=frozenset(),
+    )
+    series_modern_nan = reconstruct_legacy_point_validity(modern_nan_rep)
+    assert series_modern_nan is not None
+    assert series_modern_nan.tolist() == [False, False, False, True, False, True]

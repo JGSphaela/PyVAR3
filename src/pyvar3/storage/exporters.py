@@ -59,12 +59,13 @@ def export_derivative_csv(
     if not include_invalid and not df.empty:
         valid_cols = [c for c in df.columns if c.startswith("valid_")]
         has_pt_valid = "is_point_valid" in df.columns
-        legacy_pt_valid = None if has_pt_valid else reconstruct_legacy_point_validity(report)
+        needs_reconstruct = (not has_pt_valid) or bool(df["is_point_valid"].isna().any())
+        legacy_pt_valid = reconstruct_legacy_point_validity(report) if needs_reconstruct else None
         if has_pt_valid or legacy_pt_valid is not None or valid_cols:
-            if has_pt_valid:
-                mask = df["is_point_valid"].fillna(False).astype(bool)
-            elif legacy_pt_valid is not None:
+            if legacy_pt_valid is not None:
                 mask = legacy_pt_valid
+            elif has_pt_valid:
+                mask = df["is_point_valid"].fillna(False).astype(bool)
             else:
                 mask = pd.Series(True, index=df.index, dtype=bool)
             if valid_cols:

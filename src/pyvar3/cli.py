@@ -155,6 +155,26 @@ def _format_unconfirmed_shutdown_warning(exc: BaseException) -> str | None:
     return None
 
 
+def _format_preserved_evidence_notice(exc: BaseException) -> str | None:
+    """Return human-facing notice when failed golden capture preserved raw RunStore evidence."""
+    preserved = getattr(exc, "preserved_raw_runs_dir", None)
+    if preserved is None:
+        return None
+    move_err = getattr(exc, "preserved_raw_runs_move_error", None)
+    fsync_err = getattr(exc, "preserved_raw_runs_fsync_error", None)
+    if move_err is not None:
+        return (
+            f"Preserved raw RunStore evidence in staging dir: {preserved} "
+            f"(warning: failed to move out of staging dir: {move_err})"
+        )
+    if fsync_err is not None:
+        return (
+            f"Preserved raw RunStore evidence at: {preserved} "
+            f"(warning: parent directory fsync failed — durability unconfirmed: {fsync_err})"
+        )
+    return f"Preserved raw RunStore evidence at: {preserved}"
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     plan = _load_plan(args.plan)
     inv = _load_inventory(args.inventory, "e5270b") if args.inventory else None
@@ -404,7 +424,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         warn = _format_commit_durability_warning(exc)
         if warn is not None:
             print(warn, file=sys.stderr)
+        preserved_notice = _format_preserved_evidence_notice(exc)
+        if preserved_notice is not None:
+            print(preserved_notice, file=sys.stderr)
         return 2
+    except KeyboardInterrupt as exc:
+        print(f"Interrupted: {exc}", file=sys.stderr)
+        off_warn = _format_unconfirmed_shutdown_warning(exc)
+        if off_warn is not None:
+            print(off_warn, file=sys.stderr)
+        warn = _format_commit_durability_warning(exc)
+        if warn is not None:
+            print(warn, file=sys.stderr)
+        preserved_notice = _format_preserved_evidence_notice(exc)
+        if preserved_notice is not None:
+            print(preserved_notice, file=sys.stderr)
+        return 2 if off_warn is not None else 130
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
         off_warn = _format_unconfirmed_shutdown_warning(exc)
@@ -413,6 +448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         warn = _format_commit_durability_warning(exc)
         if warn is not None:
             print(warn, file=sys.stderr)
+        preserved_notice = _format_preserved_evidence_notice(exc)
+        if preserved_notice is not None:
+            print(preserved_notice, file=sys.stderr)
         return 2 if off_warn is not None else 1
 
 

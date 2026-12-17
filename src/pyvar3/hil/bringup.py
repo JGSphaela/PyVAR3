@@ -1773,31 +1773,52 @@ def run_capture_golden(
                     f"{dest_abs.name}.failed-runs-"
                     f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
                 )
+                moved = False
+                move_err: OSError | None = None
+                fsync_err: OSError | None = None
                 try:
                     os.replace(runs_dir, preserved_dir)
-                    _fsync_directory(dest_abs.parent)
-                except OSError:
+                    moved = True
+                except OSError as exc:
+                    move_err = exc
+
+                if moved:
+                    actual_preserved = preserved_dir
                     try:
-                        setattr(cap_exc, "preserved_raw_runs_dir", runs_dir)
-                    except Exception:
-                        pass
-                    attach_exception_note(
-                        cap_exc,
+                        _fsync_directory(dest_abs.parent)
+                    except OSError as exc:
+                        fsync_err = exc
+                else:
+                    actual_preserved = runs_dir
+
+                try:
+                    setattr(cap_exc, "preserved_raw_runs_dir", actual_preserved)
+                    setattr(cap_exc, "preserved_raw_runs_fsync_error", fsync_err)
+                    setattr(cap_exc, "preserved_raw_runs_move_error", move_err)
+                except Exception:
+                    pass
+
+                if moved and fsync_err is not None:
+                    note_msg = (
                         "Preserved raw RunStore evidence from failed golden capture at: "
-                        f"{runs_dir}",
+                        f"{actual_preserved} (warning: parent directory fsync failed — "
+                        f"durability unconfirmed: {fsync_err})"
+                    )
+                elif moved:
+                    note_msg = (
+                        "Preserved raw RunStore evidence from failed golden capture at: "
+                        f"{actual_preserved}"
                     )
                 else:
-                    try:
-                        setattr(cap_exc, "preserved_raw_runs_dir", preserved_dir)
-                    except Exception:
-                        pass
-                    attach_exception_note(
-                        cap_exc,
-                        "Preserved raw RunStore evidence from failed golden capture at: "
-                        f"{preserved_dir}",
+                    note_msg = (
+                        "Preserved raw RunStore evidence from failed golden capture in "
+                        f"staging dir: {actual_preserved} "
+                        f"(warning: failed to move to {preserved_dir}: {move_err})"
                     )
-                    if stage_dir.exists():
-                        shutil.rmtree(stage_dir, ignore_errors=True)
+                attach_exception_note(cap_exc, note_msg)
+
+                if moved and stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
             elif stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
             raise

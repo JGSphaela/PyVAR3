@@ -120,9 +120,11 @@ def _is_clean_documented_auto_abort(
     parsed: ParsedSweepResult,
     parse_schema: ExpectedSweepSchema,
     auto_aborted: bool,
+    *,
+    auto_abort_capable: bool,
 ) -> bool:
     """Return True iff incomplete sweep reflects clean WM 2 / PCOMP auto-abort (error 227)."""
-    if not auto_aborted:
+    if not auto_aborted or not auto_abort_capable:
         return False
     if parsed.incomplete_reason not in (
         "auto_aborted_sentinel",
@@ -246,6 +248,7 @@ class _ArmedSourceSpec:
     peak_v: float
     icomp_a: float
     pcomp_w: float | None
+    auto_abort: int
     mode: SweepMode
     steps: int
     expected_grid: tuple[float, ...]
@@ -1383,6 +1386,7 @@ class SMUInstrumentBackend(ABC):
             peak_v=max(abs(float(setup.inner_start_v)), abs(float(setup.inner_stop_v))),
             icomp_a=float(setup.inner_icomp_a),
             pcomp_w=None if setup.inner_pcomp_w is None else float(setup.inner_pcomp_w),
+            auto_abort=int(setup.auto_abort),
             mode=setup.inner_mode,
             steps=setup.inner_steps,
             expected_grid=armed_grid,
@@ -2290,9 +2294,15 @@ class SMUInstrumentBackend(ABC):
             self._unresolved_operation = True
             raise
 
+        auto_abort_capable = armed.auto_abort == 2 or armed.pcomp_w is not None
         unexpected_incomplete = (
             not parsed.is_complete
-            and not _is_clean_documented_auto_abort(parsed, parse_schema, auto_aborted)
+            and not _is_clean_documented_auto_abort(
+                parsed,
+                parse_schema,
+                auto_aborted,
+                auto_abort_capable=auto_abort_capable,
+            )
         )
         if post_read_quarantined or readback_anomalies or unexpected_incomplete:
             self._armed_session_generation = None
@@ -2989,10 +2999,15 @@ class SMUInstrumentBackend(ABC):
                                 )
                             )
                         except Exception as latch_exc:
+                            latch_msg = (
+                                str(latch_exc)
+                                if "safety latch persistence" in str(latch_exc).lower()
+                                else f"Safety latch persistence failed: {latch_exc}"
+                            )
                             failed_rep = replace(
                                 report,
                                 confirmed_safe=False,
-                                errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                                errors=tuple(dict.fromkeys((*report.errors, latch_msg))),
                             )
                             self._op_failed_shutdown_attempts.append(
                                 self._failed_attempt_from_report(failed_rep)
@@ -3415,10 +3430,15 @@ class SMUInstrumentBackend(ABC):
                             )
                         )
                     except Exception as latch_exc:
+                        latch_msg = (
+                            str(latch_exc)
+                            if "safety latch persistence" in str(latch_exc).lower()
+                            else f"Safety latch persistence failed: {latch_exc}"
+                        )
                         failed_rep = replace(
                             report,
                             confirmed_safe=False,
-                            errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
+                            errors=tuple(dict.fromkeys((*report.errors, latch_msg))),
                         )
                         self._session_unconfirmed_shutdown = failed_rep
                         self._session_unconfirmed_latch_persisted = False

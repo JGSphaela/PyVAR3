@@ -1067,6 +1067,8 @@ class SweepEngine:
             ) -> tuple[ShutdownReport, Exception | None]:
                 nonlocal shutdown_attempts, teardown_interrupt, teardown_sigint_state
                 shutdown_attempts += 1
+                prev_unconfirmed = self.backend.session_unconfirmed_shutdown
+                prev_latch_rep = getattr(self.backend.safety_latch, "_last_report", None)
                 try:
                     try:
                         with self.backend._deferred_shutdown_scope():
@@ -1087,26 +1089,47 @@ class SweepEngine:
                         (logging.CRITICAL, "Safe shutdown raised unexpectedly: %s", (sd_exc,))
                     )
                     candidate = self.backend.session_unconfirmed_shutdown
-                    if candidate is None:
-                        raw_prev = getattr(self.backend.safety_latch, "_last_report", None)
-                        if (
-                            isinstance(raw_prev, ShutdownReport)
-                            and raw_prev is not prev_shutdown_report
-                        ):
-                            candidate = raw_prev
-                    prev_steps = candidate.steps_executed if candidate is not None else ()
-                    prev_lop = candidate.lop_response if candidate is not None else None
-                    prev_wz = candidate.wz_response if candidate is not None else None
-                    prev_err = candidate.err_response if candidate is not None else None
-                    prev_errors = candidate.errors if candidate is not None else ()
-                    prev_trans = candidate.transition_errors if candidate is not None else ()
-                    prev_attempts = candidate.failed_attempts if candidate is not None else ()
+                    if candidate is not None and candidate is not prev_unconfirmed:
+                        if not candidate.confirmed_safe:
+                            return candidate, sd_exc
+                        persist_msg = f"Safety latch persistence failed: {sd_exc}"
+                        return (
+                            replace(
+                                candidate,
+                                confirmed_safe=False,
+                                errors=tuple(dict.fromkeys((*candidate.errors, persist_msg))),
+                            ),
+                            sd_exc,
+                        )
+                    raw_prev = getattr(self.backend.safety_latch, "_last_report", None)
+                    if (
+                        isinstance(raw_prev, ShutdownReport)
+                        and raw_prev is not prev_shutdown_report
+                        and raw_prev is not prev_latch_rep
+                    ):
+                        fail_msg = f"Safe shutdown failed: {sd_exc}"
+                        return (
+                            replace(
+                                raw_prev,
+                                confirmed_safe=False,
+                                errors=tuple(dict.fromkeys((*raw_prev.errors, fail_msg))),
+                            ),
+                            sd_exc,
+                        )
+                    seed_cand = candidate if candidate is not None else None
+                    prev_steps = seed_cand.steps_executed if seed_cand is not None else ()
+                    prev_lop = seed_cand.lop_response if seed_cand is not None else None
+                    prev_wz = seed_cand.wz_response if seed_cand is not None else None
+                    prev_err = seed_cand.err_response if seed_cand is not None else None
+                    prev_errors = seed_cand.errors if seed_cand is not None else ()
+                    prev_trans = seed_cand.transition_errors if seed_cand is not None else ()
+                    prev_attempts = seed_cand.failed_attempts if seed_cand is not None else ()
                     prev_dcl = (
-                        candidate.abort_escalated_to_device_clear
-                        if candidate is not None
+                        seed_cand.abort_escalated_to_device_clear
+                        if seed_cand is not None
                         else False
                     )
-                    prev_lat = candidate.abort_latency_s if candidate is not None else None
+                    prev_lat = seed_cand.abort_latency_s if seed_cand is not None else None
                     all_errs = tuple(
                         dict.fromkeys((*prev_errors, f"Safe shutdown failed: {sd_exc}"))
                     )
@@ -1121,6 +1144,7 @@ class SweepEngine:
                             errors=all_errs,
                             abort_escalated_to_device_clear=prev_dcl,
                             abort_latency_s=prev_lat,
+                            disconnect_verified=False,
                             transition_errors=prev_trans,
                             failed_attempts=prev_attempts,
                         ),
@@ -1138,6 +1162,13 @@ class SweepEngine:
                     self.backend._session_unconfirmed_latch_persisted = False
                 else:
                     self.backend._session_unconfirmed_latch_persisted = True
+
+            def _is_disconnect_persisted(rep: ShutdownReport | None) -> bool:
+                return (
+                    rep is not None
+                    and self.backend.is_disconnect_verified_report(rep)
+                    and getattr(self.backend, "_session_unconfirmed_latch_persisted", True)
+                )
 
             run_transition_errors: list[str] = []
             run_saw_pre_zero_failed = False
@@ -1243,7 +1274,11 @@ class SweepEngine:
                     _append_failed_attempt(this_att)
                     if prior_attempts != report.failed_attempts:
                         report = replace(report, failed_attempts=prior_attempts)
-                        _persist_unconfirmed_report(report)
+                        if last_exc is None:
+                            _persist_unconfirmed_report(report)
+                        else:
+                            self.backend._session_unconfirmed_shutdown = report
+                            self.backend._session_unconfirmed_latch_persisted = False
                     if disconnect_ok and getattr(
                         self.backend, "_session_unconfirmed_latch_persisted", True
                     ):
@@ -1298,7 +1333,11 @@ class SweepEngine:
                             errors=merged_errs,
                             failed_attempts=prior_attempts,
                         )
-                        _persist_unconfirmed_report(report)
+                        if last_exc is None:
+                            _persist_unconfirmed_report(report)
+                        else:
+                            self.backend._session_unconfirmed_shutdown = report
+                            self.backend._session_unconfirmed_latch_persisted = False
                 return report
 
             def _persist_checkpoint(
@@ -1492,9 +1531,7 @@ class SweepEngine:
                                             if self.backend.outputs_may_be_energized or (
                                                 shutdown_report is not None
                                                 and not shutdown_report.confirmed_safe
-                                                and not self.backend.is_disconnect_verified_report(
-                                                    shutdown_report
-                                                )
+                                                and not _is_disconnect_persisted(shutdown_report)
                                             ):
                                                 shutdown_report = _ensure_verified_shutdown(
                                                     "abort",
@@ -1581,9 +1618,7 @@ class SweepEngine:
                                         or (
                                             shutdown_report is not None
                                             and not shutdown_report.confirmed_safe
-                                            and not self.backend.is_disconnect_verified_report(
-                                                shutdown_report
-                                            )
+                                            and not _is_disconnect_persisted(shutdown_report)
                                         )
                                     ):
                                         shutdown_report = _ensure_verified_shutdown(
@@ -1885,7 +1920,7 @@ class SweepEngine:
                         and self.backend.session_unconfirmed_shutdown is not None
                         and self.backend.session.is_open
                     ):
-                        if self.backend.is_disconnect_verified_report(
+                        if _is_disconnect_persisted(
                             self.backend.session_unconfirmed_shutdown
                         ):
                             shutdown_report = self.backend.session_unconfirmed_shutdown
@@ -1933,6 +1968,7 @@ class SweepEngine:
                                     (latch_read_exc,),
                                 )
                             )
+                            prev_unconfirmed_lr = self.backend.session_unconfirmed_shutdown
                             try:
                                 try:
                                     with self.backend._deferred_shutdown_scope():
@@ -1952,14 +1988,32 @@ class SweepEngine:
                                     ):
                                         teardown_sigint_state = sd_sig
                             except Exception as sd_exc:
-                                shutdown_report = ShutdownReport(
-                                    confirmed_safe=False,
-                                    reason="latch_read_error",
-                                    errors=(
-                                        f"Failed reading safety latch: {latch_read_exc}",
-                                        f"Safe shutdown failed: {sd_exc}",
-                                    ),
-                                )
+                                cand_lr = self.backend.session_unconfirmed_shutdown
+                                if cand_lr is not None and cand_lr is not prev_unconfirmed_lr:
+                                    shutdown_report = replace(
+                                        cand_lr,
+                                        confirmed_safe=False,
+                                        reason="latch_read_error",
+                                        errors=tuple(
+                                            dict.fromkeys(
+                                                (
+                                                    f"Failed reading safety latch: "
+                                                    f"{latch_read_exc}",
+                                                    *cand_lr.errors,
+                                                )
+                                            )
+                                        ),
+                                    )
+                                else:
+                                    shutdown_report = ShutdownReport(
+                                        confirmed_safe=False,
+                                        reason="latch_read_error",
+                                        errors=(
+                                            f"Failed reading safety latch: {latch_read_exc}",
+                                            f"Safe shutdown failed: {sd_exc}",
+                                        ),
+                                        disconnect_verified=False,
+                                    )
                             else:
                                 shutdown_report = (
                                     sd_rep
@@ -1978,6 +2032,9 @@ class SweepEngine:
                                             sd_rep.abort_escalated_to_device_clear
                                         ),
                                         abort_latency_s=sd_rep.abort_latency_s,
+                                        disconnect_verified=sd_rep.disconnect_verified,
+                                        transition_errors=sd_rep.transition_errors,
+                                        failed_attempts=sd_rep.failed_attempts,
                                     )
                                 )
                             if primary_exc is None:
@@ -2024,7 +2081,7 @@ class SweepEngine:
                 elif (
                     not shutdown_report.confirmed_safe
                     and not self.backend._no_reset_unexpected_output
-                    and not self.backend.is_disconnect_verified_report(shutdown_report)
+                    and not _is_disconnect_persisted(shutdown_report)
                     and self.backend.session.is_open
                     and shutdown_attempts < _max_shutdown_attempts
                 ):
@@ -2046,7 +2103,7 @@ class SweepEngine:
                         shutdown_report is None
                         or (
                             not shutdown_report.confirmed_safe
-                            and not self.backend.is_disconnect_verified_report(shutdown_report)
+                            and not _is_disconnect_persisted(shutdown_report)
                         )
                     ) and self.backend.session.is_open:
                         shutdown_report = _ensure_verified_shutdown(
@@ -2675,13 +2732,24 @@ class SweepEngine:
                 and self.backend.session_generation == run_session_gen
             )
             with _defer_sigint_during_shutdown() as final_sigint:
+                unconfirmed_sess = self.backend.session_unconfirmed_shutdown
+                already_disc_persisted = (
+                    not self.backend.outputs_may_be_energized
+                    and not self.backend._acquisition_active
+                    and not self.backend._unresolved_operation
+                    and unconfirmed_sess is not None
+                    and getattr(self.backend, "_session_unconfirmed_latch_persisted", True)
+                    and self.backend.is_disconnect_verified_report(unconfirmed_sess)
+                )
                 if same_session and (
                     self.backend.outputs_may_be_energized
                     or self.backend._acquisition_active
+                    or self.backend._unresolved_operation
                     or (
                         self.backend.session_had_stimulus_or_mutation
-                        and self.backend.session_unconfirmed_shutdown is not None
+                        and unconfirmed_sess is not None
                         and not self.backend._no_reset_unexpected_output
+                        and not already_disc_persisted
                     )
                 ):
                     try:

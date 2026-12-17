@@ -16492,3 +16492,319 @@ def test_review_6396245944_parser_rejection_quarantine_and_unpersisted_unknown_r
             assert "PRE_ZERO_FAILED" in ctx_rep.steps_executed
             assert any("PRE_ZERO" in e or "zeroing" in e for e in ctx_rep.transition_errors)
             assert latch_f2.state == SafetyState.UNKNOWN_OUTPUT_STATE
+
+
+def test_review_6397914376_wm_pcomp_auto_abort_gating_and_engine_latch_failure(tmp_path):
+    """Verify Review #6397914376 Findings 1 and 2 across SDK and SweepEngine boundaries."""
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.base import BiasCommandSpec
+
+    # Finding 1: Same clean ERR? 227 + valid prefix + sentinel readback must only stay
+    # non-quarantined when the armed sweep could generate it (WM 2 or power_compliance_w set).
+    clean_227_wire = (
+        b"000DI+0.000000E+00,000EV+0.000000E+00,  WDv+0.000000E+00,"
+        b"192DI+199.9999E+99,000EV+0.000000E+00,  EDv+1.000000E-01\r\n"
+    )
+    for case_id, auto_abort, pcomp_w, expect_quarantine in (
+        ("wm2_only", True, None, False),
+        ("wm1_with_pcomp", False, 0.005, False),
+        ("wm1_no_pcomp", False, None, True),
+    ):
+        plan_f1 = ExperimentPlan(
+            name=f"r46_f1_{case_id}",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=0.2,
+                steps=3,
+                current_compliance_a=0.01,
+                power_compliance_w=pcomp_w,
+            ),
+            constant_biases=(
+                ConstantBias(role="Sense", voltage_v=0.0, current_compliance_a=0.01),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+            ),
+            acquisition=AcquisitionSettings(
+                output_format=21,
+                auto_abort_on_compliance=auto_abort,
+            ),
+        )
+        emu_f1 = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=100.0),
+        )
+        tr_f1 = MockVisaTransport(emu_f1)
+        b_f1 = E5270BBackend(
+            f"MOCK::R46_F1_{case_id}",
+            safety_latch=SafetyLatch(
+                f"MOCK::R46_F1_{case_id}", state_dir=tmp_path / f"l_r46_f1_{case_id}"
+            ),
+            transport_factory=lambda _r, _t, _tr=tr_f1: _tr,
+        )
+        b_f1.connect()
+        try:
+            inv_f1 = b_f1.discover_inventory()
+            cfg_f1 = PlanCompiler.compile(plan_f1, inv_f1).execution_config
+            b_f1.initialize_session()
+            b_f1.configure_sweep(cfg_f1)
+            assert b_f1._armed_source_spec is not None
+            assert b_f1._armed_source_spec.auto_abort == (2 if auto_abort else 1)
+
+            orig_stb = tr_f1.read_stb
+            orig_q = tr_f1.query
+            orig_rr = tr_f1.read_raw
+            post_ready = {"active": False}
+
+            def _stb_f1(_orig=orig_stb, _pr=post_ready) -> int:
+                val = _orig()
+                if val & 16:
+                    _pr["active"] = True
+                return val
+
+            def _q_f1(cmd: str, _orig=orig_q, _pr=post_ready) -> str:
+                u = cmd.strip().upper()
+                if _pr["active"]:
+                    if u == "NUB?":
+                        return "6\r\n"
+                    if u.startswith("ERR?"):
+                        return "227,0,0,0\r\n"
+                return _orig(cmd)
+
+            def _rr_f1(_orig=orig_rr, _wb=clean_227_wire) -> bytes:
+                _ = _orig()
+                return _wb
+
+            tr_f1.read_stb = _stb_f1  # type: ignore[method-assign]
+            tr_f1.query = _q_f1  # type: ignore[method-assign]
+            tr_f1.read_raw = _rr_f1  # type: ignore[method-assign]
+
+            out_f1 = b_f1.execute_inner_sweep(cfg_f1.expected_schema)
+            assert out_f1.auto_aborted_by_instrument is True
+            assert out_f1.parsed.is_complete is False
+            assert b_f1._armed_session_generation is None
+            assert b_f1._armed_source_spec is None
+
+            post_ready["active"] = False
+            tr_f1.read_stb = orig_stb  # type: ignore[method-assign]
+            tr_f1.query = orig_q  # type: ignore[method-assign]
+            tr_f1.read_raw = orig_rr  # type: ignore[method-assign]
+
+            if expect_quarantine:
+                assert b_f1._unresolved_operation is True
+                assert b_f1._initialized_session_generation is None
+                snap_f1 = len(tr_f1.history)
+                with pytest.raises(InstrumentError, match="unresolved"):
+                    b_f1.execute_inner_sweep(cfg_f1.expected_schema)
+                with pytest.raises(InstrumentError, match="unresolved"):
+                    b_f1.set_constant_biases(
+                        [
+                            BiasCommandSpec(
+                                slot=5,
+                                voltage_v=0.0,
+                                current_compliance_a=0.01,
+                                source_range_code=0,
+                            )
+                        ]
+                    )
+                with pytest.raises(InstrumentError, match="unresolved"):
+                    b_f1.configure_sweep(cfg_f1)
+                with pytest.raises(InstrumentError, match="unresolved"):
+                    b_f1.probe_readonly_status()
+                assert len(tr_f1.history) == snap_f1
+            else:
+                assert b_f1._unresolved_operation is False
+                assert b_f1._initialized_session_generation == b_f1.session.session_generation
+                assert str(b_f1.probe_readonly_status()["lop"]).startswith("LOP")
+                snap_disarm = len(tr_f1.history)
+                with pytest.raises(InstrumentError, match="armed sweep configuration"):
+                    b_f1.execute_inner_sweep(cfg_f1.expected_schema)
+                assert len(tr_f1.history) == snap_disarm
+                b_f1.configure_sweep(cfg_f1)
+                b_f1.set_constant_biases(
+                    [
+                        BiasCommandSpec(
+                            slot=5,
+                            voltage_v=0.0,
+                            current_compliance_a=0.01,
+                            source_range_code=0,
+                        )
+                    ]
+                )
+
+            assert b_f1.verified_safe_shutdown(f"r46_f1_{case_id}").confirmed_safe is True
+            assert b_f1._unresolved_operation is False
+        finally:
+            b_f1.close()
+
+    # Finding 2: SweepEngine preserves single real shutdown attempt (no duplicate synthetic
+    # entry and no lost disconnect_verified) across transient and persistent latch-write errors.
+    plan_f2 = ExperimentPlan(
+        name="r46_engine_latch_fail",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.2,
+            steps=3,
+            current_compliance_a=0.01,
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Sense", values_v=(0.5,), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # 2A: PRE_ZERO_FAILED + verified disconnect + one-shot SafetyLatchError -> Retry 2 persists
+    # UNKNOWN_OUTPUT_STATE with len(failed_attempts) == 1 (exact deduplication).
+    emu_2a = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    ctrl_2a = {"xe_seen": False, "fail_dv0": True}
+
+    def _tr_2a(_r, _t) -> MockVisaTransport:
+        tr = MockVisaTransport(emu_2a)
+        orig_w = tr.write
+
+        def _w(cmd: str) -> None:
+            u = cmd.strip().upper()
+            if u == "XE":
+                ctrl_2a["xe_seen"] = True
+            elif ctrl_2a["xe_seen"] and ctrl_2a["fail_dv0"] and u.startswith("DV 5,0,0"):
+                ctrl_2a["fail_dv0"] = False
+                raise TransportError("PRE_ZERO failed on slot 5")
+            orig_w(cmd)
+
+        tr.write = _w  # type: ignore[method-assign]
+        return tr
+
+    latch_2a = SafetyLatch("MOCK::R46_2A", state_dir=tmp_path / "l_r46_2a")
+    orig_rec_2a = latch_2a.record_shutdown
+    rec_calls_2a = {"n": 0}
+
+    def _rec_2a(rep, *, defer_log=None):
+        rec_calls_2a["n"] += 1
+        if rec_calls_2a["n"] == 1:
+            raise SafetyLatchError("Simulated transient latch write error")
+        return orig_rec_2a(rep, defer_log=defer_log)
+
+    latch_2a.record_shutdown = _rec_2a  # type: ignore[method-assign]
+    b_2a = E5270BBackend("MOCK::R46_2A", safety_latch=latch_2a, transport_factory=_tr_2a)
+    with pytest.raises(ShutdownError) as exc_2a:
+        SweepEngine(b_2a).run(plan_f2, tmp_path / "eng_2a_runs")
+
+    sd_2a = exc_2a.value.shutdown_report
+    assert sd_2a is not None
+    assert rec_calls_2a["n"] == 2
+    assert sd_2a.confirmed_safe is False
+    assert sd_2a.disconnect_verified is True
+    assert "PRE_ZERO_FAILED" in sd_2a.steps_executed
+    assert len(sd_2a.transition_errors) >= 1
+    assert len(sd_2a.failed_attempts) == 1
+    assert sd_2a.failed_attempts[0]["disconnect_verified"] is True
+    assert any(
+        "Safety latch persistence failed" in e
+        and "Simulated transient latch write error" in e
+        for e in sd_2a.failed_attempts[0]["errors"]
+    )
+    assert latch_2a.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert exc_2a.value.run_dir is not None
+    rec_store_2a = RunStore.recover(exc_2a.value.run_dir)
+    assert rec_store_2a.status_valid is True
+    assert rec_store_2a.status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert rec_store_2a.status["shutdown_report"]["disconnect_verified"] is True
+    assert len(rec_store_2a.status["shutdown_report"]["failed_attempts"]) == 1
+
+    # 2B: Clean disconnect + one-shot SafetyLatchError -> Retry 2 completes SAFE with 1 attempt.
+    emu_2b = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch_2b = SafetyLatch("MOCK::R46_2B", state_dir=tmp_path / "l_r46_2b")
+    orig_rec_2b = latch_2b.record_shutdown
+    rec_calls_2b = {"n": 0}
+
+    def _rec_2b(rep, *, defer_log=None):
+        rec_calls_2b["n"] += 1
+        if rec_calls_2b["n"] == 1:
+            raise SafetyLatchError("Transient disk blip")
+        return orig_rec_2b(rep, defer_log=defer_log)
+
+    latch_2b.record_shutdown = _rec_2b  # type: ignore[method-assign]
+    b_2b = E5270BBackend(
+        "MOCK::R46_2B",
+        safety_latch=latch_2b,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_2b),
+    )
+    res_2b = SweepEngine(b_2b).run(plan_f2, tmp_path / "eng_2b_runs")
+    assert res_2b.final_state == "COMPLETED"
+    assert rec_calls_2b["n"] == 2
+    assert res_2b.shutdown_report.confirmed_safe is True
+    assert res_2b.shutdown_report.disconnect_verified is True
+    assert len(res_2b.shutdown_report.failed_attempts) == 1
+    assert res_2b.shutdown_report.failed_attempts[0]["disconnect_verified"] is True
+    assert any(
+        "Transient disk blip" in e for e in res_2b.shutdown_report.failed_attempts[0]["errors"]
+    )
+    assert latch_2b.state == SafetyState.SAFE
+    rec_store_2b = RunStore.recover(res_2b.run_dir)
+    assert rec_store_2b.is_clean is True
+    assert rec_store_2b.status_valid is True
+    assert rec_store_2b.shutdown_verified is True
+    assert len(rec_store_2b.status["shutdown_report"]["failed_attempts"]) == 1
+
+    # 2C: Persistent SafetyLatchError on every attempt keeps disconnect_verified=True & 1 prior
+    # attempt on both raised SafetyLatchError.shutdown_report and RunStore status.json.
+    emu_2c = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    latch_2c = SafetyLatch("MOCK::R46_2C", state_dir=tmp_path / "l_r46_2c")
+    rec_calls_2c = {"n": 0}
+
+    def _rec_2c(rep, *, defer_log=None):
+        del rep, defer_log
+        rec_calls_2c["n"] += 1
+        raise SafetyLatchError(f"Persistent disk error #{rec_calls_2c['n']}")
+
+    latch_2c.record_shutdown = _rec_2c  # type: ignore[method-assign]
+    b_2c = E5270BBackend(
+        "MOCK::R46_2C",
+        safety_latch=latch_2c,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_2c),
+    )
+    with pytest.raises(SafetyLatchError, match="Persistent disk error #2") as exc_2c:
+        SweepEngine(b_2c).run(plan_f2, tmp_path / "eng_2c_runs")
+
+    assert rec_calls_2c["n"] == 2
+    sd_2c = getattr(exc_2c.value, "shutdown_report", None)
+    assert sd_2c is not None
+    assert sd_2c.confirmed_safe is False
+    assert sd_2c.disconnect_verified is True
+    assert len(sd_2c.failed_attempts) == 1
+    assert sd_2c.failed_attempts[0]["disconnect_verified"] is True
+    assert any("Persistent disk error #1" in e for e in sd_2c.failed_attempts[0]["errors"])
+    assert any("Persistent disk error #2" in e for e in sd_2c.errors)
+    run_dir_2c = getattr(exc_2c.value, "run_dir", None)
+    assert run_dir_2c is not None
+    rec_store_2c = RunStore.recover(run_dir_2c)
+    assert rec_store_2c.status_valid is True
+    assert rec_store_2c.status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert rec_store_2c.status["shutdown_report"]["disconnect_verified"] is True
+    assert len(rec_store_2c.status["shutdown_report"]["failed_attempts"]) == 1

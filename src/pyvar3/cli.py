@@ -6,12 +6,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Sequence
 
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError, PyVARError
+from pyvar3.exceptions import (
+    MeasurementAbortedError,
+    PyVARError,
+    SafetyLatchError,
+    ShutdownError,
+)
 from pyvar3.experiment.compiler import PlanCompiler
-from pyvar3.experiment.plan import ExperimentPlan
+from pyvar3.experiment.plan import ExperimentPlan, reject_duplicate_json_keys
 from pyvar3.hil.bringup import (
     run_capture_golden,
     run_read_only_probe,
@@ -37,37 +42,15 @@ from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
 
 
-def _reject_duplicate_json_keys(
-    pairs: list[tuple[str, Any]],
-    *,
-    exc_factory: Callable[[str], Exception],
-    source_desc: str,
-) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise exc_factory(f"Duplicate JSON key {k!r} in {source_desc}")
-        out[k] = v
-    return out
-
-
 def _load_plan(path: str) -> ExperimentPlan:
-    raw = json.loads(
-        Path(path).read_text(encoding="utf-8"),
-        object_pairs_hook=lambda pairs: _reject_duplicate_json_keys(
-            pairs,
-            exc_factory=lambda msg: PlanValidationError([msg]),
-            source_desc=f"plan {path}",
-        ),
-    )
-    return ExperimentPlan.from_dict(raw)
+    return ExperimentPlan.from_json_file(path)
 
 
 def _load_inventory(path: str | None, backend_key: str) -> MainframeInventory:
     if path:
         raw = json.loads(
             Path(path).read_text(encoding="utf-8"),
-            object_pairs_hook=lambda pairs: _reject_duplicate_json_keys(
+            object_pairs_hook=lambda pairs: reject_duplicate_json_keys(
                 pairs,
                 exc_factory=ValueError,
                 source_desc=f"inventory {path}",
@@ -136,6 +119,42 @@ def _format_commit_durability_warning(exc: BaseException) -> str | None:
     return None
 
 
+def _format_unconfirmed_shutdown_warning(exc: BaseException) -> str | None:
+    """Return CRITICAL safety disclosure when safe OFF was not confirmed or is unknown."""
+    if isinstance(exc, SafetyLatchError):
+        return (
+            "CRITICAL: Instrument safety latch is in UNKNOWN_OUTPUT_STATE or latched unsafe. "
+            "Physically verify outputs are OFF and run `pyvar3 safe-shutdown` before "
+            "re-energizing."
+        )
+    sd = getattr(exc, "shutdown_report", None)
+    sd_err = getattr(exc, "shutdown_error", None)
+    if sd_err is not None:
+        return (
+            f"CRITICAL: Hardware safe shutdown FAILED ({sd_err}); instrument outputs may "
+            "still be energized (UNKNOWN_OUTPUT_STATE). Physically verify outputs are OFF and "
+            "run `pyvar3 safe-shutdown`."
+        )
+    if sd is not None:
+        if getattr(sd, "confirmed_safe", False) is False:
+            detail = "; ".join(getattr(sd, "errors", ()) or ()) or str(
+                getattr(sd, "reason", "unconfirmed")
+            )
+            return (
+                "CRITICAL: Hardware safe shutdown was NOT confirmed "
+                f"(UNKNOWN_OUTPUT_STATE: {detail}). Physically verify outputs are OFF and run "
+                "`pyvar3 safe-shutdown`."
+            )
+        return None
+    if isinstance(exc, (ShutdownError, MeasurementAbortedError)):
+        return (
+            "CRITICAL: Run ended without a verified safe shutdown report "
+            "(UNKNOWN_OUTPUT_STATE). Physically verify outputs are OFF and run "
+            "`pyvar3 safe-shutdown`."
+        )
+    return None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     plan = _load_plan(args.plan)
     inv = _load_inventory(args.inventory, "e5270b") if args.inventory else None
@@ -170,15 +189,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return 0
         except MeasurementAbortedError as exc:
             print(f"Run aborted: {exc}", file=sys.stderr)
+            dur_warn = _format_commit_durability_warning(exc)
+            if dur_warn is not None:
+                print(dur_warn, file=sys.stderr)
+            off_warn = _format_unconfirmed_shutdown_warning(exc)
+            if off_warn is not None:
+                print(off_warn, file=sys.stderr)
             if args.export_csv and exc.run_dir:
                 export_derivative_csv(exc.run_dir, args.export_csv)
-            return 130
+            return 2 if off_warn is not None else 130
         except KeyboardInterrupt as exc:
             warn = _format_commit_durability_warning(exc)
             if warn is not None:
                 print(warn, file=sys.stderr)
             else:
                 print(f"Run interrupted: {exc}", file=sys.stderr)
+            off_warn = _format_unconfirmed_shutdown_warning(exc)
+            if off_warn is not None:
+                print(off_warn, file=sys.stderr)
+                return 2
             return 130
 
 
@@ -369,13 +398,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(args.func(args))
     except PyVARError as exc:
         print(f"PyVAR3 error: {exc}", file=sys.stderr)
+        off_warn = _format_unconfirmed_shutdown_warning(exc)
+        if off_warn is not None:
+            print(off_warn, file=sys.stderr)
         warn = _format_commit_durability_warning(exc)
         if warn is not None:
             print(warn, file=sys.stderr)
         return 2
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
-        return 1
+        off_warn = _format_unconfirmed_shutdown_warning(exc)
+        if off_warn is not None:
+            print(off_warn, file=sys.stderr)
+        warn = _format_commit_durability_warning(exc)
+        if warn is not None:
+            print(warn, file=sys.stderr)
+        return 2 if off_warn is not None else 1
 
 
 if __name__ == "__main__":

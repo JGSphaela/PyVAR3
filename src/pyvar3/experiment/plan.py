@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Collection, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from pyvar3.exceptions import PlanValidationError
 from pyvar3.instruments.capabilities import (
@@ -662,6 +664,20 @@ class AcquisitionSettings:
         )
 
 
+def reject_duplicate_json_keys(
+    pairs: list[tuple[str, Any]],
+    *,
+    exc_factory: Callable[[str], Exception],
+    source_desc: str,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise exc_factory(f"Duplicate JSON key {k!r} in {source_desc}")
+        out[k] = v
+    return out
+
+
 @dataclass(frozen=True)
 class ExperimentPlan:
     """Versioned, immutable requested experiment specification."""
@@ -690,6 +706,32 @@ class ExperimentPlan:
             "acquisition": self.acquisition.to_dict(),
             "metadata": dict(self.metadata),
         }
+
+    @classmethod
+    def from_json(cls, raw_text: str, *, source_desc: str = "plan JSON") -> ExperimentPlan:
+        """Load and strictly validate an ExperimentPlan from JSON text (rejects duplicate keys)."""
+        raw = json.loads(
+            raw_text,
+            object_pairs_hook=lambda pairs: reject_duplicate_json_keys(
+                pairs,
+                exc_factory=lambda msg: PlanValidationError([msg]),
+                source_desc=source_desc,
+            ),
+        )
+        if not isinstance(raw, dict):
+            raise PlanValidationError(
+                [f"Plan JSON in {source_desc} must be an object, got {type(raw).__name__}"]
+            )
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> ExperimentPlan:
+        """Load and strictly validate an ExperimentPlan from a JSON file path."""
+        plan_path = Path(path)
+        return cls.from_json(
+            plan_path.read_text(encoding="utf-8"),
+            source_desc=f"plan {plan_path}",
+        )
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ExperimentPlan:

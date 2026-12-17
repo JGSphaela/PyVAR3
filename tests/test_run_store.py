@@ -3413,3 +3413,112 @@ def test_review_6371868258_late_abort_framing_and_point_valid_exports(tmp_path):
     exported_df, _meta = read_derivative_csv(export_path)
     assert list(exported_df["point_index"]) == [0]
     assert list(exported_df["is_point_valid"]) == [True]
+
+
+def test_review_6387408395_legacy_export_restores_point_validity_from_raw(tmp_path):
+    """Verify Finding 4c: legacy archives lacking is_point_valid restore it from raw chunks."""
+    import hashlib
+
+    from pyvar3.engine.sweep_engine import build_chunk_dataframe
+    from pyvar3.experiment.plan import ConstantBias
+    from pyvar3.storage.exporters import read_derivative_csv
+
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    ts_plan = ExperimentPlan(
+        name="r43_legacy_pt_valid",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force", start_v=0.0, stop_v=0.2, steps=3, current_compliance_a=0.01
+        ),
+        constant_biases=(ConstantBias(role="Sense", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    compiled = PlanCompiler.compile(ts_plan, default_lab_e5270b_inventory())
+    schema = compiled.execution_config.expected_schema
+    # Point 1 has source voltage 0.15 V instead of 0.1 V (strictly monotonic, yet
+    # source_matches_expected=False -> invalid), while per-channel valid_* flags are all True.
+    raw_wire = (
+        "000DI+0.000000E+00,000EV+0.000000E+00,  WDv+0.000000E+00,"
+        "000DI+1.000000E-04,000EV+0.000000E+00,  WDv+1.500000E-01,"
+        "000DI+2.000000E-04,000EV+0.000000E+00,  EDv+2.000000E-01"
+    )
+    parsed = parse_sweep_response(raw_wire, schema, raw_bytes=raw_wire.encode("ascii"))
+    df = build_chunk_dataframe(
+        0, compiled.curves[0], compiled, parsed, monotonic_s=0.1, timestamp_utc="T"
+    )
+    assert list(df["is_point_valid"]) == [True, False, True]
+    assert list(df["valid_Force_I"]) == [True, True, True]
+
+    store = RunStore.create_run(tmp_path / "legacy_run", compiled, emu.inventory, ts_plan)
+    store.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={},
+            constant_biases={"Sense": 0.0},
+            parsed=parsed,
+            dataframe=df,
+            started_utc="T",
+            completed_utc="T",
+            monotonic_s=0.1,
+        )
+    )
+    store.finalize(
+        "ABORTED",
+        shutdown_report=ShutdownReport(
+            confirmed_safe=True,
+            reason="abort",
+            steps_executed=("PRE_ZERO", "IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+            lop_response="LOP00,00,00,00,00,00,00,00",
+            wz_response="0",
+            err_response="0,0,0,0",
+            disconnect_verified=True,
+        ),
+    )
+
+    # Strip `is_point_valid` from stored data.csv and update its SHA-256 in chunks.jsonl
+    # to simulate a legacy v2 archive written before the `is_point_valid` column existed.
+    data_csv = store.run_dir / "data.csv"
+    rows_in = list(csv.reader(io.StringIO(data_csv.read_text(encoding="utf-8"))))
+    drop_idx = rows_in[0].index("is_point_valid")
+    buf_out = io.StringIO()
+    writer = csv.writer(buf_out, lineterminator="\n")
+    for r in rows_in:
+        writer.writerow([val for idx, val in enumerate(r) if idx != drop_idx])
+    legacy_csv_bytes = buf_out.getvalue().encode("utf-8")
+    data_csv.write_bytes(legacy_csv_bytes)
+    new_csv_sha = hashlib.sha256(legacy_csv_bytes).hexdigest()
+
+    chunks_jsonl = store.run_dir / "chunks.jsonl"
+    rec_json = json.loads(chunks_jsonl.read_text(encoding="utf-8").strip())
+    rec_json["csv_sha256"] = new_csv_sha
+    chunks_jsonl.write_text(
+        json.dumps(rec_json, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    rec_legacy = RunStore.recover(store.run_dir)
+    assert rec_legacy.status_valid is True
+    assert rec_legacy.manifest_valid is True
+    assert rec_legacy.integrity_errors == ("Chunk 0 marked incomplete (source_grid_mismatch)",)
+    assert "is_point_valid" not in rec_legacy.dataframe.columns
+
+    out_filtered = tmp_path / "legacy_filtered.csv"
+    export_derivative_csv(store.run_dir, out_filtered, include_invalid=False)
+    filtered_df, _ = read_derivative_csv(out_filtered)
+    assert "is_point_valid" not in filtered_df.columns
+    assert list(filtered_df["point_index"]) == [0, 2]
+
+    out_all = tmp_path / "legacy_all.csv"
+    export_derivative_csv(store.run_dir, out_all, include_invalid=True)
+    all_df, _ = read_derivative_csv(out_all)
+    assert list(all_df["point_index"]) == [0, 1, 2]

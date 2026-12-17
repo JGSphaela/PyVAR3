@@ -1125,6 +1125,22 @@ class SweepEngine:
 
             run_transition_errors: list[str] = []
             run_saw_pre_zero_failed = False
+            run_failed_attempts: list[dict[str, Any]] = []
+            run_failed_attempt_keys: set[tuple[Any, ...]] = set()
+
+            def _attempt_key(item: dict[str, Any]) -> tuple[Any, ...]:
+                return (
+                    item.get("timestamp_utc"),
+                    item.get("reason"),
+                    tuple(item.get("steps_executed") or ()),
+                    tuple(item.get("errors") or ()),
+                )
+
+            def _append_failed_attempt(item: dict[str, Any]) -> None:
+                key = _attempt_key(item)
+                if key not in run_failed_attempt_keys:
+                    run_failed_attempt_keys.add(key)
+                    run_failed_attempts.append(dict(item))
 
             def _ensure_verified_shutdown(
                 sd_reason: str,
@@ -1137,14 +1153,25 @@ class SweepEngine:
                 attempts_here = 0
                 report: ShutdownReport | None = None
                 last_exc: Exception | None = None
-                for err_item in seed_transition_errors:
+                for err_item in (
+                    *getattr(self.backend, "_op_abort_failures", ()),
+                    *getattr(self.backend, "_op_transition_errors", ()),
+                    *seed_transition_errors,
+                ):
                     if err_item not in run_transition_errors:
                         run_transition_errors.append(err_item)
-                if "PRE_ZERO_FAILED" in seed_steps:
+                if (
+                    "PRE_ZERO_FAILED" in seed_steps
+                    or getattr(self.backend, "_op_saw_pre_zero_failed", False)
+                ):
                     run_saw_pre_zero_failed = True
+                for prev_att in getattr(self.backend, "_op_failed_shutdown_attempts", ()):
+                    _append_failed_attempt(prev_att)
                 while True:
                     attempts_here += 1
                     report, last_exc = _attempt_verified_shutdown(sd_reason)
+                    for prev_att in getattr(report, "failed_attempts", ()):
+                        _append_failed_attempt(prev_att)
                     for err_item in self.backend.extract_transition_faults(report):
                         if err_item not in run_transition_errors:
                             run_transition_errors.append(err_item)
@@ -1152,6 +1179,7 @@ class SweepEngine:
                         run_saw_pre_zero_failed = True
                     disconnect_ok = self.backend.is_disconnect_verified_report(report)
                     if disconnect_ok and report.confirmed_safe:
+                        merged_attempts = tuple(dict(a) for a in run_failed_attempts)
                         if run_transition_errors:
                             merged_trans = tuple(
                                 dict.fromkeys(
@@ -1171,6 +1199,7 @@ class SweepEngine:
                                 steps_executed=merged_steps,
                                 transition_errors=merged_trans,
                                 errors=merged_errs,
+                                failed_attempts=merged_attempts,
                             )
                             self.backend._session_unconfirmed_shutdown = report
                             try:
@@ -1181,12 +1210,36 @@ class SweepEngine:
                                 pass
                             shutdown_report_gen = None
                             return report
+                        if merged_attempts != report.failed_attempts:
+                            report = replace(report, failed_attempts=merged_attempts)
+                            try:
+                                self.backend.safety_latch.record_shutdown(
+                                    report, defer_log=deferred_logs
+                                )
+                            except Exception:
+                                pass
                         shutdown_report_gen = (
                             self.backend.session_generation,
                             self.backend.energization_generation,
                         )
                         return report
                     shutdown_report_gen = None
+                    this_att = self.backend._failed_attempt_from_report(report)
+                    prior_attempts = tuple(
+                        dict(a)
+                        for a in run_failed_attempts
+                        if _attempt_key(a) != _attempt_key(this_att)
+                    )
+                    _append_failed_attempt(this_att)
+                    if prior_attempts != report.failed_attempts:
+                        report = replace(report, failed_attempts=prior_attempts)
+                        self.backend._session_unconfirmed_shutdown = report
+                        try:
+                            self.backend.safety_latch.record_shutdown(
+                                report, defer_log=deferred_logs
+                            )
+                        except Exception:
+                            pass
                     if disconnect_ok:
                         break
                     if (
@@ -1220,10 +1273,15 @@ class SweepEngine:
                     merged_steps = tuple(report.steps_executed)
                     if run_saw_pre_zero_failed and "PRE_ZERO_FAILED" not in merged_steps:
                         merged_steps = (*merged_steps, "PRE_ZERO_FAILED")
+                    self_key = _attempt_key(self.backend._failed_attempt_from_report(report))
+                    prior_attempts = tuple(
+                        dict(a) for a in run_failed_attempts if _attempt_key(a) != self_key
+                    )
                     if (
                         merged_trans != report.transition_errors
                         or merged_errs != report.errors
                         or merged_steps != report.steps_executed
+                        or prior_attempts != report.failed_attempts
                         or report.confirmed_safe
                     ):
                         report = replace(
@@ -1232,6 +1290,7 @@ class SweepEngine:
                             steps_executed=merged_steps,
                             transition_errors=merged_trans,
                             errors=merged_errs,
+                            failed_attempts=prior_attempts,
                         )
                         self.backend._session_unconfirmed_shutdown = report
                         try:

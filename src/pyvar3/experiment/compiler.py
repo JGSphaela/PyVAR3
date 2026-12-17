@@ -947,20 +947,37 @@ class PlanCompiler:
                 except ValueError as exc:
                     safety_errors.append(str(exc))
 
-            if 0 in allowed_v_src:
-                role_zero_rng_by_role[role] = 0
-            else:
-                z_rng = src_rng
+            if icomp_valid:
                 eff_ic = effective_icomp_by_role[role]
-                for cand_rng in sorted(
-                    (c for c in allowed_v_src if c > 0 and c in VOLTAGE_RANGE_FULLSCALE_V),
-                    key=lambda c: VOLTAGE_RANGE_FULLSCALE_V[c],
-                ):
-                    fs = VOLTAGE_RANGE_FULLSCALE_V[cand_rng]
-                    if cap.max_icomp_for_voltage(0.0, output_range_v=fs) >= eff_ic - 1e-15:
-                        z_rng = cand_rng
-                        break
-                role_zero_rng_by_role[role] = z_rng
+                if 0 in allowed_v_src:
+                    if cap.max_icomp_for_voltage(0.0) >= eff_ic - 1e-15:
+                        role_zero_rng_by_role[role] = 0
+                    else:
+                        safety_errors.append(
+                            f"{role}: 0 V AUTO initialization range on {cap.module_type.value} "
+                            f"cannot enforce compliance {eff_ic} A"
+                        )
+                else:
+                    matched_zero_rng: int | None = None
+                    for cand_rng in sorted(
+                        (c for c in allowed_v_src if c > 0 and c in VOLTAGE_RANGE_FULLSCALE_V),
+                        key=lambda c: VOLTAGE_RANGE_FULLSCALE_V[c],
+                    ):
+                        fs = VOLTAGE_RANGE_FULLSCALE_V[cand_rng]
+                        if (
+                            fs <= cap.max_voltage_v + 1e-12
+                            and cap.max_icomp_for_voltage(0.0, output_range_v=fs) >= eff_ic - 1e-15
+                        ):
+                            matched_zero_rng = cand_rng
+                            break
+                    if matched_zero_rng is not None:
+                        role_zero_rng_by_role[role] = matched_zero_rng
+                    else:
+                        safety_errors.append(
+                            f"{role}: allowed source ranges {sorted(allowed_v_src)} on "
+                            f"{cap.module_type.value} include no valid 0 V initialization range "
+                            f"for compliance {eff_ic} A"
+                        )
 
         # 5. Cross-terminal differential stress check across full quantized DAC trajectory + 0 V.
         for pair_key in checked_diff_map:

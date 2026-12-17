@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from pyvar3 import E5270BBackend, ExperimentPlan, RunStore, SweepEngine
@@ -24,8 +23,7 @@ def main() -> None:
     parser.add_argument("--out-dir", default="runs", help="Durable RunStore directory")
     args = parser.parse_args()
 
-    plan_dict = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-    plan = ExperimentPlan.from_dict(plan_dict)
+    plan = ExperimentPlan.from_json_file(args.plan)
 
     backend = E5270BBackend(args.resource)
     engine = SweepEngine(backend)

@@ -2878,12 +2878,18 @@ def test_backend_context_manager_retries_or_surfaces_current_session_unconfirmed
         dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
     )
     faults3 = FaultInjectionConfig(timeout_on_cmd_prefix="*RST", fail_shutdown_cmd_prefix="CL")
-    b3 = E5270BBackend(
-        res3, transport_factory=lambda _r, _t: MockVisaTransport(emu3, faults=faults3)
-    )
+    tr3 = MockVisaTransport(emu3, faults=faults3)
+    orig_write3 = tr3.write
+
+    def _energize_during_rst_write(cmd: str) -> None:
+        if cmd.strip().upper() == "*RST":
+            emu3.handle_write("CN 4,5")
+        orig_write3(cmd)
+
+    tr3.write = _energize_during_rst_write  # type: ignore[method-assign]
+    b3 = E5270BBackend(res3, transport_factory=lambda _r, _t: tr3)
     try:
         with b3:
-            b3.transport.write("CN 4,5")
             with pytest.raises(InstrumentTimeoutError, match=r"\*RST"):
                 b3.initialize_session(reset_instrument=True)
             assert 4 in emu3.enabled_channels and 5 in emu3.enabled_channels
@@ -3415,6 +3421,7 @@ def test_terminal_shutdown_transient_cl_retries_and_persistent_skips_observers(t
     assert cl_calls1["n"] == 2
     assert run_res1.final_state == "COMPLETED"
     assert run_res1.shutdown_report.confirmed_safe is True
+    assert len(run_res1.shutdown_report.failed_attempts) == 1
     assert b1.safety_latch.state == SafetyState.SAFE
     assert obs1 == [
         ("on_chunk", set(), SafetyState.SAFE, "LOP00,00,00,00,00,00,00,00"),
@@ -5064,6 +5071,8 @@ backend_b = E5270BBackend("MOCK::LOG_BLK_RETRY", transport_factory=lambda _r, _t
 try:
     res_b = SweepEngine(backend_b).run(plan_b, out_root / "b")
     assert res_b.final_state == "COMPLETED"
+    assert res_b.shutdown_report.confirmed_safe is True
+    assert len(res_b.shutdown_report.failed_attempts) == 1
     assert lop_calls["n"] == 2
     assert emu_b.enabled_channels == set()
     assert log_started_b.is_set(), "Deferred retry log should flush after shutdown & VISA close"
@@ -15227,7 +15236,8 @@ def test_review_6371868258_safety_lifecycle_and_sdk_invariants(tmp_path):
                 b6.execute_inner_sweep(bad_sch)
         assert tr6.history[hist_b6:] == []
 
-        # Omitted metadata in fmt_mode=0 remains permitted.
+        # Omitted metadata in fmt_mode=0 remains permitted once shutdown is confirmed.
+        assert b6.verified_safe_shutdown("r42_f6_before_mode0").confirmed_safe is True
         b6.initialize_session(fmt=21, fmt_mode=0)
         b6.configure_sweep(cfg6)
         mode0_schema = ExpectedSweepSchema(
@@ -15245,3 +15255,448 @@ def test_review_6371868258_safety_lifecycle_and_sdk_invariants(tmp_path):
         assert b6.verified_safe_shutdown("r42_f6_clean").confirmed_safe is True
     finally:
         b6.close()
+
+
+def test_review_6387408395_unresolved_reinit_inventory_and_retry_history(tmp_path):
+    """Verify Review #6387408395 Findings 1a, 1b, 1c (SDK), 1d, 2a, and 2b end-to-end."""
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.base import BiasCommandSpec
+
+    plan = _resistor_plan()
+    inv = default_lab_e5270b_inventory(verified_via_discovery=True)
+    cfg = PlanCompiler.compile(plan, inv).execution_config
+
+    # 1a-i: Dual AB+DCL failure skips _salvage_partial_buffer completely (zero NUB?/read/BC).
+    emu1a = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    tr1a = MockVisaTransport(emu1a)
+    b1a = E5270BBackend(
+        "MOCK::R43_1A_DUAL",
+        safety_latch=SafetyLatch("MOCK::R43_1A_DUAL", state_dir=tmp_path / "l_1a_dual"),
+        transport_factory=lambda _r, _t: tr1a,
+    )
+    b1a.connect()
+    try:
+        b1a.initialize_session()
+        b1a.configure_sweep(cfg)
+        flags1a = {"fail_ab": True, "fail_dcl": True}
+        orig_w1a = tr1a.write
+        orig_clr1a = tr1a.clear
+        orig_stb1a = tr1a.read_stb
+        tok1a = CancellationToken()
+
+        def _w1a(cmd: str) -> None:
+            if flags1a["fail_ab"] and cmd.strip() == "AB":
+                raise TransportError("AB failed")
+            orig_w1a(cmd)
+
+        def _clr1a() -> None:
+            if flags1a["fail_dcl"]:
+                raise TransportError("DCL failed")
+            orig_clr1a()
+
+        def _stb1a() -> int:
+            if not tok1a.is_active_abort:
+                return 0
+            return orig_stb1a()
+
+        tr1a.write = _w1a  # type: ignore[method-assign]
+        tr1a.clear = _clr1a  # type: ignore[method-assign]
+        tr1a.read_stb = _stb1a  # type: ignore[method-assign]
+        hist_xe1a = len(tr1a.history)
+        out1a = b1a.execute_inner_sweep(
+            cfg.expected_schema,
+            cancel_token=tok1a,
+            on_xe_in_flight=lambda: tok1a.request_active_abort("dual abort fail test"),
+        )
+        assert out1a.aborted_by_user is True
+        assert out1a.sweep_interrupted is False
+        assert out1a.parsed.incomplete_reason == "abort_unconfirmed"
+        assert b1a._unresolved_operation is True
+        after_ops1a = tr1a.history[hist_xe1a:]
+        assert not any(
+            op in ("READ_RAW", "READ_BYTES", "READ") or (op == "QUERY" and c == "NUB?")
+            for op, c in after_ops1a
+        )
+        assert not any(op == "WRITE" and c == "BC" for op, c in after_ops1a)
+
+        # 1c (SDK): While unresolved, ordinary read/probe/transport calls are blocked pre-I/O.
+        snap_hist1a = len(tr1a.history)
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b1a.discover_inventory()
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b1a.probe_readonly_status()
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b1a.transport.read_stb()
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b1a.transport.write("ERR?")
+        assert len(tr1a.history) == snap_hist1a
+
+        flags1a["fail_ab"] = False
+        flags1a["fail_dcl"] = False
+        rep1a = b1a.verified_safe_shutdown("r43_1a_recover")
+        assert rep1a.confirmed_safe is True
+        assert b1a._unresolved_operation is False
+        assert len(rep1a.failed_attempts) == 1
+    finally:
+        b1a.close()
+
+    # 1a-ii: Fatal STB & 128 during AB poll leaves _unresolved_operation=True & skips salvage/BC.
+    emu1a_poll = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        step_delay_sim_s=0.05,
+    )
+    tr1a_poll = MockVisaTransport(emu1a_poll)
+    b1a_poll = E5270BBackend(
+        "MOCK::R43_1A_AB_STB",
+        safety_latch=SafetyLatch("MOCK::R43_1A_AB_STB", state_dir=tmp_path / "l_1a_poll"),
+        transport_factory=lambda _r, _t: tr1a_poll,
+    )
+    b1a_poll.connect()
+    try:
+        b1a_poll.initialize_session()
+        b1a_poll.configure_sweep(cfg)
+        ab_seen = {"ab": False}
+        orig_w_poll = tr1a_poll.write
+        orig_stb_poll = tr1a_poll.read_stb
+        tok_poll = CancellationToken()
+
+        def _w_poll(cmd: str) -> None:
+            if cmd.strip() == "AB":
+                ab_seen["ab"] = True
+            orig_w_poll(cmd)
+
+        def _stb_poll() -> int:
+            if not tok_poll.is_active_abort:
+                return 0
+            val = orig_stb_poll()
+            if ab_seen["ab"]:
+                if val & 16:
+                    ab_seen["ab"] = False
+                    return val | 128
+                return val & ~16
+            return val
+
+        tr1a_poll.write = _w_poll  # type: ignore[method-assign]
+        tr1a_poll.read_stb = _stb_poll  # type: ignore[method-assign]
+        hist_ab_poll = len(tr1a_poll.history)
+        out_poll = b1a_poll.execute_inner_sweep(
+            cfg.expected_schema,
+            cancel_token=tok_poll,
+            on_xe_in_flight=lambda: tok_poll.request_active_abort("ab poll fatal stb"),
+        )
+        assert out_poll.aborted_by_user is True
+        assert out_poll.parsed.incomplete_reason == "hardware_shutdown"
+        assert b1a_poll._last_abort_fatal_stb == 128
+        assert b1a_poll._unresolved_operation is True
+        assert not any(
+            (op == "WRITE" and c == "BC") or (op == "QUERY" and c == "NUB?")
+            for op, c in tr1a_poll.history[hist_ab_poll:]
+        )
+        rep_poll = b1a_poll.verified_safe_shutdown("r43_1a_poll_sd")
+        assert rep_poll.confirmed_safe is False
+        assert rep_poll.disconnect_verified is True
+        assert any("hardware Shutdown bit" in e for e in rep_poll.transition_errors)
+        assert len(rep_poll.failed_attempts) == 1
+    finally:
+        b1a_poll.close()
+
+    # 1a-iii: Fatal STB & 8 and STB & 32 during _salvage_partial_buffer().
+    for salvage_stb, exp_reason in ((8 | 1, "interlock_open"), (32, "post_read_instrument_error")):
+        emu_sal = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            step_delay_sim_s=0.05,
+        )
+        tr_sal = MockVisaTransport(emu_sal)
+        b_sal = E5270BBackend(
+            f"MOCK::R43_SAL_{salvage_stb}",
+            safety_latch=SafetyLatch(
+                f"MOCK::R43_SAL_{salvage_stb}", state_dir=tmp_path / f"l_sal_{salvage_stb}"
+            ),
+            transport_factory=lambda _r, _t, _tr=tr_sal: _tr,
+        )
+        b_sal.connect()
+        try:
+            b_sal.initialize_session()
+            b_sal.configure_sweep(cfg)
+            sal_state = {"ab": False, "inject": False, "err_queried": False}
+            orig_w_sal = tr_sal.write
+            orig_stb_sal = tr_sal.read_stb
+            orig_q_sal = tr_sal.query
+            tok_sal = CancellationToken()
+
+            def _w_sal(cmd: str, _orig=orig_w_sal, _st=sal_state) -> None:
+                if cmd.strip() == "AB":
+                    _st["ab"] = True
+                _orig(cmd)
+
+            def _stb_sal(
+                _orig=orig_stb_sal, _st=sal_state, _bits=salvage_stb, _t=tok_sal
+            ) -> int:
+                if not _t.is_active_abort:
+                    return 0
+                val = _orig()
+                if _st["ab"]:
+                    if val & 16:
+                        _st["ab"] = False
+                        _st["inject"] = True
+                        return 16
+                    return val & ~16
+                if _st["inject"]:
+                    _st["inject"] = False
+                    return _bits
+                return val
+
+            def _q_sal(cmd: str, _orig=orig_q_sal, _bits=salvage_stb, _st=sal_state) -> str:
+                if _bits == 32 and not _st["err_queried"] and cmd.strip().startswith("ERR?"):
+                    _st["err_queried"] = True
+                    return "201,0,0,0\r\n"
+                return _orig(cmd)
+
+            tr_sal.write = _w_sal  # type: ignore[method-assign]
+            tr_sal.read_stb = _stb_sal  # type: ignore[method-assign]
+            tr_sal.query = _q_sal  # type: ignore[method-assign]
+            hist_sal = len(tr_sal.history)
+            out_sal = b_sal.execute_inner_sweep(
+                cfg.expected_schema,
+                cancel_token=tok_sal,
+                on_xe_in_flight=lambda _t=tok_sal: _t.request_active_abort("salvage stb check"),
+            )
+            assert out_sal.parsed.incomplete_reason == exp_reason
+            assert b_sal._unresolved_operation is True
+            assert b_sal._initialized_session_generation is None
+            assert b_sal._armed_session_generation is None
+            assert not any(op == "WRITE" and c == "BC" for op, c in tr_sal.history[hist_sal:])
+            if salvage_stb == 32:
+                assert out_sal.instrument_errors == (201,)
+                assert sal_state["err_queried"] is True
+            assert b_sal.verified_safe_shutdown(f"r43_sal_{salvage_stb}").confirmed_safe is True
+        finally:
+            b_sal.close()
+
+    # 1b: Post-read STB & 32 AND post-read read_stb() exception halt 2-curve sweep + set
+    #     unresolved, and fatal STB & 128 in XE poll keeps _unresolved_operation=True after except.
+    plan_2c = _resistor_plan(outer=True)
+    for mode_1b, exp_reason_1b in (
+        ("stb_32", "post_read_instrument_error"),
+        ("stb_exc", "post_read_error"),
+    ):
+        emu1b = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr1b = MockVisaTransport(emu1b)
+        st1b = {"seen_read": False, "inject_err": False, "xe_count": 0}
+        orig_w1b = tr1b.write
+        orig_rr1b = tr1b.read_raw
+        orig_stb1b = tr1b.read_stb
+        orig_q1b = tr1b.query
+
+        def _w1b(cmd: str, _orig=orig_w1b, _st=st1b) -> None:
+            if cmd.strip() == "XE":
+                _st["xe_count"] += 1
+            _orig(cmd)
+
+        def _rr1b(_orig=orig_rr1b, _st=st1b) -> bytes:
+            _st["seen_read"] = True
+            return _orig()
+
+        def _stb1b(_orig=orig_stb1b, _st=st1b, _m=mode_1b) -> int:
+            val = _orig()
+            if _st["seen_read"]:
+                _st["seen_read"] = False
+                if _m == "stb_exc":
+                    raise TransportError("post-read read_stb failed")
+                _st["inject_err"] = True
+                return val | 32
+            return val
+
+        def _q1b(cmd: str, _orig=orig_q1b, _st=st1b, _m=mode_1b) -> str:
+            if _m == "stb_32" and _st["inject_err"] and cmd.strip().startswith("ERR?"):
+                _st["inject_err"] = False
+                return "201,0,0,0\r\n"
+            return _orig(cmd)
+
+        tr1b.write = _w1b  # type: ignore[method-assign]
+        tr1b.read_raw = _rr1b  # type: ignore[method-assign]
+        tr1b.read_stb = _stb1b  # type: ignore[method-assign]
+        tr1b.query = _q1b  # type: ignore[method-assign]
+        with pytest.raises(MeasurementAbortedError) as exc1b:
+            SweepEngine(
+                E5270BBackend(
+                    f"MOCK::R43_1B_{mode_1b}",
+                    safety_latch=SafetyLatch(
+                        f"MOCK::R43_1B_{mode_1b}", state_dir=tmp_path / f"l_1b_{mode_1b}"
+                    ),
+                    transport_factory=lambda _r, _t, _tr=tr1b: _tr,
+                )
+            ).run(plan_2c, tmp_path / f"run_1b_{mode_1b}")
+        assert st1b["xe_count"] == 1
+        rec1b = RunStore.recover(exc1b.value.run_dir)
+        assert rec1b.committed_chunks[0]["incomplete_reason"] == exp_reason_1b
+
+    # Direct SDK fatal HW fault during XE poll keeps _unresolved_operation=True on except path.
+    emu1b_xe = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr1b_xe = MockVisaTransport(emu1b_xe)
+    b1b_xe = E5270BBackend(
+        "MOCK::R43_1B_XE",
+        safety_latch=SafetyLatch("MOCK::R43_1B_XE", state_dir=tmp_path / "l_1b_xe"),
+        transport_factory=lambda _r, _t: tr1b_xe,
+    )
+    b1b_xe.connect()
+    try:
+        b1b_xe.initialize_session()
+        b1b_xe.configure_sweep(cfg)
+        xe_seen = {"on": False}
+        orig_w_xe = tr1b_xe.write
+        orig_stb_xe = tr1b_xe.read_stb
+
+        def _w_xe(cmd: str) -> None:
+            if cmd.strip() == "XE":
+                xe_seen["on"] = True
+            orig_w_xe(cmd)
+
+        def _stb_xe() -> int:
+            val = orig_stb_xe()
+            if xe_seen["on"]:
+                xe_seen["on"] = False
+                return 128
+            return val
+
+        tr1b_xe.write = _w_xe  # type: ignore[method-assign]
+        tr1b_xe.read_stb = _stb_xe  # type: ignore[method-assign]
+        with pytest.raises(InstrumentError, match="hardware Shutdown bit"):
+            b1b_xe.execute_inner_sweep(cfg.expected_schema)
+        assert b1b_xe._unresolved_operation is True
+        with pytest.raises(InstrumentError, match="unresolved"):
+            b1b_xe.set_constant_biases(
+                [
+                    BiasCommandSpec(
+                        slot=5, voltage_v=0.0, current_compliance_a=0.01, source_range_code=0
+                    )
+                ]
+            )
+        assert any("hardware Shutdown bit" in e for e in b1b_xe._op_abort_failures)
+        rep_xe_sd = b1b_xe.verified_safe_shutdown("r43_1b_xe_sd")
+        assert rep_xe_sd.confirmed_safe is True
+        assert b1b_xe._unresolved_operation is False
+    finally:
+        b1b_xe.close()
+
+    # 1d + RunStore tamper rejection: transition fault in failed_attempts invalidates
+    #     confirmed_safe.
+    emu1d = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    faults1d = FaultInjectionConfig(fail_shutdown_cmd_prefix="CL")
+    b1d = E5270BBackend(
+        "MOCK::R43_1D",
+        safety_latch=SafetyLatch("MOCK::R43_1D", state_dir=tmp_path / "l_1d"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu1d, faults=faults1d),
+    )
+    b1d.connect()
+    try:
+        b1d.initialize_session()
+        b1d.configure_sweep(cfg)
+        rep1d_fail = b1d.verified_safe_shutdown("r43_1d_fail")
+        assert rep1d_fail.confirmed_safe is False
+        faults1d.fail_shutdown_cmd_prefix = None
+        rep1d_ok = b1d.verified_safe_shutdown("r43_1d_ok")
+        assert rep1d_ok.confirmed_safe is True
+        assert len(rep1d_ok.failed_attempts) == 1
+        assert "CL failed" in " ".join(rep1d_ok.failed_attempts[0]["errors"])
+        rt1d = ShutdownReport.from_dict(rep1d_ok.to_dict())
+        assert len(rt1d.failed_attempts) == 1
+    finally:
+        b1d.close()
+
+    compiled1d = PlanCompiler.compile(plan, inv)
+    store1d = RunStore.create_run(tmp_path / "tamper_fa", compiled1d, inv, plan)
+    store1d.finalize(
+        "ABORTED",
+        shutdown_report=ShutdownReport(confirmed_safe=True, reason="clean_abort"),
+        error="aborted",
+    )
+    tamper_rep = ShutdownReport(
+        confirmed_safe=True,
+        reason="tampered",
+        steps_executed=("IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+        lop_response="LOP00,00,00,00,00,00,00,00",
+        wz_response="0",
+        err_response="0,0,0,0",
+        disconnect_verified=True,
+        failed_attempts=(
+            {
+                "reason": "prior_pre_zero_fail",
+                "confirmed_safe": False,
+                "steps_executed": ["PRE_ZERO", "PRE_ZERO_FAILED", "IN", "CL", "CM 0"],
+                "transition_errors": ["Pre-IN compliant zeroing failed"],
+                "errors": ["Pre-IN compliant zeroing failed"],
+            },
+        ),
+    )
+    status_path_1d = store1d.run_dir / "status.json"
+    st_json_1d = json.loads(status_path_1d.read_text(encoding="utf-8"))
+    st_json_1d["shutdown_report"] = tamper_rep.to_dict()
+    status_path_1d.write_text(json.dumps(st_json_1d), encoding="utf-8")
+    rec_tamper = RunStore.recover(store1d.run_dir)
+    assert rec_tamper.status_valid is False
+    assert any("failed_attempts" in e for e in rec_tamper.integrity_errors)
+
+    # 2a + 2b: Session-scoped inventory cleared on close/reopen, and initialize_session blocked
+    #          while energized or holding an ENERGIZED safety marker.
+    emu2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    tr2_list: list[MockVisaTransport] = []
+
+    def _fac2(_r, _t) -> MockVisaTransport:
+        t = MockVisaTransport(emu2)
+        tr2_list.append(t)
+        return t
+
+    b2 = E5270BBackend(
+        "MOCK::R43_2AB",
+        safety_latch=SafetyLatch("MOCK::R43_2AB", state_dir=tmp_path / "l_2ab"),
+        transport_factory=_fac2,
+    )
+    b2.connect()
+    try:
+        inv2_s1 = b2.discover_inventory()
+        assert b2._inventory is inv2_s1
+        assert b2._inventory_session_generation == b2.session_generation
+        assert b2._current_session_inventory() is inv2_s1
+        b2.close()
+        assert b2._inventory is None
+        assert b2._inventory_session_generation is None
+        assert b2._current_session_inventory() is None
+
+        b2.connect()
+        assert b2._inventory is None
+        assert b2._current_session_inventory() is None
+        inv2_s2 = b2.discover_inventory()
+        assert b2._current_session_inventory() is inv2_s2
+
+        b2.initialize_session()
+        b2.configure_sweep(cfg)
+        assert b2.safety_latch.state == SafetyState.ENERGIZED
+        hist_reinit = len(tr2_list[-1].history)
+        for rst_flag in (True, False):
+            with pytest.raises(InstrumentError, match="outputs may be energized"):
+                b2.initialize_session(reset_instrument=rst_flag)
+        assert tr2_list[-1].history[hist_reinit:] == []
+        assert b2.safety_latch.state == SafetyState.ENERGIZED
+        assert b2.verified_safe_shutdown("r43_2b_clean").confirmed_safe is True
+        assert b2.safety_latch.state == SafetyState.SAFE
+    finally:
+        b2.close()

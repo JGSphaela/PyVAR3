@@ -1384,3 +1384,66 @@ def test_compiler_rejects_dac_quantized_voltage_overruns_and_opp_pol_power(tmp_p
     )
     with pytest.raises(SafetyViolationError, match="worst-polarity ceiling"):
         PlanCompiler.compile(opp_power_return, narrow_inv)
+
+
+def test_review_6387408395_compiler_rejects_incompatible_init_range(tmp_path):
+    """Verify Finding 3b: PlanCompiler rejects narrowed ranges lacking valid 0 V init range."""
+    from dataclasses import replace
+
+    from pyvar3.instruments.capabilities import (
+        MainframeInventory,
+        SMUModuleType,
+        build_slot_capability,
+    )
+
+    hpsmu_cap = replace(
+        build_slot_capability(2, SMUModuleType.E5280B, revision="0"),
+        valid_v_source_ranges=frozenset({14}),  # 100 V fixed/limited-auto ONLY (excludes 0 AUTO)
+    )
+    ret_cap = build_slot_capability(5, SMUModuleType.E5287A, revision="0")
+    narrow_hpsmu_inv = MainframeInventory(
+        family=InstrumentFamily.E5270B,
+        model="E5270B",
+        firmware="B.01.00",
+        raw_idn="Keysight,E5270B,0,B.01.00",
+        raw_unt="E5270B,B.01.00;0,0;E5280B,0;0,0;0,0;E5287A,0;0,0;0,0;0,0",
+        slots={2: hpsmu_cap, 5: ret_cap},
+        verified_via_discovery=True,
+    )
+    bad_init_plan = ExperimentPlan(
+        name="r43_bad_init_range",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=2, measure_current=True),
+            TerminalMapping(role="Return", slot=5, measure_current=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=1.0,
+            steps=3,
+            source_range_code=14,
+            current_compliance_a=0.5,
+            power_compliance_w=5.0,
+        ),
+        constant_biases=(ConstantBias(role="Return", voltage_v=0.0, current_compliance_a=0.01),),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 100.0, "Return": 5.0},
+            max_abs_current_by_role={"Force": 1.5, "Return": 0.05},
+            max_differential_voltage={"Force-Return": 100.0},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+    with pytest.raises(SafetyViolationError, match="no valid 0 V initialization range"):
+        PlanCompiler.compile(bad_init_plan, narrow_hpsmu_inv)
+
+    tr = MockVisaTransport(
+        FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B, inventory=narrow_hpsmu_inv
+        )
+    )
+    with pytest.raises(SafetyViolationError, match="no valid 0 V initialization range"):
+        SweepEngine(
+            E5270BBackend("MOCK::R43_3B", transport_factory=lambda _r, _t: tr)
+        ).run(bad_init_plan, tmp_path / "r43_3b", inventory=narrow_hpsmu_inv)
+    assert [cmd for op, cmd in tr.history if op == "WRITE" and cmd.startswith("CN")] == []

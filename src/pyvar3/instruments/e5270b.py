@@ -46,6 +46,7 @@ class E5270BBackend(SMUInstrumentBackend):
     ) -> MainframeInventory:
         """Strictly read-only identity & slot discovery via `*IDN?` and `UNT? 1`."""
         self._assert_run_lease_owner("discover_inventory")
+        self._assert_no_unresolved_operation("discover_inventory")
         self._sync_session_latch_identity()
         self.session.set_deadline_s(self.timeouts.command_s)
         try:
@@ -87,4 +88,5 @@ class E5270BBackend(SMUInstrumentBackend):
             supports_wz_query=True,
         )
         self._inventory = inv
+        self._inventory_session_generation = self.session.session_generation
         return inv

@@ -11,6 +11,7 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Sequence
 
 from pyvar3.exceptions import (
@@ -225,6 +226,8 @@ class _AbortReadbackResult:
     buffer_empty_confirmed: bool
     readback_error: str | None = None
     raw_bytes: bytes | None = None
+    fatal_reason: str | None = None
+    instrument_errors: tuple[int, ...] = ()
 
 
 class SMUInstrumentBackend(ABC):
@@ -268,6 +271,13 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_session_generation: int | None = None
         self._last_abort_energization_generation: int | None = None
         self._abort_escalated_session_generation: int | None = None
+        self._last_abort_fatal_stb: int | None = None
+        self._last_abort_fatal_stb_errors: tuple[str, ...] = ()
+        self._op_abort_failures: list[str] = []
+        self._op_abort_ever_escalated: bool = False
+        self._op_transition_errors: list[str] = []
+        self._op_saw_pre_zero_failed: bool = False
+        self._op_failed_shutdown_attempts: list[dict[str, Any]] = []
         self._cl_attempted_gen: tuple[int, int] | None = None
         self._acquisition_active: bool = False
         self._unresolved_operation: bool = False
@@ -275,6 +285,7 @@ class SMUInstrumentBackend(ABC):
         self._session_had_stimulus_or_mutation: bool = False
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
         self._inventory: MainframeInventory | None = None
+        self._inventory_session_generation: int | None = None
         self._pending_in_flight_hooks: list[
             tuple[
                 threading.Thread,
@@ -302,6 +313,7 @@ class SMUInstrumentBackend(ABC):
         self._channel_programmed_state: dict[int, tuple[int, float, float]] = {}
         self._channel_attempted_nonzero: dict[int, tuple[int, float, float]] = {}
         self._channel_attempted_min_icomp: dict[int, tuple[int, float]] = {}
+        self._in_verified_safe_shutdown: bool = False
         self.session._on_before_close = self._handle_session_before_close
         self.session._on_check_owner = self._assert_run_lease_owner
         self.session._on_external_io = self._handle_external_io
@@ -431,10 +443,45 @@ class SMUInstrumentBackend(ABC):
             )
             self._bound_latch_identity = target
 
+    def _current_session_inventory(self) -> MainframeInventory | None:
+        if (
+            self.session.is_open
+            and self._inventory is not None
+            and self._inventory_session_generation == self.session.session_generation
+        ):
+            return self._inventory
+        return None
+
+    def _reset_operation_shutdown_history(self) -> None:
+        self._op_abort_failures.clear()
+        self._op_abort_ever_escalated = False
+        self._op_transition_errors.clear()
+        self._op_saw_pre_zero_failed = False
+        self._op_failed_shutdown_attempts.clear()
+
+    @staticmethod
+    def _failed_attempt_from_report(report: ShutdownReport) -> dict[str, Any]:
+        return {
+            "reason": report.reason,
+            "confirmed_safe": False,
+            "steps_executed": list(report.steps_executed),
+            "lop_response": report.lop_response,
+            "wz_response": report.wz_response,
+            "err_response": report.err_response,
+            "errors": list(report.errors),
+            "abort_escalated_to_device_clear": report.abort_escalated_to_device_clear,
+            "abort_latency_s": report.abort_latency_s,
+            "disconnect_verified": report.disconnect_verified,
+            "transition_errors": list(report.transition_errors),
+            "timestamp_utc": report.timestamp_utc,
+        }
+
     def _handle_session_after_open(self) -> None:
         self._initialized_session_generation = None
         self._armed_session_generation = None
         self._armed_source_spec = None
+        self._inventory = None
+        self._inventory_session_generation = None
         self._acquisition_active = False
         self._unresolved_operation = False
         self._channel_programmed_state.clear()
@@ -446,6 +493,7 @@ class SMUInstrumentBackend(ABC):
         self._session_unconfirmed_shutdown = None
         self._cl_attempted_gen = None
         self._reset_abort_tracking()
+        self._reset_operation_shutdown_history()
         self._last_shutdown_interrupted = None
         self._last_shutdown_sigint_state = None
         self._sync_session_latch_identity(force=True)
@@ -528,6 +576,8 @@ class SMUInstrumentBackend(ABC):
 
     def _handle_external_io(self, op_name: str, is_mutating: bool) -> None:
         self._assert_run_lease_owner(f"transport.{op_name}")
+        if op_name != "close":
+            self._assert_no_unresolved_operation(f"transport.{op_name}")
         self._sync_session_latch_identity()
         if is_mutating and op_name != "close":
             self.safety_latch.mark_energized()
@@ -549,6 +599,8 @@ class SMUInstrumentBackend(ABC):
         self._last_abort_session_generation = None
         self._last_abort_energization_generation = None
         self._abort_escalated_session_generation = None
+        self._last_abort_fatal_stb = None
+        self._last_abort_fatal_stb_errors = ()
 
     def _internal_device_clear(self) -> None:
         self._initialized_session_generation = None
@@ -578,6 +630,8 @@ class SMUInstrumentBackend(ABC):
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._armed_source_spec = None
+            self._inventory = None
+            self._inventory_session_generation = None
             self._acquisition_active = False
             self._unresolved_operation = False
             self._channel_programmed_state.clear()
@@ -587,6 +641,7 @@ class SMUInstrumentBackend(ABC):
             self._cl_attempted_gen = None
             self._session_had_stimulus_or_mutation = False
             self._reset_abort_tracking()
+            self._reset_operation_shutdown_history()
             if (
                 was_open
                 or needs_unknown
@@ -713,6 +768,7 @@ class SMUInstrumentBackend(ABC):
     def probe_readonly_status(self) -> dict[str, Any]:
         """Query read-only output/error/STB status without mutating or energizing outputs."""
         self._assert_run_lease_owner("probe_readonly_status")
+        self._assert_no_unresolved_operation("probe_readonly_status")
         self._sync_session_latch_identity()
         lop = self._io.query(fc.cmd_query_lop()).strip()
         wz = self._io.query(fc.cmd_query_wz()).strip()
@@ -864,7 +920,7 @@ class SMUInstrumentBackend(ABC):
         return codes
 
     def _verify_outputs_off_readonly(self) -> None:
-        inv = self._inventory
+        inv = self._current_session_inventory()
         check_lop = True if inv is None else inv.supports_lop_query
         check_wz = True if inv is None else inv.supports_wz_query
         steps: list[str] = []
@@ -969,6 +1025,23 @@ class SMUInstrumentBackend(ABC):
         self._assert_no_unresolved_operation("initialize_session")
         self._sync_session_latch_identity()
         self.safety_latch.assert_can_energize()
+        already_energized = (
+            self._outputs_may_be_energized
+            or self._session_unconfirmed_shutdown is not None
+            or self._no_reset_unexpected_output
+            or bool(self._channel_programmed_state)
+            or bool(self._channel_attempted_nonzero)
+            or bool(self._channel_attempted_min_icomp)
+            or self.safety_latch.state == SafetyState.ENERGIZED
+            or self.safety_latch.has_in_memory_energized_state()
+        )
+        if already_energized:
+            raise InstrumentError(
+                "Cannot initialize_session(): outputs may be energized or an ENERGIZED safety "
+                "marker is active; run verified_safe_shutdown() to confirm OFF before "
+                "reinitializing"
+            )
+        self._reset_operation_shutdown_history()
         self.session.set_deadline_s(self.timeouts.command_s)
         self._reset_abort_tracking()
 
@@ -985,6 +1058,10 @@ class SMUInstrumentBackend(ABC):
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._armed_source_spec = None
+            created_provisional_marker = (
+                self.safety_latch.state == SafetyState.SAFE
+                and not self.safety_latch.has_in_memory_energized_state()
+            )
             # *RST restores Table 2-5 CM 1 (auto-cal ON); latch before reset so any failure
             # runs verified_safe_shutdown() to verify CM 0 rather than leaving CM 1 behind.
             self.safety_latch.mark_energized()
@@ -1041,7 +1118,7 @@ class SMUInstrumentBackend(ABC):
                         except Exception:
                             pass
                 raise
-            if disable_auto_cal:
+            if disable_auto_cal and created_provisional_marker:
                 self.safety_latch.clear_provisional_marker()
                 if self.safety_latch.state == SafetyState.SAFE:
                     self._outputs_may_be_energized = False
@@ -1489,8 +1566,9 @@ class SMUInstrumentBackend(ABC):
                 f"ExpectedSweepSchema source_range_code ({schema.source_range_code}) disagrees "
                 f"with armed range ({armed.v_range})"
             )
-        if schema.source_module_type is not None and self._inventory is not None:
-            armed_cap = self._inventory.slots.get(armed.slot)
+        cur_inv = self._current_session_inventory()
+        if schema.source_module_type is not None and cur_inv is not None:
+            armed_cap = cur_inv.slots.get(armed.slot)
             if armed_cap is not None and schema.source_module_type != armed_cap.module_type:
                 raise InstrumentError(
                     f"ExpectedSweepSchema source_module_type ({schema.source_module_type.value}) "
@@ -1577,6 +1655,7 @@ class SMUInstrumentBackend(ABC):
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
         abort_attempted_in_try = False
+        fatal_hw_fault_in_try = False
         xe_in_flight_notified = False
         abort_wake = threading.Event()
         unsub_abort = token._register_wake_event(abort_wake, active_abort_only=True)
@@ -1595,6 +1674,7 @@ class SMUInstrumentBackend(ABC):
 
                 stb = self._io.read_stb()
                 if stb & 128:  # Shutdown bit
+                    fatal_hw_fault_in_try = True
                     if not (stb & 16):
                         abort_attempted_in_try = True
                         self._interrupt_active_operation()
@@ -1604,11 +1684,15 @@ class SMUInstrumentBackend(ABC):
                         codes = self._query_errors()
                     except Exception:
                         codes = []
+                    msg_sd = f"{self.family.value} reported hardware Shutdown bit (STB={stb})"
+                    if msg_sd not in self._op_abort_failures:
+                        self._op_abort_failures.append(msg_sd)
                     raise InstrumentError(
-                        f"{self.family.value} reported hardware Shutdown bit (STB={stb})",
+                        msg_sd,
                         error_codes=tuple(codes),
                     )
                 if stb & 8:  # Interlock open
+                    fatal_hw_fault_in_try = True
                     if not (stb & 16):
                         abort_attempted_in_try = True
                         self._interrupt_active_operation()
@@ -1618,8 +1702,11 @@ class SMUInstrumentBackend(ABC):
                         codes = self._query_errors()
                     except Exception:
                         codes = []
+                    msg_il = f"{self.family.value} interlock open during sweep (STB={stb})"
+                    if msg_il not in self._op_abort_failures:
+                        self._op_abort_failures.append(msg_il)
                     raise InstrumentError(
-                        f"{self.family.value} interlock open during sweep (STB={stb})",
+                        msg_il,
                         error_codes=tuple(codes),
                     )
                 if stb & 16:  # Set Ready: XE completed
@@ -1724,8 +1811,11 @@ class SMUInstrumentBackend(ABC):
             self._armed_source_spec = None
             if self._acquisition_active and not abort_attempted_in_try:
                 self._interrupt_active_operation()
-            if self._acquisition_active or (
-                abort_attempted_in_try and not self._last_abort_command_ack
+            if (
+                self._acquisition_active
+                or fatal_hw_fault_in_try
+                or bool(self._last_abort_fatal_stb_errors)
+                or (abort_attempted_in_try and not self._last_abort_command_ack)
             ):
                 self._initialized_session_generation = None
                 self._unresolved_operation = True
@@ -1737,13 +1827,64 @@ class SMUInstrumentBackend(ABC):
 
         if aborted_by_user:
             self._interrupt_active_operation()
-            if self._last_abort_command_ack:
+            if self._last_abort_command_ack and not self._last_abort_fatal_stb_errors:
                 self._unresolved_operation = False
             else:
                 self._armed_session_generation = None
                 self._armed_source_spec = None
                 self._initialized_session_generation = None
                 self._unresolved_operation = True
+
+            expected_pts = parse_schema.expected_points
+            if not self._last_abort_command_ack or self._last_abort_fatal_stb_errors:
+                if self._last_abort_fatal_stb_errors:
+                    fatal_reason = (
+                        "hardware_shutdown"
+                        if (self._last_abort_fatal_stb and (self._last_abort_fatal_stb & 128))
+                        else "interlock_open"
+                    )
+                    err_summary = "; ".join(self._last_abort_fatal_stb_errors)
+                    unconf_note = (
+                        (
+                            "Active sweep abort (AB/DCL) was not confirmed; "
+                            "skipping partial readback",
+                        )
+                        if not self._last_abort_command_ack
+                        else ()
+                    )
+                    anomalies = tuple(
+                        dict.fromkeys((*self._last_abort_fatal_stb_errors, *unconf_note))
+                    )
+                else:
+                    fatal_reason = "abort_unconfirmed"
+                    err_summary = (
+                        "Active sweep abort (AB/DCL) was not confirmed; partial readback skipped"
+                    )
+                    anomalies = (err_summary,)
+                parsed = ParsedSweepResult(
+                    schema=parse_schema,
+                    raw_text="",
+                    points=(),
+                    is_complete=False,
+                    incomplete_reason=fatal_reason,
+                    anomalies=anomalies,
+                    total_tokens_parsed=0,
+                    raw_tokens=(),
+                    raw_bytes=None,
+                    abort_salvage_framing=True,
+                )
+                return SweepExecutionOutcome(
+                    parsed=parsed,
+                    aborted_by_user=True,
+                    sweep_interrupted=False,
+                    salvaged_points=0,
+                    expected_points=expected_pts,
+                    abort_readback_ok=False,
+                    abort_readback_error=err_summary,
+                    abort_latency_s=self._last_abort_latency_s,
+                    abort_escalated_to_device_clear=self._last_abort_escalated,
+                )
+
             readback = self._salvage_partial_buffer(parse_schema)
             abort_readback_ok = readback.readback_ok
             abort_readback_error = readback.readback_error
@@ -1770,7 +1911,7 @@ class SMUInstrumentBackend(ABC):
                     raw_text=readback.raw_text,
                     points=(),
                     is_complete=False,
-                    incomplete_reason="abort_readback_error",
+                    incomplete_reason=readback.fatal_reason or "abort_readback_error",
                     anomalies=(f"Abort readback failed: {readback.readback_error}",),
                     total_tokens_parsed=0,
                     raw_tokens=(),
@@ -1779,7 +1920,6 @@ class SMUInstrumentBackend(ABC):
                 )
 
             salvaged_pts = len(parsed.points)
-            expected_pts = parse_schema.expected_points
 
             if (
                 readback.readback_ok
@@ -1793,7 +1933,9 @@ class SMUInstrumentBackend(ABC):
                     f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
                 )
 
-            if self._last_abort_escalated:
+            if readback.fatal_reason is not None:
+                sweep_interrupted = False
+            elif self._last_abort_escalated:
                 sweep_interrupted = bool(self._last_abort_dcl_succeeded)
             else:
                 valid_short_payload = abort_readback_ok and (
@@ -1821,6 +1963,7 @@ class SMUInstrumentBackend(ABC):
                 abort_readback_error=abort_readback_error,
                 abort_latency_s=self._last_abort_latency_s,
                 abort_escalated_to_device_clear=self._last_abort_escalated,
+                instrument_errors=readback.instrument_errors,
             )
 
         # Normal XE completion (or WM 2 auto-abort code 227).
@@ -1846,34 +1989,76 @@ class SMUInstrumentBackend(ABC):
         if expected_nub is not None and (expected_nub < 0 or expected_nub > _MAX_EXPECTED_NUB):
             raise ProtocolError(f"Out-of-range NUB? response: {expected_nub}")
 
-        def _check_post_read_fatal_stb(stb_val: int) -> None:
-            nonlocal readback_incomplete_reason
-            if not (stb_val & (128 | 8)):
-                return
+        def _check_post_read_fatal_stb(stb_val: int) -> bool:
+            nonlocal auto_aborted, readback_incomplete_reason
+            has_fatal = bool(stb_val & (128 | 8))
+            has_err_bit = bool(stb_val & 32)
+            if not (has_fatal or has_err_bit):
+                return False
+            post_codes: list[int] = []
+            err_query_exc: Exception | None = None
             try:
                 post_codes = self._query_errors()
-            except Exception:
-                post_codes = []
+            except Exception as exc:
+                err_query_exc = exc
             for code in post_codes:
                 if code not in all_codes:
                     all_codes.append(code)
+            if 227 in post_codes:
+                auto_aborted = True
+            non_227 = [c for c in post_codes if c != 227]
             self._armed_session_generation = None
             self._armed_source_spec = None
             self._initialized_session_generation = None
             self._unresolved_operation = True
-            if stb_val & 128:
-                readback_anomalies.append(
-                    f"{self.family.value} reported hardware Shutdown bit after readback "
-                    f"(STB={stb_val})"
-                )
-                if readback_incomplete_reason is None:
-                    readback_incomplete_reason = "hardware_shutdown"
-            if stb_val & 8:
-                readback_anomalies.append(
-                    f"{self.family.value} interlock open after readback (STB={stb_val})"
-                )
-                if readback_incomplete_reason is None:
-                    readback_incomplete_reason = "interlock_open"
+            if has_fatal:
+                if stb_val & 128:
+                    readback_anomalies.append(
+                        f"{self.family.value} reported hardware Shutdown bit after readback "
+                        f"(STB={stb_val})"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "hardware_shutdown"
+                if stb_val & 8:
+                    readback_anomalies.append(
+                        f"{self.family.value} interlock open after readback (STB={stb_val})"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "interlock_open"
+                if err_query_exc is not None:
+                    readback_anomalies.append(
+                        f"Post-read ERR? query failed after fatal STB={stb_val}: {err_query_exc}"
+                    )
+            elif has_err_bit:
+                if err_query_exc is not None:
+                    readback_anomalies.append(
+                        f"Post-read ERR? query failed after STB Error bit (STB={stb_val}): "
+                        f"{err_query_exc}"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_error"
+                elif non_227:
+                    readback_anomalies.append(
+                        f"{self.family.value} reported late error codes {non_227} after readback "
+                        f"(STB={stb_val})"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_instrument_error"
+                elif 227 in post_codes:
+                    readback_anomalies.append(
+                        f"Late {self.family.value} error 227 (auto-abort) reported after readback "
+                        f"(STB={stb_val})"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "instrument_error_227"
+                else:
+                    readback_anomalies.append(
+                        f"{self.family.value} STB Error bit set after readback (STB={stb_val}), "
+                        "but ERR? returned no error codes"
+                    )
+                    if readback_incomplete_reason is None:
+                        readback_incomplete_reason = "post_read_instrument_error"
+            return has_fatal
 
         self.session.set_deadline_s(self.timeouts.command_s)
         raw_bytes: bytes
@@ -1882,14 +2067,20 @@ class SMUInstrumentBackend(ABC):
             raw_data = ""
             try:
                 stb_after = self._io.read_stb()
-                _check_post_read_fatal_stb(stb_after)
-                if stb_after & 1:
+                fatal_stb = _check_post_read_fatal_stb(stb_after)
+                if not fatal_stb and (stb_after & 1):
                     self._io.write(fc.cmd_clear_buffer())
                     readback_anomalies.append(
                         "NUB?=0 disagreed with output buffer: "
                         f"STB Data Ready bit remained set (STB={stb_after})"
                     )
             except Exception as exc:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+                if readback_incomplete_reason is None:
+                    readback_incomplete_reason = "post_read_error"
                 readback_anomalies.append(
                     f"Failed verifying empty output buffer after NUB?=0: {exc}"
                 )
@@ -1916,8 +2107,8 @@ class SMUInstrumentBackend(ABC):
                 )
             try:
                 stb_after = self._io.read_stb()
-                _check_post_read_fatal_stb(stb_after)
-                if stb_after & 1:
+                fatal_stb = _check_post_read_fatal_stb(stb_after)
+                if not fatal_stb and (stb_after & 1):
                     try:
                         rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
                     except Exception:
@@ -1928,6 +2119,12 @@ class SMUInstrumentBackend(ABC):
                         f"after counted read (remaining NUB?={rem_nub_raw!r})"
                     )
             except Exception as exc:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+                if readback_incomplete_reason is None:
+                    readback_incomplete_reason = "post_read_error"
                 readback_anomalies.append(
                     f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
                 )
@@ -1945,8 +2142,8 @@ class SMUInstrumentBackend(ABC):
                 raw_bytes = raw_data.encode("utf-8")
             try:
                 stb_after = self._io.read_stb()
-                _check_post_read_fatal_stb(stb_after)
-                if stb_after & 1:
+                fatal_stb = _check_post_read_fatal_stb(stb_after)
+                if not fatal_stb and (stb_after & 1):
                     try:
                         rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
                     except Exception:
@@ -1957,6 +2154,12 @@ class SMUInstrumentBackend(ABC):
                         f"readback (remaining NUB?={rem_nub_raw!r})"
                     )
             except Exception as exc:
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._initialized_session_generation = None
+                self._unresolved_operation = True
+                if readback_incomplete_reason is None:
+                    readback_incomplete_reason = "post_read_error"
                 readback_anomalies.append(
                     f"Failed verifying frame boundary after FMT {parse_schema.fmt} readback: {exc}"
                 )
@@ -1967,7 +2170,13 @@ class SMUInstrumentBackend(ABC):
         if readback_anomalies:
             eff_reason = (
                 readback_incomplete_reason
-                if readback_incomplete_reason in ("hardware_shutdown", "interlock_open")
+                if readback_incomplete_reason
+                in (
+                    "hardware_shutdown",
+                    "interlock_open",
+                    "post_read_instrument_error",
+                    "post_read_error",
+                )
                 else (parsed.incomplete_reason or readback_incomplete_reason or "protocol_anomaly")
             )
             parsed = replace(
@@ -1998,8 +2207,14 @@ class SMUInstrumentBackend(ABC):
         ab_sent = False
         ready_confirmed = False
         dcl_succeeded = False
+        fatal_stb_observed = 0
+        fatal_stb_errors: list[str] = []
+        abort_steps: list[str] = []
+        abort_errors: list[str] = []
         self._last_abort_command_ack = False
         self._last_abort_dcl_succeeded = False
+        self._last_abort_fatal_stb = None
+        self._last_abort_fatal_stb_errors = ()
 
         try:
             try:
@@ -2016,6 +2231,8 @@ class SMUInstrumentBackend(ABC):
                 self._io.write(fc.cmd_abort())
                 ab_sent = True
             except Exception as exc:
+                abort_steps.append("AB_FAILED")
+                abort_errors.append(f"AB command failed: {exc}")
                 self._deferred_shutdown_logs.append(
                     (
                         logging.WARNING,
@@ -2027,7 +2244,10 @@ class SMUInstrumentBackend(ABC):
                 try:
                     self._internal_device_clear()
                     dcl_succeeded = True
+                    abort_steps.append("DCL")
                 except Exception as clr_exc:
+                    abort_steps.append("DCL_FAILED")
+                    abort_errors.append(f"Device Clear failed: {clr_exc}")
                     self._deferred_shutdown_logs.append(
                         (logging.WARNING, "Device Clear also failed: %s", (clr_exc,))
                     )
@@ -2037,10 +2257,27 @@ class SMUInstrumentBackend(ABC):
                 while time.monotonic() < deadline:
                     try:
                         stb = self._io.read_stb()
+                        if stb & 128:
+                            fatal_stb_observed |= 128
+                            msg = (
+                                f"{self.family.value} reported hardware Shutdown bit during AB "
+                                f"poll (STB={stb})"
+                            )
+                            if msg not in fatal_stb_errors:
+                                fatal_stb_errors.append(msg)
+                        if stb & 8:
+                            fatal_stb_observed |= 8
+                            msg = (
+                                f"{self.family.value} interlock open during AB poll (STB={stb})"
+                            )
+                            if msg not in fatal_stb_errors:
+                                fatal_stb_errors.append(msg)
                         if stb & 16:  # Set Ready
                             ready_confirmed = True
+                            abort_steps.append("AB")
                             break
                     except Exception as exc:
+                        abort_errors.append(f"read_stb failed during AB poll: {exc}")
                         self._deferred_shutdown_logs.append(
                             (
                                 logging.WARNING,
@@ -2064,12 +2301,17 @@ class SMUInstrumentBackend(ABC):
                     try:
                         self._internal_device_clear()
                         dcl_succeeded = True
+                        abort_steps.append("DCL")
                     except Exception as clr_exc:
+                        abort_steps.append("DCL_FAILED")
+                        abort_errors.append(f"Device Clear failed after AB: {clr_exc}")
                         self._deferred_shutdown_logs.append(
                             (logging.WARNING, "Device Clear failed after AB: %s", (clr_exc,))
                         )
 
             self._last_abort_escalated = escalated
+            if escalated:
+                self._op_abort_ever_escalated = True
             self._last_abort_session_generation = self.session.session_generation
             self._last_abort_energization_generation = self._energization_generation
             self._abort_escalated_session_generation = (
@@ -2078,6 +2320,51 @@ class SMUInstrumentBackend(ABC):
             self._last_abort_dcl_succeeded = dcl_succeeded
             self._last_abort_command_ack = bool(ready_confirmed or dcl_succeeded)
             self._last_abort_latency_s = time.monotonic() - t0
+            self._last_abort_fatal_stb = fatal_stb_observed or None
+            self._last_abort_fatal_stb_errors = tuple(dict.fromkeys(fatal_stb_errors))
+
+            attempt_trans: list[str] = list(dict.fromkeys(fatal_stb_errors))
+            if fatal_stb_errors:
+                self._initialized_session_generation = None
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._unresolved_operation = True
+                for err_msg in fatal_stb_errors:
+                    if err_msg not in self._op_abort_failures:
+                        self._op_abort_failures.append(err_msg)
+            if not (ready_confirmed or dcl_succeeded):
+                self._initialized_session_generation = None
+                self._armed_session_generation = None
+                self._armed_source_spec = None
+                self._unresolved_operation = True
+                unconf_msg = (
+                    "Prior active sweep interrupt Device Clear failed; transition state uncertain"
+                    if escalated
+                    else "Active sweep interrupt failed without confirmation"
+                )
+                attempt_trans.append(unconf_msg)
+                if unconf_msg not in self._op_abort_failures:
+                    self._op_abort_failures.append(unconf_msg)
+            if not self._in_verified_safe_shutdown and (
+                fatal_stb_errors or not (ready_confirmed or dcl_succeeded)
+            ):
+                all_att_errs = tuple(dict.fromkeys((*attempt_trans, *abort_errors)))
+                self._op_failed_shutdown_attempts.append(
+                    {
+                        "reason": "interrupt_active_operation",
+                        "confirmed_safe": False,
+                        "steps_executed": list(abort_steps),
+                        "lop_response": None,
+                        "wz_response": None,
+                        "err_response": None,
+                        "errors": list(all_att_errs),
+                        "abort_escalated_to_device_clear": escalated,
+                        "abort_latency_s": self._last_abort_latency_s,
+                        "disconnect_verified": False,
+                        "transition_errors": list(dict.fromkeys(attempt_trans)),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
         finally:
             if ready_confirmed or dcl_succeeded:
                 self._acquisition_active = False
@@ -2085,15 +2372,115 @@ class SMUInstrumentBackend(ABC):
     def _salvage_partial_buffer(self, schema: ExpectedSweepSchema) -> _AbortReadbackResult:
         collected_raw = bytearray()
         observed_nub: int | None = None
+        err_codes_seen: tuple[int, ...] = ()
+
+        def _invalidate_unresolved() -> None:
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            self._initialized_session_generation = None
+            self._unresolved_operation = True
+
+        def _preserved_wire() -> tuple[str, bytes | None]:
+            raw_b = bytes(collected_raw) if collected_raw else None
+            return (raw_b.decode("ascii", errors="replace") if raw_b is not None else ""), raw_b
+
+        def _check_salvage_stb(stb_val: int) -> _AbortReadbackResult | None:
+            if not (stb_val & (128 | 8)):
+                return None
+            _invalidate_unresolved()
+            raw_txt, raw_b = _preserved_wire()
+            fatal_msgs: list[str] = []
+            if stb_val & 128:
+                fatal_msgs.append(
+                    f"{self.family.value} reported hardware Shutdown bit during abort readback "
+                    f"(STB={stb_val})"
+                )
+            if stb_val & 8:
+                fatal_msgs.append(
+                    f"{self.family.value} interlock open during abort readback (STB={stb_val})"
+                )
+            return _AbortReadbackResult(
+                raw_text=raw_txt,
+                expected_nub=observed_nub,
+                readback_ok=False,
+                buffer_empty_confirmed=False,
+                readback_error="; ".join(fatal_msgs),
+                raw_bytes=raw_b,
+                fatal_reason=("hardware_shutdown" if (stb_val & 128) else "interlock_open"),
+            )
+
+        def _check_salvage_terminal_error(
+            stb_val: int, *, buf_empty: bool
+        ) -> _AbortReadbackResult | None:
+            nonlocal err_codes_seen
+            fatal_res = _check_salvage_stb(stb_val)
+            if fatal_res is not None:
+                return fatal_res
+            if not (stb_val & 32):
+                return None
+            _invalidate_unresolved()
+            raw_txt, raw_b = _preserved_wire()
+            if buf_empty and raw_b is None:
+                raw_b = b""
+            try:
+                codes = self._query_errors()
+            except Exception as exc:
+                return _AbortReadbackResult(
+                    raw_text=raw_txt,
+                    expected_nub=observed_nub,
+                    readback_ok=False,
+                    buffer_empty_confirmed=buf_empty,
+                    readback_error=(
+                        f"Post-abort ERR? query failed after STB Error bit (STB={stb_val}): {exc}"
+                    ),
+                    raw_bytes=raw_b,
+                    fatal_reason="post_read_error",
+                )
+            err_codes_seen = tuple(codes)
+            non_227 = [c for c in codes if c != 227]
+            if non_227:
+                msg = (
+                    f"{self.family.value} reported late error codes {non_227} during abort "
+                    f"readback (STB={stb_val})"
+                )
+            elif 227 in codes:
+                msg = (
+                    f"{self.family.value} reported error 227 alongside abort readback "
+                    f"(STB={stb_val})"
+                )
+            else:
+                msg = (
+                    f"{self.family.value} STB Error bit set during abort readback (STB={stb_val}), "
+                    "but ERR? returned no error codes"
+                )
+            return _AbortReadbackResult(
+                raw_text=raw_txt,
+                expected_nub=observed_nub,
+                readback_ok=False,
+                buffer_empty_confirmed=buf_empty,
+                readback_error=msg,
+                raw_bytes=raw_b,
+                fatal_reason="post_read_instrument_error",
+                instrument_errors=err_codes_seen,
+            )
+
         try:
             stb = self._io.read_stb()
+            fatal_init = _check_salvage_stb(stb)
+            if fatal_init is not None:
+                return fatal_init
             if not (stb & 1):
+                observed_nub = 0
+                term_empty = _check_salvage_terminal_error(stb, buf_empty=True)
+                if term_empty is not None:
+                    return term_empty
                 return _AbortReadbackResult(
                     raw_text="",
                     expected_nub=0,
                     readback_ok=True,
                     buffer_empty_confirmed=True,
                     raw_bytes=b"",
+                    instrument_errors=err_codes_seen,
                 )
             nub_str = self._io.query(fc.cmd_query_nub()).strip()
             try:
@@ -2117,6 +2504,9 @@ class SMUInstrumentBackend(ABC):
                 )
             if nub == 0:
                 stb_after = self._io.read_stb()
+                fatal_zero = _check_salvage_stb(stb_after)
+                if fatal_zero is not None:
+                    return fatal_zero
                 if stb_after & 1:
                     self._io.write(fc.cmd_clear_buffer())
                     return _AbortReadbackResult(
@@ -2129,12 +2519,16 @@ class SMUInstrumentBackend(ABC):
                             f"STB Data Ready bit remained set (STB={stb_after})"
                         ),
                     )
+                term_zero = _check_salvage_terminal_error(stb_after, buf_empty=True)
+                if term_zero is not None:
+                    return term_zero
                 return _AbortReadbackResult(
                     raw_text="",
                     expected_nub=0,
                     readback_ok=True,
                     buffer_empty_confirmed=True,
                     raw_bytes=b"",
+                    instrument_errors=err_codes_seen,
                 )
             if schema.fmt in FMT_COMMA_TERMINATED:
                 byte_count = expected_ascii_byte_count(
@@ -2144,7 +2538,11 @@ class SMUInstrumentBackend(ABC):
                 collected_raw.extend(payload_bytes)
                 raw = payload_bytes.decode("ascii", errors="replace")
                 if not raw.endswith(","):
-                    if self._io.read_stb() & 1:
+                    stb_miss = self._io.read_stb()
+                    fatal_miss = _check_salvage_stb(stb_miss)
+                    if fatal_miss is not None:
+                        return fatal_miss
+                    if stb_miss & 1:
                         self._io.write(fc.cmd_clear_buffer())
                     return _AbortReadbackResult(
                         raw_text=raw,
@@ -2165,7 +2563,11 @@ class SMUInstrumentBackend(ABC):
                 collected_raw.extend(payload_bytes)
                 raw = payload_bytes.decode("ascii", errors="replace")
 
-            if self._io.read_stb() & 1:
+            last_stb = self._io.read_stb()
+            fatal_post = _check_salvage_stb(last_stb)
+            if fatal_post is not None:
+                return fatal_post
+            if last_stb & 1:
                 rem_nub_raw = self._io.query(fc.cmd_query_nub()).strip()
                 try:
                     rem_nub = int(rem_nub_raw)
@@ -2180,7 +2582,11 @@ class SMUInstrumentBackend(ABC):
                         # CR/LF line ending (leaving STB&1 == 0) is permissible after N tokens.
                         saw_comma = False
                         for _ in range(3):
-                            if not (self._io.read_stb() & 1):
+                            last_stb = self._io.read_stb()
+                            fatal_drain = _check_salvage_stb(last_stb)
+                            if fatal_drain is not None:
+                                return fatal_drain
+                            if not (last_stb & 1):
                                 break
                             tail = self._io.read_bytes(1, break_on_termchar=True)
                             collected_raw.extend(tail)
@@ -2192,8 +2598,13 @@ class SMUInstrumentBackend(ABC):
                                 continue
                             unread_non_terminator = True
                             break
-                        if not unread_non_terminator and (self._io.read_stb() & 1):
-                            unread_non_terminator = True
+                        if not unread_non_terminator:
+                            last_stb = self._io.read_stb()
+                            fatal_drain_end = _check_salvage_stb(last_stb)
+                            if fatal_drain_end is not None:
+                                return fatal_drain_end
+                            if last_stb & 1:
+                                unread_non_terminator = True
                 if unread_non_terminator:
                     self._io.write(fc.cmd_clear_buffer())
                     raw_all = bytes(collected_raw)
@@ -2208,6 +2619,10 @@ class SMUInstrumentBackend(ABC):
                         ),
                         raw_bytes=raw_all,
                     )
+
+            term_payload = _check_salvage_terminal_error(last_stb, buf_empty=False)
+            if term_payload is not None:
+                return term_payload
 
             if not raw.strip():
                 raw_all = bytes(collected_raw)
@@ -2226,8 +2641,10 @@ class SMUInstrumentBackend(ABC):
                 readback_ok=True,
                 buffer_empty_confirmed=False,
                 raw_bytes=full_wire_bytes,
+                instrument_errors=err_codes_seen,
             )
         except Exception as exc:
+            _invalidate_unresolved()
             self._deferred_shutdown_logs.append(
                 (logging.WARNING, "Unable to salvage partial buffer after abort: %s", (exc,))
             )
@@ -2244,6 +2661,7 @@ class SMUInstrumentBackend(ABC):
                 buffer_empty_confirmed=False,
                 readback_error=str(exc),
                 raw_bytes=preserved_bytes,
+                fatal_reason="post_read_error",
             )
 
     @staticmethod
@@ -2271,7 +2689,7 @@ class SMUInstrumentBackend(ABC):
         """Return True iff non-transition disconnect and OFF verification succeeded."""
         if report.disconnect_verified is not None:
             return bool(report.disconnect_verified)
-        inv = self._inventory
+        inv = self._current_session_inventory()
         check_lop = True if inv is None else inv.supports_lop_query
         check_wz = True if inv is None else inv.supports_wz_query
         pre_zero_errs = {
@@ -2340,6 +2758,8 @@ class SMUInstrumentBackend(ABC):
         abort_dcl_succeeded_this_op = (
             abort_dcl_requested_this_op and self._last_abort_dcl_succeeded
         )
+        prior_failed_attempts = tuple(dict(a) for a in self._op_failed_shutdown_attempts)
+        prior_ever_escalated = bool(self._op_abort_ever_escalated)
 
         try:
             with _defer_sigint_during_shutdown() as sigint_state:
@@ -2372,6 +2792,7 @@ class SMUInstrumentBackend(ABC):
                             abort_latency_s=None,
                             disconnect_verified=False,
                             transition_errors=(),
+                            failed_attempts=prior_failed_attempts,
                         )
                     else:
                         if self.session.session_generation > 0:
@@ -2385,18 +2806,33 @@ class SMUInstrumentBackend(ABC):
                         self._channel_programmed_state.clear()
                         self._channel_attempted_nonzero.clear()
                         self._channel_attempted_min_icomp.clear()
+                        closed_trans = tuple(
+                            dict.fromkeys((*self._op_abort_failures, *self._op_transition_errors))
+                        )
+                        closed_errs = tuple(
+                            dict.fromkeys(
+                                (
+                                    "Instrument session closed while outputs may be energized",
+                                    *closed_trans,
+                                )
+                            )
+                        )
                         report = ShutdownReport(
                             confirmed_safe=False,
                             reason=reason,
-                            errors=(
-                                "Instrument session closed while outputs may be energized",
+                            errors=closed_errs,
+                            abort_escalated_to_device_clear=bool(
+                                abort_dcl_requested_this_op or prior_ever_escalated
                             ),
-                            abort_escalated_to_device_clear=abort_dcl_requested_this_op,
                             abort_latency_s=(
                                 self._last_abort_latency_s if abort_this_op else None
                             ),
                             disconnect_verified=False,
-                            transition_errors=(),
+                            transition_errors=closed_trans,
+                            failed_attempts=prior_failed_attempts,
+                        )
+                        self._op_failed_shutdown_attempts.append(
+                            self._failed_attempt_from_report(report)
                         )
                         self._session_unconfirmed_shutdown = report
                         try:
@@ -2430,6 +2866,8 @@ class SMUInstrumentBackend(ABC):
                     err_resp: str | None = None
 
                     if self._acquisition_active:
+                        prev_in_sd = self._in_verified_safe_shutdown
+                        self._in_verified_safe_shutdown = True
                         try:
                             _run_step_with_ki_retry(self._interrupt_active_operation)
                         except KeyboardInterrupt as ki:
@@ -2468,6 +2906,12 @@ class SMUInstrumentBackend(ABC):
                                 msg = "Active sweep interrupt failed without confirmation"
                                 errors.append(msg)
                                 transition_errors.append(msg)
+                            if self._last_abort_fatal_stb_errors:
+                                for fatal_err in self._last_abort_fatal_stb_errors:
+                                    errors.append(fatal_err)
+                                    transition_errors.append(fatal_err)
+                        finally:
+                            self._in_verified_safe_shutdown = prev_in_sd
 
                         # Recompute operation-scoped flags after _interrupt_active_operation().
                         abort_this_op = (
@@ -2481,13 +2925,18 @@ class SMUInstrumentBackend(ABC):
                         abort_dcl_succeeded_this_op = (
                             abort_dcl_requested_this_op and self._last_abort_dcl_succeeded
                         )
-                    elif abort_dcl_requested_this_op and not abort_dcl_succeeded_this_op:
-                        msg = (
-                            "Prior active sweep interrupt Device Clear failed; "
-                            "transition state uncertain"
-                        )
-                        errors.append(msg)
-                        transition_errors.append(msg)
+                    elif abort_this_op:
+                        if abort_dcl_requested_this_op and not abort_dcl_succeeded_this_op:
+                            msg = (
+                                "Prior active sweep interrupt Device Clear failed; "
+                                "transition state uncertain"
+                            )
+                            errors.append(msg)
+                            transition_errors.append(msg)
+                        if self._last_abort_fatal_stb_errors:
+                            for fatal_err in self._last_abort_fatal_stb_errors:
+                                errors.append(fatal_err)
+                                transition_errors.append(fatal_err)
 
                     try:
                         _run_step_with_ki_retry(
@@ -2500,7 +2949,7 @@ class SMUInstrumentBackend(ABC):
                         errors.append(f"Failed to set shutdown deadline: {exc}")
 
                     cur_gen = (self.session.session_generation, self._energization_generation)
-                    inv = self._inventory
+                    inv = self._current_session_inventory()
                     check_lop = True if inv is None else inv.supports_lop_query
                     check_wz = True if inv is None else inv.supports_wz_query
                     nonzero_entries: list[tuple[int, int, float, float]] = []
@@ -2716,11 +3165,15 @@ class SMUInstrumentBackend(ABC):
                             transition_errors.append(q_msg)
 
                     self._outputs_may_be_energized = False
+                    abort_fatal_errs = (
+                        set(self._last_abort_fatal_stb_errors) if abort_this_op else set()
+                    )
                     non_pre_zero_errors = [
                         e
                         for e in errors
                         if not e.startswith("Pre-IN compliant zeroing")
                         and not e.startswith("Prior active sweep interrupt Device Clear failed")
+                        and e not in abort_fatal_errs
                     ]
                     disconnect_verified = (
                         len(non_pre_zero_errors) == 0
@@ -2754,19 +3207,33 @@ class SMUInstrumentBackend(ABC):
                         wz_response=wz_resp,
                         err_response=err_resp,
                         errors=dedup_errors,
-                        abort_escalated_to_device_clear=abort_dcl_requested_this_op,
+                        abort_escalated_to_device_clear=bool(
+                            abort_dcl_requested_this_op
+                            or prior_ever_escalated
+                            or self._op_abort_ever_escalated
+                        ),
                         abort_latency_s=(
                             self._last_abort_latency_s if abort_this_op else None
                         ),
                         disconnect_verified=disconnect_verified,
                         transition_errors=dedup_trans,
+                        failed_attempts=prior_failed_attempts,
                     )
                     if confirmed:
                         self._session_unconfirmed_shutdown = None
                         self._no_reset_unexpected_output = False
                         self._external_io_seen = False
+                        self._reset_operation_shutdown_history()
                     else:
                         self._session_unconfirmed_shutdown = report
+                        self._op_failed_shutdown_attempts.append(
+                            self._failed_attempt_from_report(report)
+                        )
+                        for t_err in self.extract_transition_faults(report):
+                            if t_err not in self._op_transition_errors:
+                                self._op_transition_errors.append(t_err)
+                        if "PRE_ZERO_FAILED" in report.steps_executed:
+                            self._op_saw_pre_zero_failed = True
                     try:
                         _run_step_with_ki_retry(self._sync_session_latch_identity)
                         _run_step_with_ki_retry(

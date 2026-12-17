@@ -283,6 +283,28 @@ def _validate_status_metadata(
                             "status.json shutdown_report claims confirmed_safe=True despite "
                             f"non-empty or invalid errors={sd_errors_raw!r}"
                         )
+                    raw_fa = sd_rep.get("failed_attempts")
+                    if raw_fa is not None:
+                        if not isinstance(raw_fa, list) or any(
+                            not isinstance(item, dict) for item in raw_fa
+                        ):
+                            errors.append(
+                                "status.json shutdown_report.failed_attempts must be a list of "
+                                f"objects, got {raw_fa!r}"
+                            )
+                        else:
+                            for idx_fa, item in enumerate(raw_fa):
+                                fa_steps = item.get("steps_executed") or ()
+                                fa_trans = item.get("transition_errors") or ()
+                                if (isinstance(fa_trans, list) and len(fa_trans) > 0) or (
+                                    isinstance(fa_steps, list)
+                                    and "PRE_ZERO_FAILED" in fa_steps
+                                ):
+                                    errors.append(
+                                        "status.json shutdown_report claims confirmed_safe=True "
+                                        f"despite transition failure in failed_attempts[{idx_fa}]"
+                                    )
+                                    break
                     sd_reason = sd_rep.get("reason")
                     inv_raw = manifest.get("inventory")
                     inv_dict = inv_raw if isinstance(inv_raw, dict) else {}
@@ -4712,3 +4734,88 @@ class RunStore:
             manifest_valid=manifest_valid,
             shutdown_verified=shutdown_verified,
         )
+
+
+def reconstruct_legacy_point_validity(report: RecoveryReport) -> pd.Series | None:
+    """Restore per-row point validity from verified raw chunk files for legacy archives."""
+    df = report.dataframe
+    if (
+        df.empty
+        or "is_point_valid" in df.columns
+        or not report.manifest_valid
+        or "chunk_id" not in df.columns
+        or "point_index" not in df.columns
+    ):
+        return None
+    try:
+        spec = _build_recovery_spec(report.manifest)
+    except Exception:
+        return None
+
+    run_root = report.run_dir.resolve()
+    validity_map: dict[tuple[int, int], bool] = {}
+    verified_chunks: set[int] = set()
+    for rec in report.committed_chunks:
+        raw_cid = rec.get("chunk_id")
+        if isinstance(raw_cid, bool) or not isinstance(raw_cid, int):
+            continue
+        raw_rc = rec.get("row_count", 0)
+        if (
+            _is_forensic_only_record(rec)
+            or isinstance(raw_rc, bool)
+            or not isinstance(raw_rc, int)
+            or raw_rc <= 0
+        ):
+            continue
+        raw_rel = rec.get("raw_file")
+        expected_sha = rec.get("raw_sha256")
+        if not isinstance(raw_rel, str) or not raw_rel.strip():
+            continue
+        if not isinstance(expected_sha, str) or not expected_sha:
+            continue
+        raw_path = report.run_dir / raw_rel
+        try:
+            if (
+                raw_path.is_symlink()
+                or not raw_path.is_file()
+                or run_root not in raw_path.resolve().parents
+            ):
+                continue
+            raw_bytes = raw_path.read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+            continue
+        rebuilt_df, _raw_errs = _rebuild_single_chunk_from_raw(
+            rec,
+            raw_bytes,
+            spec,
+            emit_coord_errors=False,
+            raw_label=raw_rel,
+        )
+        if rebuilt_df is None or "is_point_valid" not in rebuilt_df.columns:
+            continue
+        verified_chunks.add(raw_cid)
+        for pidx, pval in zip(
+            rebuilt_df["point_index"].tolist(),
+            rebuilt_df["is_point_valid"].fillna(False).astype(bool).tolist(),
+        ):
+            validity_map[(raw_cid, int(pidx))] = bool(pval)
+
+    if not verified_chunks:
+        return None
+
+    restored: list[bool] = []
+    for cid_val, pidx_val in zip(df["chunk_id"].tolist(), df["point_index"].tolist()):
+        if isinstance(cid_val, bool) or not isinstance(cid_val, (int, float)):
+            restored.append(True)
+            continue
+        cid_int = int(cid_val)
+        if cid_int not in verified_chunks:
+            restored.append(True)
+            continue
+        if isinstance(pidx_val, bool) or not isinstance(pidx_val, (int, float)):
+            restored.append(False)
+            continue
+        restored.append(validity_map.get((cid_int, int(pidx_val)), False))
+    return pd.Series(restored, index=df.index, dtype=bool)

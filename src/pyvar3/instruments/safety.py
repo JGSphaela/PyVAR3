@@ -1989,6 +1989,7 @@ class ShutdownReport:
     abort_latency_s: float | None = None
     disconnect_verified: bool | None = None
     transition_errors: tuple[str, ...] = field(default_factory=tuple)
+    failed_attempts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     timestamp_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -2006,6 +2007,7 @@ class ShutdownReport:
             "abort_latency_s": self.abort_latency_s,
             "disconnect_verified": self.disconnect_verified,
             "transition_errors": list(self.transition_errors),
+            "failed_attempts": [dict(a) for a in self.failed_attempts],
             "timestamp_utc": self.timestamp_utc,
         }
 
@@ -2064,6 +2066,24 @@ class ShutdownReport:
                 f"last_report.transition_errors must be a list or null, got "
                 f"{type(trans_raw).__name__}"
             )
+        attempts_raw = data.get("failed_attempts")
+        if attempts_raw is None:
+            failed_attempts: tuple[dict[str, Any], ...] = ()
+        elif isinstance(attempts_raw, (list, tuple)):
+            parsed_attempts: list[dict[str, Any]] = []
+            for item in attempts_raw:
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"last_report.failed_attempts entries must be objects, got "
+                        f"{type(item).__name__}"
+                    )
+                parsed_attempts.append(dict(item))
+            failed_attempts = tuple(parsed_attempts)
+        else:
+            raise ValueError(
+                f"last_report.failed_attempts must be a list or null, got "
+                f"{type(attempts_raw).__name__}"
+            )
         return cls(
             confirmed_safe=bool(data.get("confirmed_safe", False)),
             reason=str(data.get("reason", "")),
@@ -2078,6 +2098,7 @@ class ShutdownReport:
             abort_latency_s=abort_latency_s,
             disconnect_verified=disconnect_verified,
             transition_errors=transition_errors,
+            failed_attempts=failed_attempts,
             timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
         )
 

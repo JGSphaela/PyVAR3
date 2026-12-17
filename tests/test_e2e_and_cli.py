@@ -1729,54 +1729,63 @@ def test_hil_resistor_rejects_piecewise_ten_x_outlier_despite_valid_median(tmp_p
 
 def test_resistor_hil_rejects_wrong_source_grid_and_abort_close_failure(tmp_path):
     # 1. Synthetic 1 kOhm response returning 0.0 V + ten 0.05 V points (consistent I=V/R at 0.05 V)
-    #    MUST fail grid coverage despite all 10 nonzero points passing Ohm's law!
-    sweep_idx = {"n": 0}
+    #    MUST fail grid coverage AND stop bring-up early before running remaining sweeps!
+    for fmt_key, target_idx in (("fmt_21_sweep", 0), ("fmt_11_sweep", 1)):
+        sweep_idx = {"n": 0}
 
-    def _wrong_grid_factory(_res, _to):
-        idx = sweep_idx["n"]
-        sweep_idx["n"] += 1
-        emu = FlexInstrumentEmulator(
+        def _wrong_grid_factory(_res, _to, _target_idx=target_idx, _sweep_idx=sweep_idx):
+            idx = _sweep_idx["n"]
+            _sweep_idx["n"] += 1
+            emu = FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+            tr = MockVisaTransport(emu)
+            orig_read = tr.read
+
+            def _skewed_grid_read() -> str:
+                payload = orig_read()
+                if idx == _target_idx and _target_idx == 0 and "WDv" in payload:
+                    tokens = ["000DI+0.000000E+00,000EI+0.000000E+00,  WDv+0.000000E+00"]
+                    for step_i in range(1, 11):
+                        boundary = "E" if step_i == 10 else "W"
+                        tokens.append(
+                            f"000DI+5.000000E-05,000EI-5.000000E-05,  {boundary}Dv+0.050000E+00"
+                        )
+                    return ",".join(tokens) + "\r\n"
+                if idx == _target_idx and _target_idx == 1 and "WDV" in payload:
+                    tokens = ["NDI+0.000000E+00,NEI+0.000000E+00,WDV+0.000000E+00"]
+                    for step_i in range(1, 11):
+                        boundary = "E" if step_i == 10 else "W"
+                        tokens.append(
+                            f"NDI+5.000000E-05,NEI-5.000000E-05,{boundary}DV+0.050000E+00"
+                        )
+                    return ",".join(tokens) + "\r\n"
+                return payload
+
+            tr.read = _skewed_grid_read  # type: ignore[method-assign]
+            return tr
+
+        grid_rep = run_resistor_hil(
+            f"MOCK::HIL_WRONG_GRID::{fmt_key}",
             family=InstrumentFamily.E5270B,
-            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            force_slot=4,
+            sense_slot=5,
+            expected_ohms=1000.0,
+            confirm_sacrificial_load=True,
+            out_dir=tmp_path / f"hil_wrong_grid_{fmt_key}",
+            transport_factory=_wrong_grid_factory,
         )
-        tr = MockVisaTransport(emu)
-        orig_read = tr.read
+        assert grid_rep["overall_pass"] is False
+        assert grid_rep["stopped_early"] is True
+        assert sweep_idx["n"] == target_idx + 1
+        if target_idx == 0:
+            assert grid_rep["checks"]["fmt_11_sweep"]["skipped"] is True
+        else:
+            assert grid_rep["checks"]["fmt_21_sweep"]["within_tolerance"] is True
+        assert grid_rep["checks"]["compliance_flag_check"]["skipped"] is True
+        assert grid_rep["checks"]["active_abort_check"]["skipped"] is True
 
-        def _skewed_grid_read() -> str:
-            payload = orig_read()
-            if idx == 0 and "WDv" in payload:
-                tokens = ["000DI+0.000000E+00,000EI+0.000000E+00,  WDv+0.000000E+00"]
-                for step_i in range(1, 11):
-                    boundary = "E" if step_i == 10 else "W"
-                    tokens.append(
-                        f"000DI+5.000000E-05,000EI-5.000000E-05,  {boundary}Dv+0.050000E+00"
-                    )
-                return ",".join(tokens) + "\r\n"
-            if idx == 1 and "WDV" in payload:
-                tokens = ["NDI+0.000000E+00,NEI+0.000000E+00,WDV+0.000000E+00"]
-                for step_i in range(1, 11):
-                    boundary = "E" if step_i == 10 else "W"
-                    tokens.append(
-                        f"NDI+5.000000E-05,NEI-5.000000E-05,{boundary}DV+0.050000E+00"
-                    )
-                return ",".join(tokens) + "\r\n"
-            return payload
-
-        tr.read = _skewed_grid_read  # type: ignore[method-assign]
-        return tr
-
-    grid_rep = run_resistor_hil(
-        "MOCK::HIL_WRONG_GRID",
-        family=InstrumentFamily.E5270B,
-        force_slot=4,
-        sense_slot=5,
-        expected_ohms=1000.0,
-        confirm_sacrificial_load=True,
-        out_dir=tmp_path / "hil_wrong_grid",
-        transport_factory=_wrong_grid_factory,
-    )
-    assert grid_rep["overall_pass"] is False
-    for fmt_key in ("fmt_21_sweep", "fmt_11_sweep"):
         chk = grid_rep["checks"][fmt_key]
         assert chk["abort_mode"] == "source_grid_mismatch"
         assert chk["archive_clean"] is False
@@ -2749,3 +2758,213 @@ def test_review_6371868258_golden_auto_abort_rejects_hidden_anomalies(tmp_path):
             transport_factory=_corrupt_abort_factory,
         )
     assert not gold_dest.exists()
+
+
+def test_review_6387408395_cli_example_hil_and_golden_evidence(tmp_path, capsys, monkeypatch):
+    """Verify Review #6387408395 Findings 1c (HIL), 2c (CLI), 3a (example), 4a, and 4b."""
+    import importlib.util
+
+    from pyvar3.exceptions import PlanValidationError, TransportError
+
+    # 1c (bring-up): Unexpected hardware abort in fmt_21_sweep stops run_resistor_hil immediately.
+    xe_calls_hil = {"n": 0}
+
+    def _hil_post_read_abort_factory(_res, _to):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        orig_w = tr.write
+        orig_rr = tr.read_raw
+        orig_stb = tr.read_stb
+        flag = {"seen": False}
+
+        def _w(cmd: str) -> None:
+            if cmd.strip() == "XE":
+                xe_calls_hil["n"] += 1
+            orig_w(cmd)
+
+        def _rr() -> bytes:
+            flag["seen"] = True
+            return orig_rr()
+
+        def _stb() -> int:
+            val = orig_stb()
+            if flag["seen"]:
+                flag["seen"] = False
+                return val | 128
+            return val
+
+        tr.write = _w  # type: ignore[method-assign]
+        tr.read_raw = _rr  # type: ignore[method-assign]
+        tr.read_stb = _stb  # type: ignore[method-assign]
+        return tr
+
+    hil_early = run_resistor_hil(
+        "MOCK::R43_HIL_STOP",
+        family=InstrumentFamily.E5270B,
+        force_slot=4,
+        sense_slot=5,
+        expected_ohms=1000.0,
+        confirm_sacrificial_load=True,
+        out_dir=tmp_path / "hil_stop",
+        transport_factory=_hil_post_read_abort_factory,
+    )
+    assert hil_early["overall_pass"] is False
+    assert hil_early["stopped_early"] is True
+    assert hil_early["stop_reason"]
+    assert xe_calls_hil["n"] == 1
+    assert hil_early["checks"]["fmt_11_sweep"]["skipped"] is True
+    assert hil_early["checks"]["compliance_flag_check"]["skipped"] is True
+    assert hil_early["checks"]["active_abort_check"]["skipped"] is True
+
+    # 2c (CLI): Aborted `pyvar3 run` exits 130 when OFF confirmed vs 2 + CRITICAL warning when OFF
+    #           is unconfirmed.
+    nmos_plan = EXAMPLES_DIR / "e5270b_nmos_idvg.json"
+
+    def _run_cli_abort(confirmed_off: bool, tag: str) -> tuple[int, str]:
+        def _abort_run(*_a, **_kw):
+            rep = ShutdownReport(
+                confirmed_safe=confirmed_off,
+                reason="test_abort",
+                errors=() if confirmed_off else ("CL failed",),
+            )
+            raise MeasurementAbortedError(
+                f"aborted {tag}",
+                mode="active_abort",
+                shutdown_report=rep,
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr("pyvar3.cli.SweepEngine.run", _abort_run)
+            rc = cli_main(
+                ["run", str(nmos_plan), "--resource", "sim://e5270b", "--out-dir", str(tmp_path)]
+            )
+        captured = capsys.readouterr()
+        return rc, captured.err
+
+    rc_conf, err_conf = _run_cli_abort(True, "confirmed")
+    assert rc_conf == 130
+    assert "UNKNOWN_OUTPUT_STATE" not in err_conf
+
+    rc_unconf, err_unconf = _run_cli_abort(False, "unconfirmed")
+    assert rc_unconf == 2
+    assert "CRITICAL" in err_unconf
+    assert "UNKNOWN_OUTPUT_STATE" in err_unconf
+    assert "pyvar3 safe-shutdown" in err_unconf
+
+    # 3a (Example): examples/run_e5270b_headless.py rejects duplicate protection keys pre-VISA I/O.
+    dup_plan = tmp_path / "dup_protection.json"
+    raw_nmos = nmos_plan.read_text(encoding="utf-8")
+    dup_text = raw_nmos.replace(
+        '"max_abs_current_by_role": {',
+        '"max_abs_current_by_role": {\n      "Gate": 1.0,\n      "Gate": 0.001,',
+        1,
+    )
+    assert dup_text != raw_nmos
+    dup_plan.write_text(dup_text, encoding="utf-8")
+    ex_path = Path(__file__).resolve().parent.parent / "examples" / "run_e5270b_headless.py"
+    spec_ex = importlib.util.spec_from_file_location("run_e5270b_headless_mod", ex_path)
+    assert spec_ex is not None and spec_ex.loader is not None
+    mod_ex = importlib.util.module_from_spec(spec_ex)
+    spec_ex.loader.exec_module(mod_ex)
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "argv", ["run_e5270b_headless.py", "--plan", str(dup_plan)])
+        with pytest.raises(PlanValidationError, match="Duplicate JSON key"):
+            mod_ex.main()
+
+    # 4a (Golden evidence retention): Failed run_capture_golden preserves non-empty _raw_runs
+    #    outside out_dir with exception note / preserved_raw_runs_dir & cleans stage/out_dir.
+    fail_gold_idx = {"n": 0}
+
+    def _fail_at_5_factory(_res, _to):
+        idx = fail_gold_idx["n"]
+        fail_gold_idx["n"] += 1
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        tr = MockVisaTransport(emu)
+        if idx == 5:
+            orig_xe_w = tr.write
+
+            def _boom_on_xe(cmd: str) -> None:
+                if cmd.strip() == "XE":
+                    raise TransportError("injected XE failure on scenario 5")
+                orig_xe_w(cmd)
+
+            tr.write = _boom_on_xe  # type: ignore[method-assign]
+        return tr
+
+    gold_ret_dest = tmp_path / "gold_retain"
+    with pytest.raises(TransportError, match="injected XE failure on scenario 5") as exc_gold:
+        run_capture_golden(
+            "MOCK::R43_GOLD_RETAIN",
+            family=InstrumentFamily.E5270B,
+            force_slot=4,
+            sense_slot=5,
+            out_dir=gold_ret_dest,
+            expected_ohms=1000.0,
+            max_v=0.5,
+            icomp_a=0.01,
+            confirm_sacrificial_load=True,
+            transport_factory=_fail_at_5_factory,
+        )
+    preserved_dir = getattr(exc_gold.value, "preserved_raw_runs_dir", None)
+    assert isinstance(preserved_dir, Path)
+    assert preserved_dir.is_dir()
+    assert preserved_dir.name.startswith("gold_retain.failed-runs-")
+    assert preserved_dir.parent == tmp_path
+    assert any(preserved_dir.iterdir())
+    assert not gold_ret_dest.exists()
+    assert not any(p.name.startswith(".staging-") for p in tmp_path.iterdir())
+
+    # 4b (Golden auto-abort validation): Reject <2 points, invalid pre-trigger status, and Return
+    #    current exceeding clamp on auto-abort scenario.
+    for inject_mode in ("one_point", "bad_pre_status", "return_over_clamp"):
+        idx_4b = {"n": 0}
+
+        def _bad_auto_abort_4b(_res, _to, _m=inject_mode, _idx=idx_4b):
+            cur_i = _idx["n"]
+            _idx["n"] += 1
+            emu = FlexInstrumentEmulator(
+                family=InstrumentFamily.E5270B,
+                dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+            )
+            tr = MockVisaTransport(emu)
+            if cur_i == 6:
+                orig_rr = tr.read_raw
+
+                def _tamper_4b(_orig=orig_rr, _mode=_m) -> bytes:
+                    raw = _orig().decode("ascii")
+                    if _mode == "one_point":
+                        # Keep only the final compliance trigger point (< 2 points).
+                        toks = raw.strip().split(",")
+                        return (",".join(toks[-3:]) + "\r\n").encode("ascii")
+                    if _mode == "bad_pre_status":
+                        # Corrupt point 0 status 000 -> 001 (A/D overflow) on Force channel.
+                        return raw.replace("000DI+", "001DI+", 1).encode("ascii")
+                    # Corrupt Return channel current on pre-trigger point to exceed clamp bound.
+                    return raw.replace("000EI-1.000000E-04", "000EI-5.000000E-03", 1).encode(
+                        "ascii"
+                    )
+
+                tr.read_raw = _tamper_4b  # type: ignore[method-assign]
+            return tr
+
+        dest_4b = tmp_path / f"gold_4b_{inject_mode}"
+        with pytest.raises((ProtocolError, MeasurementAbortedError)):
+            run_capture_golden(
+                f"MOCK::R43_4B::{inject_mode}",
+                family=InstrumentFamily.E5270B,
+                force_slot=4,
+                sense_slot=5,
+                out_dir=dest_4b,
+                expected_ohms=1000.0,
+                max_v=0.5,
+                icomp_a=0.01,
+                confirm_sacrificial_load=True,
+                transport_factory=_bad_auto_abort_4b,
+            )
+        assert not dest_4b.exists()

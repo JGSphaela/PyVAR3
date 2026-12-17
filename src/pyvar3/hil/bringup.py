@@ -519,6 +519,7 @@ def run_resistor_hil(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     checks: dict[str, Any] = {}
+    aborted_early_reason: str | None = None
 
     # 1. Sweep under primary format (FMT 21 for E5270B, FMT 11 for B1500) + alternate format.
     formats = [21, 11] if family == InstrumentFamily.E5270B else [11, 21]
@@ -757,170 +758,207 @@ def run_resistor_hil(
             "within_tolerance": within_tol,
             "shutdown_confirmed": shutdown_confirmed,
         }
+        if abort_mode is not None or not shutdown_confirmed:
+            aborted_early_reason = (
+                f"fmt_{fmt}_sweep stopped unexpectedly "
+                f"(abort_mode={abort_mode!r}, shutdown_confirmed={shutdown_confirmed})"
+            )
+            break
 
-    # 2. Compliance flag & current-clamp verification (tight low Force compliance without abort).
-    backend_comp = _make_backend(resource, family, transport_factory=transport_factory)
-    comp_plan = _resistor_plan(
-        family=family,
-        force_slot=force_slot,
-        sense_slot=sense_slot,
-        start_v=0.0,
-        stop_v=max_v,
-        steps=6,
-        icomp_a=tight_icomp,
-        return_icomp_a=icomp_a,
-        output_format=formats[0],
-        auto_abort=False,
-        max_abs_v=max_v,
-    )
-    comp_abort_mode: str | None = None
-    comp_close_errors: tuple[str, ...] = ()
-    comp_shutdown_confirmed = False
-    comp_run_dir: Path | None = None
-    try:
-        comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
-        comp_run_dir = comp_res.run_dir
-        comp_shutdown_confirmed = comp_res.shutdown_report.confirmed_safe
-        comp_close_errors = tuple(comp_res.close_errors)
-    except MeasurementAbortedError as exc:
-        comp_abort_mode = exc.mode
-        comp_run_dir = exc.run_dir
-        comp_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
-        if exc.shutdown_report is not None:
-            comp_shutdown_confirmed = exc.shutdown_report.confirmed_safe
+    for fmt in formats:
+        if f"fmt_{fmt}_sweep" not in checks:
+            checks[f"fmt_{fmt}_sweep"] = {
+                "skipped": True,
+                "skip_reason": aborted_early_reason,
+                "within_tolerance": False,
+                "grid_matched": False,
+                "archive_clean": False,
+                "shutdown_confirmed": False,
+            }
 
-    comp_rec = RunStore.recover(comp_run_dir) if comp_run_dir is not None else None
-    comp_df = comp_rec.dataframe if comp_rec is not None else None
-    comp_archive_clean = bool(comp_rec is not None and comp_rec.is_clean)
-    comp_eval = _evaluate_resistor_compliance(
-        comp_df,
-        expected_ohms=expected_ohms,
-        tight_icomp=tight_icomp,
-        tolerance_pct=tolerance_pct,
-        noise_floor_a=noise_floor_a,
-        zero_i_tol_a=zero_i_tol_a,
-        expected_rows=6,
-    )
-
-    checks["compliance_flag_check"] = {
-        "abort_mode": comp_abort_mode,
-        "tight_icomp_a": comp_eval["tight_icomp_a"],
-        "clamp_tolerance_a": comp_eval["clamp_tolerance_a"],
-        "compliance_points_detected": comp_eval["compliance_points_detected"],
-        "local_force_compliance_points": comp_eval["local_force_compliance_points"],
-        "unexpected_return_local_compliance_points": comp_eval[
-            "unexpected_return_local_compliance_points"
-        ],
-        "expected_pre_clamp_points": comp_eval["expected_pre_clamp_points"],
-        "pre_clamp_points_verified": comp_eval["pre_clamp_points_verified"],
-        "pre_clamp_ohmic_clean": comp_eval["pre_clamp_ohmic_clean"],
-        "transition_points_clean": comp_eval["transition_points_clean"],
-        "expected_clamped_points": comp_eval["expected_clamped_points"],
-        "clamped_points_verified": comp_eval["clamped_points_verified"],
-        "zero_v_compliance_clean": comp_eval["zero_v_compliance_clean"],
-        "all_points_valid": comp_eval["all_points_valid"],
-        "max_observed_force_current_a": comp_eval["max_observed_force_current_a"],
-        "max_observed_return_current_a": comp_eval["max_observed_return_current_a"],
-        "clamp_current_within_tolerance": comp_eval["clamp_current_within_tolerance"],
-        "archive_clean": comp_archive_clean,
-        "shutdown_confirmed": comp_shutdown_confirmed,
-        "close_errors": list(comp_close_errors),
-        "passed": bool(
-            comp_abort_mode is None
-            and comp_eval["ok"]
-            and comp_shutdown_confirmed
-            and comp_archive_clean
-            and not comp_close_errors
-        ),
-    }
-
-    # 3. Deterministic in-flight active abort verification (triggered only after XE is in flight).
-    backend_abort = _make_backend(resource, family, transport_factory=transport_factory)
-    abort_plan = _resistor_plan(
-        family=family,
-        force_slot=force_slot,
-        sense_slot=sense_slot,
-        start_v=0.0,
-        stop_v=max_v,
-        steps=101,
-        icomp_a=icomp_a,
-        output_format=formats[0],
-        step_delay_s=0.02,
-        max_abs_v=max_v,
-    )
-    token = CancellationToken()
-    xe_observed_in_flight = False
-
-    def _abort_when_in_flight() -> None:
-        nonlocal xe_observed_in_flight
-        xe_observed_in_flight = True
-        token.request_active_abort("HIL in-flight abort verification")
-
-    abort_caught = False
-    abort_shutdown_ok = False
-    abort_latency: float | None = None
-    abort_escalated = False
-    sweep_interrupted = False
-    salvaged_points: int | None = None
-    expected_points: int | None = None
-    abort_readback_ok = False
-    abort_readback_error: str | None = None
-    abort_close_errors: tuple[str, ...] = ()
-    try:
-        SweepEngine(backend_abort).run(
-            abort_plan,
-            out_root,
-            cancel_token=token,
-            on_xe_in_flight=_abort_when_in_flight,
+    if aborted_early_reason is None:
+        # 2. Compliance flag & current-clamp verification (tight low Force compliance).
+        backend_comp = _make_backend(resource, family, transport_factory=transport_factory)
+        comp_plan = _resistor_plan(
+            family=family,
+            force_slot=force_slot,
+            sense_slot=sense_slot,
+            start_v=0.0,
+            stop_v=max_v,
+            steps=6,
+            icomp_a=tight_icomp,
+            return_icomp_a=icomp_a,
+            output_format=formats[0],
+            auto_abort=False,
+            max_abs_v=max_v,
         )
-    except MeasurementAbortedError as exc:
-        abort_caught = True
-        sweep_interrupted = exc.sweep_interrupted
-        salvaged_points = exc.salvaged_points
-        expected_points = exc.expected_points
-        abort_readback_ok = exc.abort_readback_ok
-        abort_readback_error = exc.abort_readback_error
-        abort_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
-        if exc.shutdown_report is not None:
-            abort_shutdown_ok = exc.shutdown_report.confirmed_safe
-            abort_latency = exc.shutdown_report.abort_latency_s
-            abort_escalated = exc.shutdown_report.abort_escalated_to_device_clear
+        comp_abort_mode: str | None = None
+        comp_close_errors: tuple[str, ...] = ()
+        comp_shutdown_confirmed = False
+        comp_run_dir: Path | None = None
+        try:
+            comp_res = SweepEngine(backend_comp).run(comp_plan, out_root)
+            comp_run_dir = comp_res.run_dir
+            comp_shutdown_confirmed = comp_res.shutdown_report.confirmed_safe
+            comp_close_errors = tuple(comp_res.close_errors)
+        except MeasurementAbortedError as exc:
+            comp_abort_mode = exc.mode
+            comp_run_dir = exc.run_dir
+            comp_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
+            if exc.shutdown_report is not None:
+                comp_shutdown_confirmed = exc.shutdown_report.confirmed_safe
 
-    abort_release_ok = len(abort_close_errors) == 0
-    abort_passed = bool(
-        xe_observed_in_flight
-        and abort_caught
-        and sweep_interrupted
-        and abort_shutdown_ok
-        and abort_release_ok
-        and (
-            abort_escalated
-            or (
-                abort_readback_ok
-                and salvaged_points is not None
-                and expected_points is not None
-                and salvaged_points < expected_points
+        comp_rec = RunStore.recover(comp_run_dir) if comp_run_dir is not None else None
+        comp_df = comp_rec.dataframe if comp_rec is not None else None
+        comp_archive_clean = bool(comp_rec is not None and comp_rec.is_clean)
+        comp_eval = _evaluate_resistor_compliance(
+            comp_df,
+            expected_ohms=expected_ohms,
+            tight_icomp=tight_icomp,
+            tolerance_pct=tolerance_pct,
+            noise_floor_a=noise_floor_a,
+            zero_i_tol_a=zero_i_tol_a,
+            expected_rows=6,
+        )
+
+        checks["compliance_flag_check"] = {
+            "abort_mode": comp_abort_mode,
+            "tight_icomp_a": comp_eval["tight_icomp_a"],
+            "clamp_tolerance_a": comp_eval["clamp_tolerance_a"],
+            "compliance_points_detected": comp_eval["compliance_points_detected"],
+            "local_force_compliance_points": comp_eval["local_force_compliance_points"],
+            "unexpected_return_local_compliance_points": comp_eval[
+                "unexpected_return_local_compliance_points"
+            ],
+            "expected_pre_clamp_points": comp_eval["expected_pre_clamp_points"],
+            "pre_clamp_points_verified": comp_eval["pre_clamp_points_verified"],
+            "pre_clamp_ohmic_clean": comp_eval["pre_clamp_ohmic_clean"],
+            "transition_points_clean": comp_eval["transition_points_clean"],
+            "expected_clamped_points": comp_eval["expected_clamped_points"],
+            "clamped_points_verified": comp_eval["clamped_points_verified"],
+            "zero_v_compliance_clean": comp_eval["zero_v_compliance_clean"],
+            "all_points_valid": comp_eval["all_points_valid"],
+            "max_observed_force_current_a": comp_eval["max_observed_force_current_a"],
+            "max_observed_return_current_a": comp_eval["max_observed_return_current_a"],
+            "clamp_current_within_tolerance": comp_eval["clamp_current_within_tolerance"],
+            "archive_clean": comp_archive_clean,
+            "shutdown_confirmed": comp_shutdown_confirmed,
+            "close_errors": list(comp_close_errors),
+            "passed": bool(
+                comp_abort_mode is None
+                and comp_eval["ok"]
+                and comp_shutdown_confirmed
+                and comp_archive_clean
+                and not comp_close_errors
+            ),
+        }
+        if comp_abort_mode is not None or not comp_shutdown_confirmed:
+            aborted_early_reason = (
+                "compliance_flag_check stopped unexpectedly "
+                f"(abort_mode={comp_abort_mode!r}, shutdown_confirmed={comp_shutdown_confirmed})"
+            )
+    else:
+        checks["compliance_flag_check"] = {
+            "skipped": True,
+            "skip_reason": aborted_early_reason,
+            "passed": False,
+        }
+
+    if aborted_early_reason is None:
+        # 3. Deterministic in-flight active abort check (triggered after XE is in flight).
+        backend_abort = _make_backend(resource, family, transport_factory=transport_factory)
+        abort_plan = _resistor_plan(
+            family=family,
+            force_slot=force_slot,
+            sense_slot=sense_slot,
+            start_v=0.0,
+            stop_v=max_v,
+            steps=101,
+            icomp_a=icomp_a,
+            output_format=formats[0],
+            step_delay_s=0.02,
+            max_abs_v=max_v,
+        )
+        token = CancellationToken()
+        xe_observed_in_flight = False
+
+        def _abort_when_in_flight() -> None:
+            nonlocal xe_observed_in_flight
+            xe_observed_in_flight = True
+            token.request_active_abort("HIL in-flight abort verification")
+
+        abort_caught = False
+        abort_shutdown_ok = False
+        abort_latency: float | None = None
+        abort_escalated = False
+        sweep_interrupted = False
+        salvaged_points: int | None = None
+        expected_points: int | None = None
+        abort_readback_ok = False
+        abort_readback_error: str | None = None
+        abort_close_errors: tuple[str, ...] = ()
+        try:
+            SweepEngine(backend_abort).run(
+                abort_plan,
+                out_root,
+                cancel_token=token,
+                on_xe_in_flight=_abort_when_in_flight,
+            )
+        except MeasurementAbortedError as exc:
+            abort_caught = True
+            sweep_interrupted = exc.sweep_interrupted
+            salvaged_points = exc.salvaged_points
+            expected_points = exc.expected_points
+            abort_readback_ok = exc.abort_readback_ok
+            abort_readback_error = exc.abort_readback_error
+            abort_close_errors = tuple(getattr(exc, "close_errors", ()) or ())
+            if exc.shutdown_report is not None:
+                abort_shutdown_ok = exc.shutdown_report.confirmed_safe
+                abort_latency = exc.shutdown_report.abort_latency_s
+                abort_escalated = exc.shutdown_report.abort_escalated_to_device_clear
+
+        abort_release_ok = len(abort_close_errors) == 0
+        abort_passed = bool(
+            xe_observed_in_flight
+            and abort_caught
+            and sweep_interrupted
+            and abort_shutdown_ok
+            and abort_release_ok
+            and (
+                abort_escalated
+                or (
+                    abort_readback_ok
+                    and salvaged_points is not None
+                    and expected_points is not None
+                    and salvaged_points < expected_points
+                )
             )
         )
-    )
-    checks["active_abort_check"] = {
-        "xe_observed_in_flight": xe_observed_in_flight,
-        "aborted_mid_sweep": abort_caught,
-        "interrupted_by_ab_or_dcl": sweep_interrupted,
-        "escalated_to_device_clear": abort_escalated,
-        "readback_ok": abort_readback_ok,
-        "readback_error": abort_readback_error,
-        "salvaged_points": salvaged_points,
-        "expected_points": expected_points,
-        "shutdown_confirmed": abort_shutdown_ok,
-        "session_released": abort_release_ok,
-        "close_errors": list(abort_close_errors),
-        "abort_latency_s": abort_latency,
-        "passed": abort_passed,
-    }
+        checks["active_abort_check"] = {
+            "xe_observed_in_flight": xe_observed_in_flight,
+            "aborted_mid_sweep": abort_caught,
+            "interrupted_by_ab_or_dcl": sweep_interrupted,
+            "escalated_to_device_clear": abort_escalated,
+            "readback_ok": abort_readback_ok,
+            "readback_error": abort_readback_error,
+            "salvaged_points": salvaged_points,
+            "expected_points": expected_points,
+            "shutdown_confirmed": abort_shutdown_ok,
+            "session_released": abort_release_ok,
+            "close_errors": list(abort_close_errors),
+            "abort_latency_s": abort_latency,
+            "passed": abort_passed,
+        }
+    else:
+        checks["active_abort_check"] = {
+            "skipped": True,
+            "skip_reason": aborted_early_reason,
+            "passed": False,
+        }
 
     overall_pass = (
-        all(checks[f"fmt_{f}_sweep"]["within_tolerance"] for f in formats)
+        aborted_early_reason is None
+        and all(checks[f"fmt_{f}_sweep"]["within_tolerance"] for f in formats)
         and all(checks[f"fmt_{f}_sweep"]["grid_matched"] for f in formats)
         and all(checks[f"fmt_{f}_sweep"]["archive_clean"] for f in formats)
         and all(checks[f"fmt_{f}_sweep"]["shutdown_confirmed"] for f in formats)
@@ -931,6 +969,8 @@ def run_resistor_hil(
         "resource": resource,
         "family": family.value,
         "expected_ohms": expected_ohms,
+        "stopped_early": aborted_early_reason is not None,
+        "stop_reason": aborted_early_reason,
         "overall_pass": overall_pass,
         "checks": checks,
     }
@@ -1592,6 +1632,7 @@ def run_capture_golden(
                         bad_anomalies
                         or parsed_raw.incomplete_reason
                         not in (None, "auto_aborted_sentinel", "point_count_mismatch")
+                        or len(parsed_raw.points) < 2
                         or len(parsed_raw.points) > rec_schema.expected_points
                         or len(rec.dataframe) != len(parsed_raw.points)
                         or any(
@@ -1605,28 +1646,105 @@ def run_capture_golden(
                             + ("; ".join(bad_anomalies) or str(parsed_raw.incomplete_reason))
                         )
                     clamp_tol_gold = max(0.05, 0.15) * tight_icomp + gold_noise_floor_a
-                    max_valid_fi = (
-                        float(
-                            rec.dataframe.loc[
-                                rec.dataframe["valid_Force_I"].fillna(False).astype(bool),
-                                "meas_Force_I_A",
-                            ]
-                            .abs()
-                            .max()
+                    df_gold = rec.dataframe
+                    for pre_idx in range(len(parsed_raw.points) - 1):
+                        pt_pre = parsed_raw.points[pre_idx]
+                        f_pre = pt_pre.measurements.get(force_slot)
+                        r_pre = pt_pre.measurements.get(sense_slot)
+                        if (
+                            f_pre is None
+                            or r_pre is None
+                            or not f_pre.is_valid
+                            or not r_pre.is_valid
+                            or f_pre.is_sentinel_overflow
+                            or r_pre.is_sentinel_overflow
+                            or f_pre.compliance_hit
+                            or r_pre.compliance_hit
+                            or not math.isfinite(float(f_pre.numeric_value))
+                            or not math.isfinite(float(r_pre.numeric_value))
+                        ):
+                            raise ProtocolError(
+                                f"Golden capture scenario {label!r} pre-trigger point {pre_idx} "
+                                "contains invalid, overflow, or compliance status"
+                            )
+                        row_pre = df_gold.iloc[pre_idx]
+                        has_pt_col = "is_point_valid" in df_gold.columns
+                        if (
+                            (has_pt_col and not bool(row_pre.get("is_point_valid", False)))
+                            or not bool(row_pre.get("valid_Force_I", False))
+                            or not bool(row_pre.get("valid_Return_I", False))
+                        ):
+                            raise ProtocolError(
+                                f"Golden capture scenario {label!r} pre-trigger row {pre_idx} "
+                                "is not valid across both Force and Return channels"
+                            )
+                        v_pre = float(
+                            pt_pre.source_value
+                            if pt_pre.source_value is not None
+                            else row_pre["set_Force_V"]
                         )
-                        if "valid_Force_I" in rec.dataframe.columns
-                        and bool(rec.dataframe["valid_Force_I"].fillna(False).astype(bool).any())
-                        else 0.0
-                    )
+                        fi_pre = float(row_pre["meas_Force_I_A"])
+                        ri_pre = float(row_pre["meas_Return_I_A"])
+                        if (
+                            not math.isfinite(fi_pre)
+                            or not math.isfinite(ri_pre)
+                            or abs(fi_pre) > tight_icomp + clamp_tol_gold
+                            or abs(ri_pre) > tight_icomp + clamp_tol_gold
+                        ):
+                            raise ProtocolError(
+                                f"Golden capture scenario {label!r} pre-trigger point {pre_idx} "
+                                "current exceeds auto-abort clamp bound"
+                            )
+                        if abs(v_pre) <= 1e-6:
+                            if abs(fi_pre) > gold_zero_i_tol_a or abs(ri_pre) > gold_zero_i_tol_a:
+                                raise ProtocolError(
+                                    f"Golden capture scenario {label!r} zero-V point {pre_idx} "
+                                    f"exceeded tolerance ({fi_pre!r}, {ri_pre!r})"
+                                )
+                        elif (abs(v_pre) / (expected_ohms * 0.85)) < (tight_icomp * 0.98):
+                            i_exp_pre = v_pre / expected_ohms
+                            tol_pre = 0.15 * abs(i_exp_pre) + gold_noise_floor_a
+                            if (
+                                abs(fi_pre - i_exp_pre) > tol_pre
+                                or abs((-ri_pre) - i_exp_pre) > tol_pre
+                            ):
+                                raise ProtocolError(
+                                    f"Golden capture scenario {label!r} pre-clamp point {pre_idx} "
+                                    "failed ohmic check across Force/Return channels"
+                                )
+
+                    final_pt = parsed_raw.points[-1]
+                    final_f_tok = final_pt.measurements.get(force_slot)
+                    final_r_tok = final_pt.measurements.get(sense_slot)
                     if (
-                        raw_local_force_hits == 0
-                        or raw_local_ret_hits > 0
-                        or max_valid_fi > tight_icomp + clamp_tol_gold
+                        final_f_tok is None
+                        or final_r_tok is None
+                        or not bool(final_f_tok.status_flags & StatusFlag.THIS_COMPLIANCE)
+                        or bool(final_r_tok.status_flags & StatusFlag.THIS_COMPLIANCE)
                     ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} final auto-abort point lacked "
+                            "Force-only local compliance evidence"
+                        )
+                    if final_f_tok.is_valid and (
+                        not math.isfinite(float(final_f_tok.numeric_value))
+                        or abs(float(final_f_tok.numeric_value)) > tight_icomp + clamp_tol_gold
+                    ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} final Force current exceeded clamp"
+                        )
+                    if final_r_tok.is_valid and (
+                        not math.isfinite(float(final_r_tok.numeric_value))
+                        or abs(float(final_r_tok.numeric_value)) > tight_icomp + clamp_tol_gold
+                    ):
+                        raise ProtocolError(
+                            f"Golden capture scenario {label!r} final Return current exceeded clamp"
+                        )
+                    if raw_local_force_hits == 0 or raw_local_ret_hits > 0:
                         raise ProtocolError(
                             f"Golden capture scenario {label!r} expected local Force auto-abort "
                             f"compliance evidence (local_force={raw_local_force_hits}, "
-                            f"local_return={raw_local_ret_hits}, max_valid_fi={max_valid_fi!r})"
+                            f"local_return={raw_local_ret_hits})"
                         )
 
                 (stage_dir / f"{label}.raw.txt").write_bytes(raw_bytes)
@@ -1648,8 +1766,39 @@ def run_capture_golden(
                 json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             _publish_staged_directory_locked(stage_dir, dest_abs, raw_out_dir=out_dir)
-        except BaseException:
-            if stage_dir.exists():
+        except BaseException as cap_exc:
+            has_raw_runs = runs_dir.is_dir() and any(runs_dir.iterdir())
+            if has_raw_runs:
+                preserved_dir = dest_abs.parent / (
+                    f"{dest_abs.name}.failed-runs-"
+                    f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+                )
+                try:
+                    os.replace(runs_dir, preserved_dir)
+                    _fsync_directory(dest_abs.parent)
+                except OSError:
+                    try:
+                        setattr(cap_exc, "preserved_raw_runs_dir", runs_dir)
+                    except Exception:
+                        pass
+                    attach_exception_note(
+                        cap_exc,
+                        "Preserved raw RunStore evidence from failed golden capture at: "
+                        f"{runs_dir}",
+                    )
+                else:
+                    try:
+                        setattr(cap_exc, "preserved_raw_runs_dir", preserved_dir)
+                    except Exception:
+                        pass
+                    attach_exception_note(
+                        cap_exc,
+                        "Preserved raw RunStore evidence from failed golden capture at: "
+                        f"{preserved_dir}",
+                    )
+                    if stage_dir.exists():
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+            elif stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
             raise
     return dest

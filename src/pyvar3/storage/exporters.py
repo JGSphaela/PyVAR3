@@ -11,7 +11,11 @@ from typing import Any
 import pandas as pd
 
 from pyvar3.exceptions import StorageError
-from pyvar3.storage.run_store import RunStore, _atomic_write_text
+from pyvar3.storage.run_store import (
+    RunStore,
+    _atomic_write_text,
+    reconstruct_legacy_point_validity,
+)
 
 
 def _serialize_derivative_csv_body(df: pd.DataFrame) -> str:
@@ -55,12 +59,14 @@ def export_derivative_csv(
     if not include_invalid and not df.empty:
         valid_cols = [c for c in df.columns if c.startswith("valid_")]
         has_pt_valid = "is_point_valid" in df.columns
-        if has_pt_valid or valid_cols:
-            mask = (
-                df["is_point_valid"].fillna(False).astype(bool)
-                if has_pt_valid
-                else pd.Series(True, index=df.index, dtype=bool)
-            )
+        legacy_pt_valid = None if has_pt_valid else reconstruct_legacy_point_validity(report)
+        if has_pt_valid or legacy_pt_valid is not None or valid_cols:
+            if has_pt_valid:
+                mask = df["is_point_valid"].fillna(False).astype(bool)
+            elif legacy_pt_valid is not None:
+                mask = legacy_pt_valid
+            else:
+                mask = pd.Series(True, index=df.index, dtype=bool)
             if valid_cols:
                 mask = mask & df[valid_cols].fillna(False).astype(bool).all(axis=1)
             df = df.loc[mask].copy()

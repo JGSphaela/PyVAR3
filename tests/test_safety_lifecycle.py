@@ -16124,3 +16124,371 @@ def test_review_6394737227_post_ready_classification_quarantine_and_shutdown_sch
         assert len(rec_nt.status["shutdown_report"]["failed_attempts"]) == 1
     finally:
         b2.close()
+
+
+def test_review_6396245944_parser_rejection_quarantine_and_unpersisted_unknown_retry(tmp_path):
+    """Verify Review #6396245944 Findings 1 and 2 end-to-end."""
+    from pyvar3.experiment.compiler import PlanCompiler
+    from pyvar3.instruments.base import BiasCommandSpec
+
+    def _plan_3pt(*, icomp: float = 0.01, auto_abort: bool = False) -> ExperimentPlan:
+        return ExperimentPlan(
+            name="r45_safety",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(role="Force", slot=4, measure_current=True),
+                TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+            ),
+            inner_sweep=InnerSweepAxis(
+                role="Force",
+                start_v=0.0,
+                stop_v=0.2,
+                steps=3,
+                current_compliance_a=icomp,
+            ),
+            constant_biases=(ConstantBias(role="Sense", voltage_v=0.0, current_compliance_a=0.01),),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+                max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+            ),
+            acquisition=AcquisitionSettings(
+                output_format=21,
+                auto_abort_on_compliance=auto_abort,
+            ),
+        )
+
+    # Finding 1a: Unexpected incomplete parser verdict (source_grid_mismatch on clean frame)
+    # and Finding 1b (isolated sentinel without ERR? 227; ERR? 227 with hidden grid mismatch)
+    # all quarantine _unresolved_operation=True until verified_safe_shutdown().
+    wrong_grid_wire = (
+        b"000DI+0.000000E+00,000EV+0.000000E+00,  WDv+0.000000E+00,"
+        b"000DI+1.000000E-04,000EV+0.000000E+00,  WDv+1.500000E-01,"
+        b"000DI+2.000000E-04,000EV+0.000000E+00,  EDv+2.000000E-01\r\n"
+    )
+    isolated_sentinel_wire = (
+        b"000DI+0.000000E+00,000EV+0.000000E+00,  WDv+0.000000E+00,"
+        b"192DI+199.9999E+99,000EV+0.000000E+00,  EDv+1.000000E-01\r\n"
+    )
+    auto_abort_bad_grid_wire = (
+        b"000DI+0.000000E+00,000EV+0.000000E+00,  WDv+5.000000E-02,"
+        b"192DI+199.9999E+99,000EV+0.000000E+00,  EDv+1.000000E-01\r\n"
+    )
+    for case_name, wire_bytes, fake_nub, inject_227, exp_reason in (
+        ("source_grid_mismatch", wrong_grid_wire, "9", False, "source_grid_mismatch"),
+        ("isolated_sentinel_no_227", isolated_sentinel_wire, "6", False, "auto_aborted_sentinel"),
+        ("auto_abort_with_bad_grid", auto_abort_bad_grid_wire, "6", True, "auto_aborted_sentinel"),
+    ):
+        emu = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=100.0),
+        )
+        tr = MockVisaTransport(emu)
+        b = E5270BBackend(
+            f"MOCK::R45_{case_name}",
+            safety_latch=SafetyLatch(
+                f"MOCK::R45_{case_name}", state_dir=tmp_path / f"l_{case_name}"
+            ),
+            transport_factory=lambda _r, _t, _tr=tr: _tr,
+        )
+        b.connect()
+        try:
+            inv = b.discover_inventory()
+            plan_u = _plan_3pt(icomp=0.01, auto_abort=inject_227)
+            cfg = PlanCompiler.compile(plan_u, inv).execution_config
+            b.initialize_session()
+            b.configure_sweep(cfg)
+
+            orig_q = tr.query
+            orig_rr = tr.read_raw
+            post_ready = {"active": False}
+            orig_stb = tr.read_stb
+
+            def _stb(_orig=orig_stb, _pr=post_ready) -> int:
+                val = _orig()
+                if val & 16:
+                    _pr["active"] = True
+                return val
+
+            def _q(
+                cmd: str,
+                _orig=orig_q,
+                _pr=post_ready,
+                _nub=fake_nub,
+                _i227=inject_227,
+            ) -> str:
+                u = cmd.strip().upper()
+                if _pr["active"]:
+                    if u == "NUB?":
+                        return f"{_nub}\r\n"
+                    if _i227 and u.startswith("ERR?"):
+                        return "227,0,0,0\r\n"
+                return _orig(cmd)
+
+            def _rr(_orig=orig_rr, _wb=wire_bytes) -> bytes:
+                _ = _orig()
+                return _wb
+
+            tr.read_stb = _stb  # type: ignore[method-assign]
+            tr.query = _q  # type: ignore[method-assign]
+            tr.read_raw = _rr  # type: ignore[method-assign]
+
+            out = b.execute_inner_sweep(cfg.expected_schema)
+            assert out.parsed.is_complete is False
+            assert out.parsed.incomplete_reason == exp_reason
+            assert out.auto_aborted_by_instrument is inject_227
+            assert b._unresolved_operation is True
+            assert b._armed_session_generation is None
+            assert b._armed_source_spec is None
+            assert b._initialized_session_generation is None
+
+            post_ready["active"] = False
+            tr.read_stb = orig_stb  # type: ignore[method-assign]
+            tr.query = orig_q  # type: ignore[method-assign]
+            tr.read_raw = orig_rr  # type: ignore[method-assign]
+
+            snap = len(tr.history)
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.execute_inner_sweep(cfg.expected_schema)
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.set_constant_biases(
+                    [
+                        BiasCommandSpec(
+                            slot=5, voltage_v=0.0, current_compliance_a=0.01, source_range_code=0
+                        )
+                    ]
+                )
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.configure_sweep(cfg)
+            with pytest.raises(InstrumentError, match="unresolved"):
+                b.probe_readonly_status()
+            assert len(tr.history) == snap
+
+            assert b.verified_safe_shutdown(f"r45_recover_{case_name}").confirmed_safe is True
+            assert b._unresolved_operation is False
+        finally:
+            b.close()
+
+    # Finding 1c: Clean documented WM 2 auto-abort (ERR? 227 + valid prefix + sentinel)
+    # is NOT quarantined (probes/reconfig/shutdown still work) and disarms the sweep.
+    emu_aa = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=100.0),
+    )
+    b_aa = E5270BBackend(
+        "MOCK::R45_CLEAN_AUTO_ABORT",
+        safety_latch=SafetyLatch("MOCK::R45_CLEAN_AUTO_ABORT", state_dir=tmp_path / "l_clean_aa"),
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_aa),
+    )
+    b_aa.connect()
+    try:
+        inv_aa = b_aa.discover_inventory()
+        plan_aa = _plan_3pt(icomp=0.001, auto_abort=True)
+        cfg_aa = PlanCompiler.compile(plan_aa, inv_aa).execution_config
+        b_aa.initialize_session()
+        b_aa.configure_sweep(cfg_aa)
+        out_aa = b_aa.execute_inner_sweep(cfg_aa.expected_schema)
+        assert out_aa.auto_aborted_by_instrument is True
+        assert out_aa.parsed.is_complete is False
+        assert b_aa._unresolved_operation is False
+        assert b_aa._armed_session_generation is None
+        assert b_aa._armed_source_spec is None
+        assert b_aa._initialized_session_generation == b_aa.session.session_generation
+
+        probe_aa = b_aa.probe_readonly_status()
+        assert str(probe_aa["lop"]).startswith("LOP")
+        with pytest.raises(InstrumentError, match="armed sweep configuration"):
+            b_aa.execute_inner_sweep(cfg_aa.expected_schema)
+        b_aa.configure_sweep(cfg_aa)
+        b_aa.set_constant_biases(
+            [BiasCommandSpec(slot=5, voltage_v=0.0, current_compliance_a=0.01, source_range_code=0)]
+        )
+        assert b_aa.verified_safe_shutdown("r45_clean_aa_sd").confirmed_safe is True
+    finally:
+        b_aa.close()
+
+    # Finding 1d: User-abort salvage with corrupt source coordinate marks abort_readback_ok=False
+    # and quarantines the session.
+    emu_uab = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=100.0),
+        step_delay_sim_s=0.05,
+    )
+    tr_uab = MockVisaTransport(emu_uab)
+    b_uab = E5270BBackend(
+        "MOCK::R45_UAB_CORRUPT",
+        safety_latch=SafetyLatch("MOCK::R45_UAB_CORRUPT", state_dir=tmp_path / "l_uab_corrupt"),
+        transport_factory=lambda _r, _t: tr_uab,
+    )
+    b_uab.connect()
+    try:
+        inv_u = b_uab.discover_inventory()
+        cfg_u = PlanCompiler.compile(_plan_3pt(icomp=0.01), inv_u).execution_config
+        b_uab.initialize_session()
+        b_uab.configure_sweep(cfg_u)
+        orig_wu = tr_uab.write
+        orig_stbu = tr_uab.read_stb
+        orig_qu = tr_uab.query
+        orig_rru = tr_uab.read_raw
+        orig_rbu = tr_uab.read_bytes
+        tok_u = CancellationToken()
+        u_state = {"ab": False, "ready": False}
+
+        def _w_u(cmd: str) -> None:
+            if cmd.strip().upper() == "AB":
+                u_state["ab"] = True
+            orig_wu(cmd)
+
+        def _stb_u() -> int:
+            val = orig_stbu()
+            if u_state["ready"]:
+                u_state["ready"] = False
+                return val | 1
+            if u_state["ab"] and (val & 16):
+                u_state["ab"] = False
+                u_state["ready"] = True
+                return 16
+            return val
+
+        def _q_u(cmd: str) -> str:
+            if tok_u.is_active_abort and cmd.strip().upper() == "NUB?":
+                return "3\r\n"
+            return orig_qu(cmd)
+
+        def _rb_u(count: int, *, break_on_termchar: bool = False) -> bytes:
+            if tok_u.is_active_abort:
+                return b"000DI+0.000000E+00,000EV+0.000000E+00,  WDv+5.000000E-01,"
+            return orig_rbu(count, break_on_termchar=break_on_termchar)
+
+        tr_uab.write = _w_u  # type: ignore[method-assign]
+        tr_uab.read_stb = _stb_u  # type: ignore[method-assign]
+        tr_uab.query = _q_u  # type: ignore[method-assign]
+        tr_uab.read_bytes = _rb_u  # type: ignore[method-assign]
+        out_uab = b_uab.execute_inner_sweep(
+            cfg_u.expected_schema,
+            cancel_token=tok_u,
+            on_xe_in_flight=lambda: tok_u.request_active_abort("corrupt salvage grid"),
+        )
+        assert out_uab.abort_readback_ok is False
+        assert "Corrupt abort readback" in str(out_uab.abort_readback_error)
+        assert b_uab._unresolved_operation is True
+        tr_uab.write = orig_wu  # type: ignore[method-assign]
+        tr_uab.read_stb = orig_stbu  # type: ignore[method-assign]
+        tr_uab.query = orig_qu  # type: ignore[method-assign]
+        tr_uab.read_raw = orig_rru  # type: ignore[method-assign]
+        tr_uab.read_bytes = orig_rbu  # type: ignore[method-assign]
+        assert b_uab.verified_safe_shutdown("r45_recover_uab").confirmed_safe is True
+    finally:
+        b_uab.close()
+
+    # Finding 2a & 2b: First PRE_ZERO_FAILED + verified disconnect followed by SafetyLatchError
+    # preserves transition history across explicit retry AND context-manager exit, without
+    # dropping to SAFE until a separate verified recovery runs.
+    for use_context_exit in (False, True):
+        emu_f2 = FlexInstrumentEmulator(
+            family=InstrumentFamily.E5270B,
+            dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+        )
+        f2_ctrl = {"fail_dv0": False, "fail_latch": False}
+
+        def _f2_tr(_r, _t, _emu=emu_f2, _ctrl=f2_ctrl) -> MockVisaTransport:
+            tr_f2 = MockVisaTransport(_emu)
+            orig_wf2 = tr_f2.write
+
+            def _wf2(cmd: str) -> None:
+                if _ctrl["fail_dv0"] and cmd.strip().upper().startswith("DV 5,0,0"):
+                    raise TransportError("PRE_ZERO failed on slot 5")
+                orig_wf2(cmd)
+
+            tr_f2.write = _wf2  # type: ignore[method-assign]
+            return tr_f2
+
+        suffix = "ctx" if use_context_exit else "retry"
+        latch_f2 = SafetyLatch(
+            f"MOCK::R45_F2_{suffix}", state_dir=tmp_path / f"l_r45_f2_{suffix}"
+        )
+        orig_record_sd = latch_f2.record_shutdown
+
+        def _guarded_record(rep, *, defer_log=None, _orig=orig_record_sd, _ctrl=f2_ctrl):
+            if _ctrl["fail_latch"]:
+                _ctrl["fail_latch"] = False
+                raise SafetyLatchError("Simulated disk failure saving UNKNOWN report")
+            return _orig(rep, defer_log=defer_log)
+
+        latch_f2.record_shutdown = _guarded_record  # type: ignore[method-assign]
+        b_f2 = E5270BBackend(
+            f"MOCK::R45_F2_{suffix}",
+            safety_latch=latch_f2,
+            transport_factory=_f2_tr,
+        )
+
+        if not use_context_exit:
+            b_f2.connect()
+            try:
+                inv_f2 = b_f2.discover_inventory()
+                cfg_f2 = PlanCompiler.compile(_plan_3pt(), inv_f2).execution_config
+                b_f2.initialize_session()
+                b_f2.configure_sweep(cfg_f2)
+                b_f2.set_constant_biases(
+                    [
+                        BiasCommandSpec(
+                            slot=5, voltage_v=0.5, current_compliance_a=0.01, source_range_code=0
+                        )
+                    ]
+                )
+                f2_ctrl["fail_dv0"] = True
+                f2_ctrl["fail_latch"] = True
+                with pytest.raises(SafetyLatchError, match="Simulated disk failure"):
+                    b_f2.verified_safe_shutdown("r45_f2a_unpersisted")
+                assert b_f2._session_unconfirmed_latch_persisted is False
+                assert b_f2._op_saw_pre_zero_failed is True
+                assert len(b_f2._op_transition_errors) >= 1
+                assert len(b_f2._op_failed_shutdown_attempts) == 1
+
+                f2_ctrl["fail_dv0"] = False
+                rep_retry = b_f2.verified_safe_shutdown("r45_f2a_retry")
+                assert rep_retry.confirmed_safe is False
+                assert rep_retry.disconnect_verified is True
+                assert "PRE_ZERO_FAILED" in rep_retry.steps_executed
+                assert any(
+                    "PRE_ZERO" in e or "zeroing" in e for e in rep_retry.transition_errors
+                )
+                assert len(rep_retry.failed_attempts) == 1
+                assert latch_f2.state == SafetyState.UNKNOWN_OUTPUT_STATE
+                assert b_f2._session_unconfirmed_latch_persisted is True
+
+                rep_rec = b_f2.verified_safe_shutdown("r45_f2a_explicit_recovery")
+                assert rep_rec.confirmed_safe is True
+                assert rep_rec.transition_errors == ()
+                assert rep_rec.failed_attempts == ()
+                assert latch_f2.state == SafetyState.SAFE
+            finally:
+                b_f2.close()
+        else:
+            with pytest.raises(ShutdownError) as exc_ctx_f2:
+                with b_f2:
+                    inv_c = b_f2.discover_inventory()
+                    cfg_c = PlanCompiler.compile(_plan_3pt(), inv_c).execution_config
+                    b_f2.initialize_session()
+                    b_f2.configure_sweep(cfg_c)
+                    b_f2.set_constant_biases(
+                        [
+                            BiasCommandSpec(
+                                slot=5,
+                                voltage_v=0.5,
+                                current_compliance_a=0.01,
+                                source_range_code=0,
+                            )
+                        ]
+                    )
+                    f2_ctrl["fail_dv0"] = True
+                    f2_ctrl["fail_latch"] = True
+                    with pytest.raises(SafetyLatchError, match="Simulated disk failure"):
+                        b_f2.verified_safe_shutdown("r45_f2b_unpersisted")
+                    f2_ctrl["fail_dv0"] = False
+            ctx_rep = exc_ctx_f2.value.shutdown_report
+            assert ctx_rep is not None
+            assert ctx_rep.confirmed_safe is False
+            assert ctx_rep.disconnect_verified is True
+            assert "PRE_ZERO_FAILED" in ctx_rep.steps_executed
+            assert any("PRE_ZERO" in e or "zeroing" in e for e in ctx_rep.transition_errors)
+            assert latch_f2.state == SafetyState.UNKNOWN_OUTPUT_STATE

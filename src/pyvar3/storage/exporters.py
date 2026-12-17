@@ -41,6 +41,7 @@ def export_derivative_csv(
     destination: str | Path,
     *,
     include_invalid: bool = True,
+    allow_unverified_legacy_validity: bool = False,
 ) -> Path:
     """Export a recovered RunStore dataset into a self-contained CSV with JSON metadata headers."""
     run_root = Path(run_dir).resolve()
@@ -63,7 +64,7 @@ def export_derivative_csv(
         legacy_pt_valid = reconstruct_legacy_point_validity(report) if needs_reconstruct else None
         if has_pt_valid or legacy_pt_valid is not None or valid_cols:
             if legacy_pt_valid is not None:
-                mask = legacy_pt_valid
+                mask = legacy_pt_valid.fillna(bool(allow_unverified_legacy_validity)).astype(bool)
             elif has_pt_valid:
                 mask = df["is_point_valid"].fillna(False).astype(bool)
             else:

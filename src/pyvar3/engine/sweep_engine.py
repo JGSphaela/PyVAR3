@@ -1099,6 +1099,8 @@ class SweepEngine:
                     prev_wz = candidate.wz_response if candidate is not None else None
                     prev_err = candidate.err_response if candidate is not None else None
                     prev_errors = candidate.errors if candidate is not None else ()
+                    prev_trans = candidate.transition_errors if candidate is not None else ()
+                    prev_attempts = candidate.failed_attempts if candidate is not None else ()
                     prev_dcl = (
                         candidate.abort_escalated_to_device_clear
                         if candidate is not None
@@ -1119,9 +1121,23 @@ class SweepEngine:
                             errors=all_errs,
                             abort_escalated_to_device_clear=prev_dcl,
                             abort_latency_s=prev_lat,
+                            transition_errors=prev_trans,
+                            failed_attempts=prev_attempts,
                         ),
                         sd_exc,
                     )
+
+            def _persist_unconfirmed_report(rep: ShutdownReport) -> None:
+                self.backend._session_unconfirmed_shutdown = rep
+                self.backend._session_unconfirmed_latch_persisted = False
+                try:
+                    self.backend.safety_latch.record_shutdown(
+                        rep, defer_log=deferred_logs
+                    )
+                except Exception:
+                    self.backend._session_unconfirmed_latch_persisted = False
+                else:
+                    self.backend._session_unconfirmed_latch_persisted = True
 
             run_transition_errors: list[str] = []
             run_saw_pre_zero_failed = False
@@ -1201,13 +1217,7 @@ class SweepEngine:
                                 errors=merged_errs,
                                 failed_attempts=merged_attempts,
                             )
-                            self.backend._session_unconfirmed_shutdown = report
-                            try:
-                                self.backend.safety_latch.record_shutdown(
-                                    report, defer_log=deferred_logs
-                                )
-                            except Exception:
-                                pass
+                            _persist_unconfirmed_report(report)
                             shutdown_report_gen = None
                             return report
                         if merged_attempts != report.failed_attempts:
@@ -1233,14 +1243,10 @@ class SweepEngine:
                     _append_failed_attempt(this_att)
                     if prior_attempts != report.failed_attempts:
                         report = replace(report, failed_attempts=prior_attempts)
-                        self.backend._session_unconfirmed_shutdown = report
-                        try:
-                            self.backend.safety_latch.record_shutdown(
-                                report, defer_log=deferred_logs
-                            )
-                        except Exception:
-                            pass
-                    if disconnect_ok:
+                        _persist_unconfirmed_report(report)
+                    if disconnect_ok and getattr(
+                        self.backend, "_session_unconfirmed_latch_persisted", True
+                    ):
                         break
                     if (
                         not self.backend.session.is_open
@@ -1292,13 +1298,7 @@ class SweepEngine:
                             errors=merged_errs,
                             failed_attempts=prior_attempts,
                         )
-                        self.backend._session_unconfirmed_shutdown = report
-                        try:
-                            self.backend.safety_latch.record_shutdown(
-                                report, defer_log=deferred_logs
-                            )
-                        except Exception:
-                            pass
+                        _persist_unconfirmed_report(report)
                 return report
 
             def _persist_checkpoint(

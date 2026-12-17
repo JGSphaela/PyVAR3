@@ -4822,19 +4822,18 @@ class RunStore:
 
 
 def reconstruct_legacy_point_validity(report: RecoveryReport) -> pd.Series | None:
-    """Restore per-row point validity per chunk from verified raw files for legacy archives."""
+    """Restore per-row point validity from verified raw chunks; legacy unverified rows are NA."""
     df = report.dataframe
-    if (
-        df.empty
-        or "chunk_id" not in df.columns
-        or "point_index" not in df.columns
-    ):
+    if df.empty:
         return None
 
     col_absent = "is_point_valid" not in df.columns
     has_missing_vals = col_absent or bool(df["is_point_valid"].isna().any())
     if not has_missing_vals:
         return None
+
+    if "chunk_id" not in df.columns or "point_index" not in df.columns:
+        return pd.Series([False] * len(df), index=df.index, dtype="boolean")
 
     def _as_finite_int(val: Any) -> int | None:
         if (
@@ -4919,13 +4918,10 @@ def reconstruct_legacy_point_validity(report: RecoveryReport) -> pd.Series | Non
             ):
                 validity_map[(raw_cid, int(pidx))] = bool(pval)
 
-    if col_absent and not verified_chunks:
-        return None
-
     existing_vals = (
         [None] * len(df) if col_absent else df["is_point_valid"].tolist()
     )
-    restored: list[bool] = []
+    restored: list[Any] = []
     for existing_val, cid_val, pidx_val in zip(
         existing_vals, df["chunk_id"].tolist(), df["point_index"].tolist()
     ):
@@ -4939,7 +4935,7 @@ def reconstruct_legacy_point_validity(report: RecoveryReport) -> pd.Series | Non
             continue
         cid_int = _as_finite_int(cid_val)
         if cid_int is None:
-            restored.append(col_absent)
+            restored.append(False)
             continue
         if cid_int in verified_chunks:
             pidx_int = _as_finite_int(pidx_val)
@@ -4949,7 +4945,7 @@ def reconstruct_legacy_point_validity(report: RecoveryReport) -> pd.Series | Non
                 restored.append(validity_map.get((cid_int, pidx_int), False))
             continue
         if col_absent or cid_int in report.legacy_chunks_without_point_valid:
-            restored.append(True)
+            restored.append(pd.NA)
             continue
         restored.append(False)
-    return pd.Series(restored, index=df.index, dtype=bool)
+    return pd.Series(restored, index=df.index, dtype="boolean")

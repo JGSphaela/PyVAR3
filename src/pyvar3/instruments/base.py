@@ -116,6 +116,41 @@ def _check_lop_off_error(lop_resp: str, expected_lop_slots: int) -> str | None:
     return None
 
 
+def _is_clean_documented_auto_abort(
+    parsed: ParsedSweepResult,
+    parse_schema: ExpectedSweepSchema,
+    auto_aborted: bool,
+) -> bool:
+    """Return True iff incomplete sweep reflects clean WM 2 / PCOMP auto-abort (error 227)."""
+    if not auto_aborted:
+        return False
+    if parsed.incomplete_reason not in (
+        "auto_aborted_sentinel",
+        "point_count_mismatch",
+        "instrument_error_227",
+    ):
+        return False
+    n_pts = len(parsed.points)
+    exp_pts = parse_schema.expected_points
+    if n_pts <= 0 or n_pts > exp_pts:
+        return False
+    if any((not pt.is_complete) or (not pt.source_matches_expected) for pt in parsed.points):
+        return False
+    if (
+        parse_schema.fmt_mode == 1
+        and n_pts == exp_pts
+        and parsed.points[-1].step_boundary != StepBoundary.FINAL
+    ):
+        return False
+    allowed_anomalies = {
+        "Sentinel overflow/auto-abort reading (199.999E+99) encountered",
+        "Instrument reported error 227 (auto-abort)",
+    }
+    if n_pts < exp_pts:
+        allowed_anomalies.add(f"Expected {exp_pts} sweep points, parsed {n_pts}")
+    return all(anom in allowed_anomalies for anom in parsed.anomalies)
+
+
 @dataclass(frozen=True)
 class BiasCommandSpec:
     """Compiled constant DC voltage bias setting for one slot."""
@@ -285,6 +320,7 @@ class SMUInstrumentBackend(ABC):
         self._outputs_may_be_energized: bool = False
         self._session_had_stimulus_or_mutation: bool = False
         self._session_unconfirmed_shutdown: ShutdownReport | None = None
+        self._session_unconfirmed_latch_persisted: bool = False
         self._inventory: MainframeInventory | None = None
         self._inventory_session_generation: int | None = None
         self._pending_in_flight_hooks: list[
@@ -492,6 +528,7 @@ class SMUInstrumentBackend(ABC):
         self._external_io_seen = False
         self._session_had_stimulus_or_mutation = False
         self._session_unconfirmed_shutdown = None
+        self._session_unconfirmed_latch_persisted = False
         self._cl_attempted_gen = None
         self._reset_abort_tracking()
         self._reset_operation_shutdown_history()
@@ -642,6 +679,7 @@ class SMUInstrumentBackend(ABC):
             self._bound_latch_identity = None
             self._cl_attempted_gen = None
             self._session_had_stimulus_or_mutation = False
+            self._session_unconfirmed_latch_persisted = False
             self._reset_abort_tracking()
             self._reset_operation_shutdown_history()
             if (
@@ -702,6 +740,7 @@ class SMUInstrumentBackend(ABC):
             disconnect_verified=False,
         )
         self._session_unconfirmed_shutdown = report
+        self._session_unconfirmed_latch_persisted = False
         try:
             self.safety_latch.invalidate_owner_session(mark_unknown_reason=msg)
         except Exception as latch_exc:
@@ -741,6 +780,7 @@ class SMUInstrumentBackend(ABC):
             disconnect_verified=False,
         )
         self._session_unconfirmed_shutdown = report
+        self._session_unconfirmed_latch_persisted = False
         try:
             self.safety_latch.record_shutdown(
                 report, defer_log=self._deferred_shutdown_logs
@@ -751,11 +791,14 @@ class SMUInstrumentBackend(ABC):
                 errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
             )
             self._session_unconfirmed_shutdown = report
+            self._session_unconfirmed_latch_persisted = False
             if cause_exc is not None:
                 attach_exception_note(
                     cause_exc,
                     f"Safety latch persistence also failed during {sd_reason}: {latch_exc}",
                 )
+        else:
+            self._session_unconfirmed_latch_persisted = True
         return report
 
     @abstractmethod
@@ -1925,13 +1968,23 @@ class SMUInstrumentBackend(ABC):
                     readback.readback_ok
                     and not readback.buffer_empty_confirmed
                     and not parsed.is_complete
-                    and parsed.incomplete_reason != "point_count_mismatch"
                 ):
-                    abort_readback_ok = False
-                    detail = "; ".join(parsed.anomalies) or str(parsed.incomplete_reason)
-                    abort_readback_error = (
-                        f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
+                    short_msg = f"Expected {expected_pts} sweep points, parsed {salvaged_pts}"
+                    unexpected_abort_parse = (
+                        parsed.incomplete_reason != "point_count_mismatch"
+                        or salvaged_pts > expected_pts
+                        or any(
+                            (not pt.is_complete) or (not pt.source_matches_expected)
+                            for pt in parsed.points
+                        )
+                        or any(anom != short_msg for anom in parsed.anomalies)
                     )
+                    if unexpected_abort_parse:
+                        abort_readback_ok = False
+                        detail = "; ".join(parsed.anomalies) or str(parsed.incomplete_reason)
+                        abort_readback_error = (
+                            f"Corrupt abort readback ({parsed.incomplete_reason}): {detail}"
+                        )
 
                 if readback.fatal_reason is not None:
                     sweep_interrupted = False
@@ -2237,11 +2290,23 @@ class SMUInstrumentBackend(ABC):
             self._unresolved_operation = True
             raise
 
-        if post_read_quarantined or readback_anomalies:
+        unexpected_incomplete = (
+            not parsed.is_complete
+            and not _is_clean_documented_auto_abort(parsed, parse_schema, auto_aborted)
+        )
+        if post_read_quarantined or readback_anomalies or unexpected_incomplete:
             self._armed_session_generation = None
             self._armed_source_spec = None
             self._initialized_session_generation = None
             self._unresolved_operation = True
+        elif not parsed.is_complete:
+            # Clean documented WM 2 compliance/power auto-abort (error 227 with valid
+            # prefix/sentinel payload and no unexpected anomalies): keep session usable
+            # for inspection/reconfiguration/shutdown, but disarm sweep so callers must
+            # explicitly reconfigure before re-triggering XE.
+            self._armed_session_generation = None
+            self._armed_source_spec = None
+            self._unresolved_operation = False
         else:
             self._unresolved_operation = False
         return SweepExecutionOutcome(
@@ -2915,10 +2980,8 @@ class SMUInstrumentBackend(ABC):
                             transition_errors=closed_trans,
                             failed_attempts=prior_failed_attempts,
                         )
-                        self._op_failed_shutdown_attempts.append(
-                            self._failed_attempt_from_report(report)
-                        )
                         self._session_unconfirmed_shutdown = report
+                        self._session_unconfirmed_latch_persisted = False
                         try:
                             _run_step_with_ki_retry(
                                 lambda: self.safety_latch.record_shutdown(
@@ -2926,21 +2989,37 @@ class SMUInstrumentBackend(ABC):
                                 )
                             )
                         except Exception as latch_exc:
-                            self._session_unconfirmed_shutdown = replace(
+                            failed_rep = replace(
                                 report,
                                 confirmed_safe=False,
                                 errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
                             )
+                            self._op_failed_shutdown_attempts.append(
+                                self._failed_attempt_from_report(failed_rep)
+                            )
+                            self._session_unconfirmed_shutdown = failed_rep
+                            self._session_unconfirmed_latch_persisted = False
                             raise
                         except KeyboardInterrupt as ki:
                             _note_ki(ki)
-                            self._session_unconfirmed_shutdown = replace(
+                            failed_rep = replace(
                                 report,
                                 confirmed_safe=False,
                                 errors=tuple(
                                     dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
                                 ),
                             )
+                            report = failed_rep
+                            self._op_failed_shutdown_attempts.append(
+                                self._failed_attempt_from_report(failed_rep)
+                            )
+                            self._session_unconfirmed_shutdown = failed_rep
+                            self._session_unconfirmed_latch_persisted = False
+                        else:
+                            self._op_failed_shutdown_attempts.append(
+                                self._failed_attempt_from_report(report)
+                            )
+                            self._session_unconfirmed_latch_persisted = True
                 else:
                     steps: list[str] = []
                     errors: list[str] = []
@@ -3313,23 +3392,21 @@ class SMUInstrumentBackend(ABC):
                         transition_errors=dedup_trans,
                         failed_attempts=prior_failed_attempts,
                     )
-                    if confirmed:
-                        self._session_unconfirmed_shutdown = None
-                        self._no_reset_unexpected_output = False
-                        self._external_io_seen = False
-                    elif disconnect_verified:
-                        # Preserve transition-fault UNKNOWN_OUTPUT_STATE on latch & session.
-                        self._session_unconfirmed_shutdown = report
-                    else:
-                        self._session_unconfirmed_shutdown = report
+                    def _record_op_failure_history(rep: ShutdownReport) -> None:
                         self._op_failed_shutdown_attempts.append(
-                            self._failed_attempt_from_report(report)
+                            self._failed_attempt_from_report(rep)
                         )
-                        for t_err in self.extract_transition_faults(report):
+                        for t_err in self.extract_transition_faults(rep):
                             if t_err not in self._op_transition_errors:
                                 self._op_transition_errors.append(t_err)
-                        if "PRE_ZERO_FAILED" in report.steps_executed:
+                        if "PRE_ZERO_FAILED" in rep.steps_executed:
                             self._op_saw_pre_zero_failed = True
+                        if rep.abort_escalated_to_device_clear:
+                            self._op_abort_ever_escalated = True
+
+                    self._session_unconfirmed_latch_persisted = False
+                    if not confirmed:
+                        self._session_unconfirmed_shutdown = report
                     try:
                         _run_step_with_ki_retry(self._sync_session_latch_identity)
                         _run_step_with_ki_retry(
@@ -3338,27 +3415,48 @@ class SMUInstrumentBackend(ABC):
                             )
                         )
                     except Exception as latch_exc:
-                        self._session_unconfirmed_shutdown = replace(
+                        failed_rep = replace(
                             report,
                             confirmed_safe=False,
                             errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
                         )
+                        self._session_unconfirmed_shutdown = failed_rep
+                        self._session_unconfirmed_latch_persisted = False
+                        _record_op_failure_history(failed_rep)
                         raise
                     except KeyboardInterrupt as ki:
                         _note_ki(ki)
-                        self._session_unconfirmed_shutdown = replace(
+                        failed_rep = replace(
                             report,
                             confirmed_safe=False,
                             errors=tuple(
                                 dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
                             ),
                         )
+                        report = failed_rep
+                        self._session_unconfirmed_shutdown = failed_rep
+                        self._session_unconfirmed_latch_persisted = False
+                        _record_op_failure_history(failed_rep)
                     else:
-                        if confirmed or disconnect_verified:
+                        if confirmed:
+                            self._session_unconfirmed_shutdown = None
+                            self._session_unconfirmed_latch_persisted = False
+                            self._no_reset_unexpected_output = False
+                            self._external_io_seen = False
                             # Retire operation history only after latch persistence succeeds so a
                             # SafetyLatchError never drops prior transition history.
                             self._abort_faults_consumed_gen = cur_gen_open
                             self._reset_operation_shutdown_history()
+                        elif disconnect_verified:
+                            # Preserve transition-fault UNKNOWN_OUTPUT_STATE on latch & session.
+                            self._session_unconfirmed_shutdown = report
+                            self._session_unconfirmed_latch_persisted = True
+                            self._abort_faults_consumed_gen = cur_gen_open
+                            self._reset_operation_shutdown_history()
+                        else:
+                            self._session_unconfirmed_shutdown = report
+                            self._session_unconfirmed_latch_persisted = True
+                            _record_op_failure_history(report)
 
             if sigint_state.received:
                 self._last_shutdown_sigint_state = sigint_state
@@ -3443,6 +3541,7 @@ class SMUInstrumentBackend(ABC):
                         and not self._acquisition_active
                         and not self._unresolved_operation
                         and self._session_unconfirmed_shutdown is not None
+                        and self._session_unconfirmed_latch_persisted
                         and self.is_disconnect_verified_report(self._session_unconfirmed_shutdown)
                         and not no_reset_latched
                     )

@@ -3680,7 +3680,9 @@ def test_review_6394737227_mixed_legacy_archive_valid_only_export(tmp_path):
     assert series_with_raw.tolist() == [True, False, True, True, False, True]
 
     # Now remove chunk 0's raw file so RunStore.recover creates genuine NaN for chunk 0 while
-    # chunk 1 rebuilds `is_point_valid` from raw; valid-only export must NOT drop chunk 0's rows.
+    # chunk 1 rebuilds `is_point_valid` from raw; strict valid-only export must keep unverifiable
+    # chunk 0 points OUT (pd.NA), while include_invalid=True retains all rows and
+    # allow_unverified_legacy_validity=True explicitly opts into legacy compatibility filtering.
     raw0_path = store.run_dir / recs[0]["raw_file"]
     raw0_bytes = raw0_path.read_bytes()
     raw0_path.unlink()
@@ -3689,14 +3691,37 @@ def test_review_6394737227_mixed_legacy_archive_valid_only_export(tmp_path):
     assert rec_missing_raw.dataframe.loc[
         rec_missing_raw.dataframe["chunk_id"] == 0, "is_point_valid"
     ].isna().all()
+    series_missing = reconstruct_legacy_point_validity(rec_missing_raw)
+    assert series_missing is not None
+    assert str(series_missing.dtype) == "boolean"
+    assert all(pd.isna(series_missing.iloc[i]) for i in range(3))
+    assert series_missing.iloc[3:].tolist() == [True, True, True]
+
     out_b = tmp_path / "mixed_b_valid.csv"
     export_derivative_csv(store.run_dir, out_b, include_invalid=False)
     df_b, _ = read_derivative_csv(out_b)
     pairs_b = list(zip(df_b["chunk_id"].tolist(), df_b["point_index"].tolist()))
-    assert pairs_b == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+    assert pairs_b == [(1, 0), (1, 1), (1, 2)]
+
+    out_b_all = tmp_path / "mixed_b_all.csv"
+    export_derivative_csv(store.run_dir, out_b_all, include_invalid=True)
+    df_b_all, _ = read_derivative_csv(out_b_all)
+    pairs_b_all = list(zip(df_b_all["chunk_id"].tolist(), df_b_all["point_index"].tolist()))
+    assert pairs_b_all == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+
+    out_b_legacy = tmp_path / "mixed_b_legacy_compat.csv"
+    export_derivative_csv(
+        store.run_dir,
+        out_b_legacy,
+        include_invalid=False,
+        allow_unverified_legacy_validity=True,
+    )
+    df_b_leg, _ = read_derivative_csv(out_b_legacy)
+    pairs_b_leg = list(zip(df_b_leg["chunk_id"].tolist(), df_b_leg["point_index"].tolist()))
+    assert pairs_b_leg == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
 
     # Case C: Modern chunk (not in legacy_chunks_without_point_valid) with missing raw and NaN in
-    # `is_point_valid` drops the corrupt NaN rows instead of treating them as valid.
+    # `is_point_valid` drops corrupt NaN rows even if allow_unverified_legacy_validity=True.
     raw0_path.write_bytes(raw0_bytes)
     modern_nan_rep = RecoveryReport(
         run_dir=store.run_dir,
@@ -3713,3 +3738,73 @@ def test_review_6394737227_mixed_legacy_archive_valid_only_export(tmp_path):
     series_modern_nan = reconstruct_legacy_point_validity(modern_nan_rep)
     assert series_modern_nan is not None
     assert series_modern_nan.tolist() == [False, False, False, True, False, True]
+    assert series_modern_nan.fillna(True).astype(bool).tolist() == [
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+    ]
+
+    # Case D: Pure legacy archive (no `is_point_valid` column anywhere) whose raw file is lost
+    # treats all rows as unknown (pd.NA) and excludes them from strict valid-only export unless
+    # allow_unverified_legacy_validity=True or include_invalid=True is requested.
+    pure_store = RunStore.create_run(tmp_path / "pure_legacy_run", compiled, emu.inventory, plan_2c)
+    pure_store.commit_chunk(
+        SweepChunk(
+            chunk_id=0,
+            outer_coords={"Sense": 0.0},
+            constant_biases={},
+            parsed=parsed0,
+            dataframe=df0,
+            started_utc="T0",
+            completed_utc="T0",
+            monotonic_s=0.1,
+        )
+    )
+    pure_store.finalize(
+        "ABORTED",
+        shutdown_report=ShutdownReport(
+            confirmed_safe=True,
+            reason="abort",
+            steps_executed=("PRE_ZERO", "IN", "CL", "CM 0", "LOP?", "WZ?", "ERR?"),
+            lop_response="LOP00,00,00,00,00,00,00,00",
+            wz_response="0",
+            err_response="0,0,0,0",
+            disconnect_verified=True,
+        ),
+    )
+    pure_csv_b = _csv_bytes([hdr_legacy, *c0_rows])
+    (pure_store.run_dir / "data.csv").write_bytes(pure_csv_b)
+    pure_chunks = pure_store.run_dir / "chunks.jsonl"
+    pure_rec = json.loads(pure_chunks.read_text(encoding="utf-8").strip())
+    pure_rec["csv_sha256"] = hashlib.sha256(pure_csv_b).hexdigest()
+    pure_chunks.write_text(json.dumps(pure_rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    (pure_store.run_dir / pure_rec["raw_file"]).unlink()
+
+    rec_pure = RunStore.recover(pure_store.run_dir)
+    assert "is_point_valid" not in rec_pure.dataframe.columns
+    series_pure = reconstruct_legacy_point_validity(rec_pure)
+    assert series_pure is not None
+    assert all(pd.isna(v) for v in series_pure.tolist())
+
+    out_pure_strict = tmp_path / "pure_strict.csv"
+    export_derivative_csv(pure_store.run_dir, out_pure_strict, include_invalid=False)
+    df_pure_strict, _ = read_derivative_csv(out_pure_strict)
+    assert df_pure_strict.empty
+
+    out_pure_all = tmp_path / "pure_all.csv"
+    export_derivative_csv(pure_store.run_dir, out_pure_all, include_invalid=True)
+    df_pure_all, _ = read_derivative_csv(out_pure_all)
+    assert list(df_pure_all["point_index"]) == [0, 1, 2]
+
+    out_pure_compat = tmp_path / "pure_compat.csv"
+    export_derivative_csv(
+        pure_store.run_dir,
+        out_pure_compat,
+        include_invalid=False,
+        allow_unverified_legacy_validity=True,
+    )
+    df_pure_compat, _ = read_derivative_csv(out_pure_compat)
+    assert list(df_pure_compat["point_index"]) == [0, 1, 2]

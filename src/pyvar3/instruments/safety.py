@@ -2846,7 +2846,7 @@ class SafetyLatch:
                 f"Failed persisting safety marker ({state.value}) for {self.resource!r}: {exc}"
             ) from exc
 
-    def _sync_marker_clear_locked(self) -> None:
+    def _sync_marker_clear_locked(self, *, explicit_offline: bool = False) -> None:
         # All matching markers live directly in this directory. A previous attempt
         # may have unlinked some or all of them before failing to sync the removal.
         # An empty scan on retry is therefore not evidence of a durable clear.
@@ -2854,7 +2854,16 @@ class SafetyLatch:
         directory = self._latch_file.parent
         try:
             _invalidate_dir_confirmed(directory)
-            if _fsync_directory(directory) is False:
+            synced = _fsync_directory(directory)
+            # A fresh offline caller has no history and cannot distinguish an
+            # unused directory from one with an unflushed unlink. Windows keeps
+            # its existing behavior because it does not support this POSIX sync.
+            if explicit_offline and os.name != "nt" and synced is not True:
+                raise SafetyLatchError(
+                    f"Offline recovery durability unconfirmed for {directory}: directory "
+                    "sync unavailable. Restore the original latch storage and retry."
+                )
+            if synced is False:
                 if self._marker_clear_pending:
                     raise SafetyLatchError(
                         f"Failed syncing safety latch directory {directory}: "
@@ -2909,7 +2918,7 @@ class SafetyLatch:
                 raise SafetyLatchError(
                     f"Failed clearing safety latch file {path}: {exc}"
                 ) from exc
-        self._sync_marker_clear_locked()
+        self._sync_marker_clear_locked(explicit_offline=explicit_offline)
         if not preserved:
             self._energized_marker_durable = False
             self._energized_marker_stat = None
@@ -3248,6 +3257,7 @@ class SafetyLatch:
                         logger.log(level, msg, *args)
 
     def acknowledge_recovery(self, operator_note: str) -> None:
+        """Acknowledge inspected outputs and confirm persistent latch removal on POSIX."""
         note = operator_note.strip()
         if not note:
             raise ValueError("Operator recovery note must be non-empty")

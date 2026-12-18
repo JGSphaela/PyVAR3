@@ -1,6 +1,7 @@
 """Filesystem and reporting checks; none of these tests opens an instrument session."""
 
 import errno
+import json
 import os
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 
 import pyvar3.instruments.safety as safety
 from pyvar3.cli import _format_unconfirmed_shutdown_warning
+from pyvar3.cli import main as cli_main
 from pyvar3.exceptions import SafetyLatchError
 from pyvar3.instruments.safety import SafetyLatch, SafetyState, ShutdownReport
 
@@ -106,6 +108,55 @@ def test_unflushed_removal_cannot_recover_on_missing_or_read_only_storage(
     root.mkdir(exist_ok=True)
     latch.record_shutdown(good)
     assert latch.state is SafetyState.SAFE
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory sync confirmation")
+@pytest.mark.parametrize(
+    "sync_error", (None, errno.EROFS, errno.EOPNOTSUPP), ids=("missing", "readonly", "unsupported")
+)
+def test_cli_fresh_offline_retry_requires_directory_sync(monkeypatch, capsys, sync_error):
+    resource = "sim://e5270b"
+    latch = SafetyLatch(resource)
+    latch.record_shutdown(ShutdownReport(False, "prior fault"))
+    directory = safety.default_latch_dir()
+
+    def fail_clear_sync(path):
+        assert path == directory
+        raise OSError(errno.EIO, "initial clear sync failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(safety, "_fsync_directory", fail_clear_sync)
+        with pytest.raises(SafetyLatchError, match="initial clear sync failed"):
+            latch.acknowledge_recovery("inspected outputs")
+    assert not list(directory.iterdir())
+    assert latch.state is SafetyState.UNKNOWN_OUTPUT_STATE
+
+    args = ["safe-shutdown", "--resource", resource, "--acknowledge-offline-note", "inspected"]
+    with monkeypatch.context() as mp:
+        if sync_error is None:
+            directory.rmdir()
+        else:
+            real_fsync = os.fsync
+            root_stat = directory.stat()
+
+            def replace_directory_sync(fd):
+                handle_stat = os.fstat(fd)
+                if (handle_stat.st_dev, handle_stat.st_ino) == (root_stat.st_dev, root_stat.st_ino):
+                    raise OSError(sync_error, os.strerror(sync_error))
+                real_fsync(fd)
+
+            mp.setattr(os, "fsync", replace_directory_sync)
+        # Each invocation constructs its own SafetyLatch with no pending state.
+        assert cli_main(args) == 2
+    failed = capsys.readouterr()
+    assert not failed.out
+    assert "Offline recovery durability unconfirmed" in failed.err
+
+    directory.mkdir(exist_ok=True)
+    assert cli_main(args) == 0
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered["recovered_offline"] is True
+    assert recovered["latch_state"] == "SAFE"
 
 
 def test_offline_retry_after_partial_marker_cleanup(tmp_path, monkeypatch):

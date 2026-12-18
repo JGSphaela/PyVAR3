@@ -7782,7 +7782,7 @@ latch_dir = Path(sys.argv[3])
 trace_path = Path(sys.argv[4])
 trace_path.parent.mkdir(parents=True, exist_ok=True)
 trace_lock = threading.Lock()
-close_done = {"done": False}
+close_done = threading.Event()
 
 def _log(msg):
     with trace_lock:
@@ -7792,7 +7792,7 @@ def _log(msg):
 
 def hard_exit_handler(signum, _frame):
     del signum
-    _log(f"HARD_EXIT_CALLED:close_done={int(close_done['done'])}")
+    _log(f"HARD_EXIT_CALLED:close_done={int(close_done.is_set())}")
     os._exit(130)
 
 if mode == "sig_dfl":
@@ -7834,8 +7834,8 @@ def _watch_write(cmd):
 def _watch_close():
     _log(f"CLOSE_STATE:{len(emu.enabled_channels)}:{len(emu.forced_voltages)}")
     orig_close()
-    close_done["done"] = True
     _log("CLOSE_DONE")
+    close_done.set()
 
 tr.write = _watch_write  # type: ignore[method-assign]
 tr.close = _watch_close  # type: ignore[method-assign]
@@ -7861,12 +7861,19 @@ def _blocked_callback():
         time.sleep(0.04)
         _send_sigint()
 
+    _log("CB_ENTER")
     threading.Thread(target=_send_two_sigints, daemon=True).start()
-    time.sleep(0.55)
+    # Keep the owner callback blocked until the independent worker closes.
+    # A shutdown that depends on this callback returning hits the deadline.
+    if not close_done.wait(timeout=8.0):
+        _log("CB_CLOSE_TIMEOUT")
+        return
+    snap = latch.snapshot()
+    report = snap.last_report
+    verified = report is not None and report.confirmed_safe and report.disconnect_verified is True
     _log(
-        f"CB_RETURN:abort={int(tok.is_active_abort)}:"
-        f"close={int(close_done['done'])}:en={len(emu.enabled_channels)}:"
-        f"latch={latch.snapshot().state.value}"
+        f"CB_RETURN:abort={int(tok.is_active_abort)}:en={len(emu.enabled_channels)}:"
+        f"latch={snap.state.value}:verified={int(verified)}"
     )
 
 SweepCallbackQueue().run_on_worker(
@@ -7913,17 +7920,24 @@ SweepCallbackQueue().run_on_worker(
             )
 
         trace_lines = trace_path.read_text(encoding="utf-8").splitlines()
-        assert "CB_RETURN:abort=1:close=1:en=0:latch=SAFE" in trace_lines, (
-            f"[{mode}] trace_lines={trace_lines}"
-        )
-        assert "WRITE:AB" in trace_lines
-        assert "WRITE:IN" in trace_lines
-        assert "WRITE:CL" in trace_lines
-        assert "WRITE:CM 0" in trace_lines
-        assert "CLOSE_DONE" in trace_lines
-        assert trace_lines.index("CB_RETURN:abort=1:close=1:en=0:latch=SAFE") > trace_lines.index(
-            "CLOSE_DONE"
-        )
+        assert "CB_CLOSE_TIMEOUT" not in trace_lines, f"[{mode}] trace_lines={trace_lines}"
+        ordered_events = [
+            "CB_ENTER",
+            "WRITE:AB",
+            "WRITE:IN",
+            "WRITE:CL",
+            "WRITE:CM 0",
+            "CLOSE_STATE:0:0",
+            "CLOSE_DONE",
+            "CB_RETURN:abort=1:en=0:latch=SAFE:verified=1",
+        ]
+        if mode == "custom_hard_exit":
+            ordered_events.append("HARD_EXIT_CALLED:close_done=1")
+        remaining_trace = iter(trace_lines)
+        for expected in ordered_events:
+            assert expected in remaining_trace, (
+                f"[{mode}] missing ordered {expected}: {trace_lines}"
+            )
 
         snap = SafetyLatch(f"MOCK::BLOCKED_CB_{mode.upper()}", state_dir=latch_dir).snapshot()
         assert snap.state == SafetyState.SAFE

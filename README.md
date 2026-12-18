@@ -1,30 +1,21 @@
-<img src="/src/logo.png" width="300" />
+<img src="src/pyvar3/assets/logo.png" width="300" />
 
-# PyVAR3
+# PyVAR3 (v2 P0 Headless Core)
 
-Multi-parameter sweep measurement tool for semiconductor device characterization.
+Multi-parameter sweep measurement tool for semiconductor device characterization beyond vendor 2-variable (`VAR1`/`VAR2`) hardware limits, now centered on a Qt-free v2 headless core supporting **Agilent/Keysight E5270B** (`E5281B` MPSMU / `E5287A` HRSMU) and **B1500** FLEX analyzers.
 
-Keysight's B1500 software only supports 2 sweep variables (VAR1, VAR2). PyVAR3 extends this to 3+ sweep parameters, enabling complex characterization of MOSFETs, FinFETs, and other devices — including cryogenic measurements down to 6.5K.
+> [!IMPORTANT] Hardware Qualification Status
+> The v2 P0 core in PR `#13` is currently verified **offline** against the `E5260-90010` (Ed. 4)-grounded FLEX simulator (`sim://e5270b`, `sim://b1500`, `sim://e5270b-resistor`). Physical E5270B lab PC qualification (`probe`, sacrificial resistor `hil-resistor`, golden captures, and reference MOSFET checks) is the next hardware bring-up gate on Windows.
 
-## Features
+## Features (PR 1 of 3 — Headless P0 Core)
 
-- **3+ parameter sweeps** — overcome the VAR1/VAR2 limitation with nested voltage sweeps
-- **B1500A/B1505A/B1506A/B1507A support** — full SCPI command set for SMU control
-- **Lakeshore Model 335** — integrated temperature reading for temperature-dependent measurements
-- **Live progress tracking** — ETA estimation during long multi-hour sweeps
-- **Data processing** — automatic parsing of B1500 responses into pandas DataFrames
-- **3D visualization** — interactive Plotly plots for multi-parameter data
+- **E5270B & B1500 FLEX Backends** (`CM 0` auto-cal suppression, comma-separated `FL`, standalone `FMT 21,1` / `11,1` / `1` / `5` / `15` / `25`, strict `StatusFlag` bitmask parsing & `199.999E+99` sentinel quarantine)
+- **Pre-Energize `PlanCompiler`** — validates module capabilities (`E5281B` `1 nA` min vs. `E5287A` `10 pA` / verified-ASU `1 pA`), `Icomp` derating, `>42 V` interlocks, differential stress, resolved default compliance, ADC `AIT` bounds, and `1,001`/`10,001` step caps *before* sending `CN`
+- **Exclusive Session, Active Interrupt & Persistent `SafetyLatch`** — standalone `XE` + out-of-band `read_stb()` polling, `AB` → VISA Device Clear escalation, `IN` → bare `CL` → strict full-slot `LOP?`/`WZ?`/`ERR?` verification, and per-resource `UNKNOWN_OUTPUT_STATE` disk persistence
+- **Durable Streaming `RunStore`** — chunked JSONL checkpoints, raw SHA-256 checksums, NTFS-safe atomic writes, explicit separation of commanded `set_*_V` vs. measured `meas_*`, and torn CSV / raw-chunk recovery
+- **3-Layer Offline Simulator & HIL Bring-Up CLI** — `probe`, `validate`, `run`, `hil-resistor`, `capture-golden`, `recover`, and `safe-shutdown`
 
 ## Installation
-
-### Prerequisites
-
-- Python 3.10+
-- A VISA backend:
-  - **Windows**: [Keysight IO Libraries Suite](https://www.keysight.com/find/iosuite)
-  - **macOS/Linux**: [NI-VISA](https://www.ni.com/en/support/downloads/drivers/download.ni-visa.html) or `pyvisa-py`
-
-### Install
 
 ```bash
 git clone https://github.com/JGSphaela/PyVAR3.git
@@ -34,110 +25,109 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
-## Quick Start
+Live GPIB/VISA hardware runs on the Windows lab PC require Keysight IO Libraries Suite (or NI-VISA on macOS/Linux). Offline simulator and tests run without Qt or VISA drivers.
 
-### From a script
+## Quick Start (Headless v2 CLI & Python API)
 
-```python
-from src.measurement.advance_sweep import AdvanceTest
-
-test = AdvanceTest()
-result = test.three_way_sweep(
-    gpib_device_id=17,
-    sweep1_channel=1, sweep1_mode=1, sweep1_range=0,
-    sweep1_start=0.0, sweep1_stop=1.0, sweep1_step=101,
-    sweep2_channel=2, sweep2_range=0,
-    sweep2_start=0.0, sweep2_stop=0.5, sweep2_step=6,
-    sweep3_channel=3, sweep3_range=0,
-    sweep3_start=0.0, sweep3_stop=0.3, sweep3_step=4,
-)
-result.to_csv("measurement_result.csv", index=False)
-```
-
-### Run the GUI
+### CLI (Simulator or Live VISA Resource)
 
 ```bash
-python src/main.py
+# Validate an ExperimentPlan before energizing any channel
+pyvar3 validate examples/plans/e5270b_nmos_idvg.json --backend sim-e5270b --json
+
+# Run a conservative 4-terminal NMOS Id-Vg sweep offline
+pyvar3 run examples/plans/e5270b_nmos_idvg.json --resource sim://e5270b --out-dir runs
+
+# Read-only hardware identity & slot probe (Windows Lab PC bring-up step 1)
+pyvar3 probe --resource sim://e5270b --backend e5270b --out hw_inventory.json
+
+# Sacrificial resistor HIL validation (formats, compliance flags, in-flight abort + Force/Return check)
+pyvar3 hil-resistor --resource sim://e5270b-resistor --force-slot 4 --sense-slot 5 \
+  --expected-ohms 1000 --confirm-sacrificial-load --out-dir hil_runs
+
+# Recover or inspect a RunStore directory / clear a latched fault after verified safe shutdown
+pyvar3 recover <run_dir> --export-csv recovered.csv
+pyvar3 safe-shutdown --resource <VISA_RESOURCE> --backend e5270b
 ```
+
+Preset E5270B plans live in `examples/plans/`:
+- `examples/plans/e5270b_resistor_check.json`
+- `examples/plans/e5270b_nmos_idvg.json`
+- `examples/plans/e5270b_pmos_idvg.json`
+- `examples/plans/e5270b_nmos_idvd_vsub.json`
+
+### Python API
+
+```bash
+python examples/run_e5270b_headless.py --resource sim://e5270b
+```
+
+```python
+import json
+from pathlib import Path
+from pyvar3 import E5270BBackend, ExperimentPlan, RunStore, SweepEngine
+
+plan = ExperimentPlan.from_dict(
+    json.loads(Path("examples/plans/e5270b_nmos_idvg.json").read_text(encoding="utf-8"))
+)
+result = SweepEngine(E5270BBackend("sim://e5270b")).run(plan, "runs")
+recovered = RunStore.recover(result.run_dir)
+print(result.final_state, len(recovered.dataframe))
+```
+
+Note: Deprecated v1 scripts (`src/main.py`, old `src/` modules, and legacy example scripts) were removed during the v2 migration and remain accessible in git history at commit `f51f903`.
 
 ## Project Structure
 
 ```
-src/
-├── main.py                      # Application entry point (PySide6 GUI)
-├── gpib/
-│   ├── gpib_communication.py    # PyVISA wrapper for GPIB devices
-│   ├── gpib_command_b1500.py    # B1500 SCPI command set
-│   ├── gpib_command_model335.py # Lakeshore Model 335 commands
-│   └── exceptions.py            # Custom exception hierarchy
-├── measurement/
-│   ├── basic_sweep.py           # Single-channel sweep execution
-│   ├── advance_sweep.py         # Multi-way (2/3) sweep orchestration
-│   └── preparation.py           # Pre-test setup (format, filters, averaging)
-├── data_process/
-│   ├── read_data_process.py     # B1500 response parser → DataFrame
-│   ├── plot2d.py                # Matplotlib 2D plotting
-│   ├── plot3d.py                # Plotly interactive 3D plotting
-│   └── plot3d2.py, plot3d3.py   # Additional 3D visualization variants
-├── gui/
-│   ├── main_window_pyside.py    # Main PySide6 application window
-│   ├── sweep_widget.py          # Sweep parameter input widget
-│   ├── sweep_window.py          # Sweep configuration container
-│   └── translations/            # i18n (English, Japanese)
-└── utils/
-    └── helper.py                # Translation loading utility
+src/pyvar3/
+├── __init__.py
+├── cli.py                       # Qt-free CLI (validate, run, probe, hil-resistor, safe-shutdown, recover)
+├── exceptions.py                # Typed safety, protocol, timeout, and storage exceptions
+├── assets/logo.png
+├── instruments/
+│   ├── capabilities.py          # E5281B/E5287A/B1500 capability tables & UNT? parsing
+│   ├── flex_commands.py         # E5260-90010 audited FLEX command builders
+│   ├── flex_parser.py           # Strict FMT 1/5/11/15/21/25 parser & sentinel quarantine
+│   ├── safety.py                # CancellationToken, ShutdownReport & persistent SafetyLatch
+│   ├── session.py               # Exclusive VisaSessionOwner & bounded TimeoutPolicy
+│   ├── base.py                  # Shared SMUInstrumentBackend lifecycle & verified safe shutdown
+│   ├── e5270b.py                # E5270BBackend (FMT 21,1 default)
+│   └── b1500.py                 # B1500Backend (FMT 11,1 default)
+├── experiment/
+│   ├── plan.py                  # Versioned ExperimentPlan & ProtectionPolicy schema
+│   └── compiler.py              # Pre-energize safety/hardware compiler & simultaneous check
+├── engine/
+│   └── sweep_engine.py          # Streaming N-D sweep orchestrator
+├── storage/
+│   ├── dataframe.py             # Shared chunk DataFrame assembly
+│   ├── run_store.py             # Atomic chunks/manifest/raw SHA-256 RunStore & crash recovery
+│   └── exporters.py             # Derivative CSV export with provenance header
+├── sim/
+│   ├── dut_models.py            # ResistorDUT, MosfetDUT, OpenCircuitDUT
+│   ├── transport.py             # VisaTransport protocol & FaultInjectionConfig
+│   └── flex_emulator.py         # Stateful FLEX protocol emulator
+└── hil/
+    └── bringup.py               # probe, hil-resistor, capture-golden, verified safe-shutdown
 
-examples/                        # Usage examples and manual test scripts
-tests/                           # Automated pytest test suite
-docs/                            # Architecture and design documentation
+examples/
+├── plans/                       # Conservative ±2V / 10mA E5270B ExperimentPlan presets
+└── run_e5270b_headless.py       # Minimal headless Python example
+tests/                           # Offline protocol, safety, compiler, RunStore & CLI tests
 ```
 
 ## Development
 
-### Running tests
-
 ```bash
-pytest tests/ -v
+ruff check src tests examples
+pytest tests/ -m "not gui and not hardware" -v --cov=pyvar3 --cov-report=term-missing
 ```
-
-### Running tests with coverage
-
-```bash
-pytest tests/ --cov=src --cov-report=term-missing
-```
-
-## Hardware Requirements
-
-| Device | Purpose | Connection |
-|--------|---------|------------|
-| Keysight B1500A/B1505A/B1506A/B1507A | Semiconductor Device Analyzer | GPIB |
-| Lakeshore Model 335 | Temperature Controller | GPIB |
-| GPIB adapter | Host-to-instrument communication | USB/GPIB |
-
-## Platform Notes
-
-| Platform | VISA Backend | Status |
-|----------|-------------|--------|
-| Windows | Keysight IO Libraries Suite | Primary, fully supported |
-| macOS | NI-VISA | Works, tested |
-| Linux | NI-VISA or pyvisa-py | Should work, limited testing |
 
 ## Roadmap
 
-### Short-term
-- Wire GUI Start button to measurement code
-- Temperature sweep integration (voltage sweep at multiple temperatures)
-- Measurement profiles (save/load sweep configurations as JSON)
-
-### Medium-term
-- Live plotting during measurement
-- Safety interlocks (configurable voltage limits, emergency stop)
-- CSV export with metadata headers (device, temperature, timestamp)
-
-### Long-term
-- Plugin architecture for additional instruments
-- Remote monitoring / network control
-- Automated measurement sequences (e.g., Id-Vg at multiple temperatures overnight)
+- **PR 1 (Current — `#4`, `#5`, `#6`, `#7`, `#10`, `#12` offline scope):** Headless P0 core, safety lifecycle, E5270B support, simulator & HIL kit
+- **PR 2 (Milestone 4 — `#2`, `#8`, `#9`):** EasyEXPERT speed presets, `VAR2` feasibility benchmark, Lakeshore Model 335 thermal control
+- **PR 3 (Milestones 5–6 — `#11` + docs):** PySide6 + `pyqtgraph` live GUI, v2 profiles, Windows lab bring-up runbook
 
 ## License
 

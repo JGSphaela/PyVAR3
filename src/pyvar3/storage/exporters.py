@@ -1,0 +1,138 @@
+"""Derivative CSV exporters decoupled from RunStore acquisition durability (Issue #7)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from pyvar3.exceptions import StorageError
+from pyvar3.storage.run_store import (
+    RunStore,
+    _atomic_write_text,
+    reconstruct_legacy_point_validity,
+)
+
+
+def _serialize_derivative_csv_body(df: pd.DataFrame) -> str:
+    """Serialize DataFrame to CSV while double-quoting ``#`` fields for comment='#' readers."""
+    csv_body = df.to_csv(index=False, lineterminator="\n")
+    if "#" not in csv_body:
+        return csv_body
+    out = io.StringIO()
+    for row in csv.reader(io.StringIO(csv_body)):
+        for idx, cell in enumerate(row):
+            if idx:
+                out.write(",")
+            if any(ch in cell for ch in ("#", ",", '"', "\n", "\r")):
+                out.write('"' + cell.replace('"', '""') + '"')
+            else:
+                out.write(cell)
+        out.write("\n")
+    return out.getvalue()
+
+
+def export_derivative_csv(
+    run_dir: str | Path,
+    destination: str | Path,
+    *,
+    include_invalid: bool = True,
+    allow_unverified_legacy_validity: bool = False,
+) -> Path:
+    """Export a recovered RunStore dataset into a self-contained CSV with JSON metadata headers."""
+    run_root = Path(run_dir).resolve()
+    dest = Path(destination)
+    dest_abs = dest.resolve()
+    if dest_abs == run_root or run_root in dest_abs.parents:
+        raise StorageError(
+            f"Refusing to write derivative export inside source RunStore directory "
+            f"{run_root}: {dest_abs}"
+        )
+
+    report = RunStore.recover(run_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    df = report.dataframe.copy()
+    if not include_invalid and not df.empty:
+        valid_cols = [c for c in df.columns if c.startswith("valid_")]
+        has_pt_valid = "is_point_valid" in df.columns
+        needs_reconstruct = (not has_pt_valid) or bool(df["is_point_valid"].isna().any())
+        legacy_pt_valid = reconstruct_legacy_point_validity(report) if needs_reconstruct else None
+        if has_pt_valid or legacy_pt_valid is not None or valid_cols:
+            if legacy_pt_valid is not None:
+                mask = legacy_pt_valid.fillna(bool(allow_unverified_legacy_validity)).astype(bool)
+            elif has_pt_valid:
+                mask = df["is_point_valid"].fillna(False).astype(bool)
+            else:
+                mask = pd.Series(True, index=df.index, dtype=bool)
+            if valid_cols:
+                mask = mask & df[valid_cols].fillna(False).astype(bool).all(axis=1)
+            df = df.loc[mask].copy()
+
+    manifest = report.manifest
+    status = report.status
+    eff_raw = manifest.get("effective_plan")
+    eff_plan = eff_raw if isinstance(eff_raw, dict) else {}
+    inv_raw = manifest.get("inventory")
+    inv_meta = inv_raw if isinstance(inv_raw, dict) else {}
+    header_meta = {
+        "run_id": manifest.get("run_id"),
+        "schema_version": manifest.get("schema_version"),
+        "created_utc": manifest.get("created_utc") if report.manifest_valid else None,
+        "state": status.get("state") if report.status_valid else "UNVERIFIED",
+        "status_verified": report.status_valid,
+        "unverified_status_state": None if report.status_valid else status.get("state"),
+        "manifest_verified": report.manifest_valid,
+        "instrument_family": eff_plan.get("instrument_family") if report.manifest_valid else None,
+        "model": inv_meta.get("model") if report.manifest_valid else None,
+        "firmware": inv_meta.get("firmware") if report.manifest_valid else None,
+        "units": manifest.get("units") if report.manifest_valid else None,
+        "integrity_clean": report.is_clean,
+        "integrity_errors": list(report.integrity_errors),
+    }
+
+    lines = [
+        "# PyVAR3 v2 Derivative Export",
+        f"# manifest: {json.dumps(header_meta, ensure_ascii=False)}",
+        "# effective_plan: "
+        + json.dumps(eff_plan if report.manifest_valid else None, ensure_ascii=False),
+    ]
+    csv_body = _serialize_derivative_csv_body(df)
+    _atomic_write_text(dest, "\n".join(lines) + "\n" + csv_body)
+    return dest
+
+
+def read_derivative_csv(path: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Read a derivative CSV file, parsing leading ``#`` metadata lines without stripping ``#``."""
+    raw_lines = Path(path).read_bytes().decode("utf-8").splitlines(keepends=True)
+    metadata: dict[str, Any] = {}
+    body_start = 0
+    for idx, line in enumerate(raw_lines):
+        if line.startswith("#"):
+            body_start = idx + 1
+            stripped = line.rstrip("\r\n")
+            if stripped.startswith("# manifest:"):
+                payload = json.loads(stripped[len("# manifest:") :].strip())
+                if isinstance(payload, dict):
+                    metadata.update(payload)
+            elif stripped.startswith("# effective_plan:"):
+                metadata["effective_plan"] = json.loads(
+                    stripped[len("# effective_plan:") :].strip()
+                )
+        else:
+            break
+
+    body_text = "".join(raw_lines[body_start:])
+    if not body_text.strip():
+        return pd.DataFrame(), metadata
+
+    header_row = next(csv.reader([raw_lines[body_start].rstrip("\r\n")]), [])
+    status_dtypes: dict[str, Any] = {
+        col: str for col in header_row if col.startswith("status_")
+    }
+    df = pd.read_csv(io.StringIO(body_text), dtype=status_dtypes)
+    return df, metadata

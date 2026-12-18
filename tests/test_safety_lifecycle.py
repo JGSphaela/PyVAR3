@@ -17010,7 +17010,7 @@ def test_review_6404327311_real_marker_clear_failure_carries_consistent_report(
     latch_d1 = SafetyLatch(res_d1, state_dir=tmp_path / "l_r47_d1")
     marker_d1 = latch_d1._latch_file
     assert marker_d1 is not None
-    fsync_calls_d1 = {"n": 0, "armed": False}
+    fsync_calls_d1 = {"n": 0, "completed": 0, "armed": False}
 
     def _fsync_d1(directory: Path) -> None:
         if fsync_calls_d1["armed"] and directory == marker_d1.parent:
@@ -17018,6 +17018,8 @@ def test_review_6404327311_real_marker_clear_failure_carries_consistent_report(
             if fsync_calls_d1["n"] == 1:
                 raise OSError(errno.EIO, "Transient dir sync glitch")
         orig_fsync_dir(directory)
+        if fsync_calls_d1["armed"] and directory == marker_d1.parent:
+            fsync_calls_d1["completed"] += 1
 
     emu_d1 = FlexInstrumentEmulator(
         family=InstrumentFamily.E5270B,
@@ -17042,7 +17044,7 @@ def test_review_6404327311_real_marker_clear_failure_carries_consistent_report(
             E5270BBackend(res_d1, safety_latch=latch_d1, transport_factory=_tr_d1)
         ).run(plan_d, tmp_path / "eng_d1")
 
-    assert fsync_calls_d1["n"] == 1
+    assert fsync_calls_d1["completed"] >= 1
     assert res_out_d1.final_state == "COMPLETED"
     assert res_out_d1.shutdown_report.confirmed_safe is True
     assert len(res_out_d1.shutdown_report.failed_attempts) == 1

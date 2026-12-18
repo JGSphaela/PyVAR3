@@ -121,48 +121,52 @@ def _format_commit_durability_warning(exc: BaseException) -> str | None:
 
 def _format_unconfirmed_shutdown_warning(exc: BaseException) -> str | None:
     """Return CRITICAL safety disclosure when safe OFF was not confirmed or is unknown."""
+    sd_err = getattr(exc, "shutdown_error", None)
     sd = getattr(exc, "shutdown_report", None)
-    if isinstance(exc, SafetyLatchError):
-        if sd is not None and getattr(sd, "disconnect_verified", None) is True:
+    if sd is None:
+        sd = getattr(sd_err, "shutdown_report", None)
+    if sd is not None:
+        if getattr(sd, "confirmed_safe", False) is True:
+            return None
+        errors = "; ".join(getattr(sd, "errors", ()) or ())
+        if getattr(sd, "disconnect_verified", None) is True:
             trans = getattr(sd, "transition_errors", ()) or ()
             latch_err = getattr(sd, "latch_error", None)
-            detail = latch_err or "; ".join(getattr(sd, "errors", ()) or ()) or str(exc)
-            if not trans:
+            if latch_err and not trans:
                 return (
                     "CRITICAL: Hardware electrical disconnect WAS verified (outputs OFF), "
                     "but safety latch storage/cleanup failed (UNKNOWN_OUTPUT_STATE remains "
-                    f"latched: {detail}). Fix latch storage and run `pyvar3 safe-shutdown` "
+                    f"latched: {latch_err}). Fix latch storage and run `pyvar3 safe-shutdown` "
                     "before re-energizing."
                 )
+            detail = (
+                "; ".join(filter(None, (*trans, latch_err)))
+                or errors
+                or str(getattr(sd, "reason", "unconfirmed"))
+            )
             return (
-                "CRITICAL: Hardware electrical disconnect WAS verified, but prior transition "
-                "fault(s) and/or safety latch storage failure keep UNKNOWN_OUTPUT_STATE "
-                f"latched ({detail}). Physically verify outputs and run `pyvar3 safe-shutdown` "
+                "CRITICAL: Hardware electrical disconnect WAS verified, but shutdown remains "
+                f"unconfirmed (UNKNOWN_OUTPUT_STATE: {detail}). Run `pyvar3 safe-shutdown` "
                 "before re-energizing."
             )
+        detail = errors or str(getattr(sd, "reason", "unconfirmed"))
+        return (
+            "CRITICAL: Hardware safe shutdown was NOT confirmed "
+            f"(UNKNOWN_OUTPUT_STATE: {detail}). Physically verify outputs are OFF and run "
+            "`pyvar3 safe-shutdown`."
+        )
+    if isinstance(exc, SafetyLatchError):
         return (
             "CRITICAL: Instrument safety latch is in UNKNOWN_OUTPUT_STATE or latched unsafe. "
             "Physically verify outputs are OFF and run `pyvar3 safe-shutdown` before "
             "re-energizing."
         )
-    sd_err = getattr(exc, "shutdown_error", None)
     if sd_err is not None:
         return (
             f"CRITICAL: Hardware safe shutdown FAILED ({sd_err}); instrument outputs may "
             "still be energized (UNKNOWN_OUTPUT_STATE). Physically verify outputs are OFF and "
             "run `pyvar3 safe-shutdown`."
         )
-    if sd is not None:
-        if getattr(sd, "confirmed_safe", False) is False:
-            detail = "; ".join(getattr(sd, "errors", ()) or ()) or str(
-                getattr(sd, "reason", "unconfirmed")
-            )
-            return (
-                "CRITICAL: Hardware safe shutdown was NOT confirmed "
-                f"(UNKNOWN_OUTPUT_STATE: {detail}). Physically verify outputs are OFF and run "
-                "`pyvar3 safe-shutdown`."
-            )
-        return None
     if isinstance(exc, (ShutdownError, MeasurementAbortedError)):
         return (
             "CRITICAL: Run ended without a verified safe shutdown report "

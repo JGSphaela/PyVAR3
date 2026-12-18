@@ -77,6 +77,10 @@ class SafetyViolationError(PlanValidationError):
 class SafetyLatchError(PyVARError):
     """Safety latch is in UNKNOWN_OUTPUT_STATE and blocks energizing outputs."""
 
+    def __init__(self, message: str, *, shutdown_report: Any = None) -> None:
+        super().__init__(message)
+        self.shutdown_report = shutdown_report
+
 
 class ShutdownError(PyVARError):
     """Verified safe shutdown failed or could not confirm zero/open output state."""

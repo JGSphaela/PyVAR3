@@ -16808,3 +16808,327 @@ def test_review_6397914376_wm_pcomp_auto_abort_gating_and_engine_latch_failure(t
     assert rec_store_2c.status["state"] == "UNKNOWN_OUTPUT_STATE"
     assert rec_store_2c.status["shutdown_report"]["disconnect_verified"] is True
     assert len(rec_store_2c.status["shutdown_report"]["failed_attempts"]) == 1
+
+
+def test_review_6404327311_real_marker_clear_failure_carries_consistent_report(
+    tmp_path, monkeypatch, capsys
+):
+    """Real _clear_persisted_fault_locked failures carry one corrected ShutdownReport everywhere."""
+    import pyvar3.instruments.safety as safety_mod
+
+    orig_unlink = Path.unlink
+    orig_fsync_dir = safety_mod._fsync_directory
+
+    # Case A: Real Path.unlink failure on marker clear during direct SDK recovery -> close persists
+    # UNKNOWN_OUTPUT_STATE with corrected (confirmed_safe=False, disconnect_verified=True) report.
+    res_a = "MOCK::R47_UNLINK_FAIL"
+    latch_a = SafetyLatch(res_a, state_dir=tmp_path / "l_r47_a")
+    latch_a.record_shutdown(ShutdownReport(confirmed_safe=False, reason="prior crash"))
+    marker_a = latch_a._latch_file
+    assert marker_a is not None and marker_a.is_file()
+
+    emu_a = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_a = E5270BBackend(
+        res_a,
+        safety_latch=latch_a,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_a),
+    )
+    fail_a = {"unlink": True}
+
+    def _unlink_a(self: Path, missing_ok: bool = False) -> None:
+        if fail_a["unlink"] and self == marker_a:
+            raise PermissionError(errno.EACCES, "Simulated EACCES unlinking marker", str(self))
+        orig_unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _unlink_a)
+        b_a.connect()
+        try:
+            with pytest.raises(
+                SafetyLatchError, match="Simulated EACCES unlinking marker"
+            ) as exc_a:
+                b_a.verified_safe_shutdown("case_a_recovery")
+        finally:
+            close_errs_a = b_a.close()
+
+    assert close_errs_a == []
+    sd_exc_a = getattr(exc_a.value, "shutdown_report", None)
+    assert isinstance(sd_exc_a, ShutdownReport)
+    assert sd_exc_a.confirmed_safe is False
+    assert sd_exc_a.disconnect_verified is True
+    assert sd_exc_a.latch_error is not None
+    assert "Simulated EACCES unlinking marker" in sd_exc_a.latch_error
+    assert any("Safety latch persistence failed" in e for e in sd_exc_a.errors)
+    assert sd_exc_a.lop_response is not None and sd_exc_a.wz_response == "0"
+    assert sd_exc_a.err_response is not None
+
+    # Persisted close-time disk record carries corrected report & truthful fault_reason.
+    disk_a = json.loads(marker_a.read_text(encoding="utf-8"))
+    assert disk_a["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert "Electrical disconnect verified" in disk_a["fault_reason"]
+    assert "outputs may be energized" not in disk_a["fault_reason"]
+    assert disk_a["last_report"]["confirmed_safe"] is False
+    assert disk_a["last_report"]["disconnect_verified"] is True
+    assert "Simulated EACCES unlinking marker" in disk_a["last_report"]["latch_error"]
+
+    fresh_a = SafetyLatch(res_a, state_dir=tmp_path / "l_r47_a")
+    assert fresh_a.state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert fresh_a.last_report == sd_exc_a
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        fresh_a.assert_can_energize()
+
+    # Case B: Both marker-clear & close-time dir fsync fail -> in-memory latch and snapshot
+    # retain the corrected report while close_errors report the storage failure.
+    res_b = "MOCK::R47_FSYNC_FAIL"
+    latch_b = SafetyLatch(res_b, state_dir=tmp_path / "l_r47_b")
+    latch_b.record_shutdown(ShutdownReport(confirmed_safe=False, reason="prior brownout"))
+    marker_b = latch_b._latch_file
+    assert marker_b is not None
+
+    emu_b = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+    b_b = E5270BBackend(
+        res_b,
+        safety_latch=latch_b,
+        transport_factory=lambda _r, _t: MockVisaTransport(emu_b),
+    )
+
+    def _fsync_b(directory: Path) -> None:
+        if directory == marker_b.parent:
+            raise OSError(errno.EIO, "Simulated EIO syncing latch dir")
+        orig_fsync_dir(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(safety_mod, "_fsync_directory", _fsync_b)
+        b_b.connect()
+        try:
+            with pytest.raises(SafetyLatchError, match="Simulated EIO syncing latch dir") as exc_b:
+                b_b.verified_safe_shutdown("case_b_recovery")
+            # Inside open session before close, snapshot() must preserve corrected report too!
+            assert latch_b.snapshot().last_report == exc_b.value.shutdown_report
+        finally:
+            close_errs_b = b_b.close()
+
+    assert len(close_errs_b) == 1
+    assert "Simulated EIO syncing latch dir" in close_errs_b[0]
+    sd_exc_b = getattr(exc_b.value, "shutdown_report", None)
+    assert isinstance(sd_exc_b, ShutdownReport)
+    assert sd_exc_b.confirmed_safe is False
+    assert sd_exc_b.disconnect_verified is True
+    assert sd_exc_b.latch_error is not None
+    assert "Simulated EIO syncing latch dir" in sd_exc_b.latch_error
+    assert latch_b.in_memory_state == SafetyState.UNKNOWN_OUTPUT_STATE
+    assert latch_b.snapshot().last_report == sd_exc_b
+    with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+        latch_b.assert_can_energize()
+
+    # Case C: Direct recovery via run_verified_safe_shutdown() and CLI `safe-shutdown` under real
+    # marker-clear unlink failure keeps command failed (exit 2), latch active, and JSON consistent.
+    cli_res = "sim://e5270b"
+    latch_c = SafetyLatch(cli_res)
+    latch_c.record_shutdown(ShutdownReport(confirmed_safe=False, reason="simulated trip"))
+    marker_c = latch_c._latch_file
+    assert marker_c is not None and marker_c.is_file()
+    fail_c = {"unlink": True}
+
+    def _unlink_c(self: Path, missing_ok: bool = False) -> None:
+        if fail_c["unlink"] and self == marker_c:
+            raise PermissionError(errno.EACCES, "Simulated RO latch cleanup error", str(self))
+        orig_unlink(self, missing_ok=missing_ok)
+
+    capsys.readouterr()
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _unlink_c)
+        rec_c = run_verified_safe_shutdown(cli_res, family=InstrumentFamily.E5270B)
+        assert rec_c["confirmed_safe"] is False
+        assert rec_c["disconnect_verified"] is True
+        assert rec_c["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+        assert "Simulated RO latch cleanup error" in str(rec_c["latch_error"])
+        assert "Simulated RO latch cleanup error" in str(rec_c.get("latch_fault_reason", ""))
+        assert rec_c["lop_response"] is not None and rec_c["wz_response"] == "0"
+        assert rec_c["err_response"] is not None
+
+        # Energization stays blocked and disk file reflects corrected report.
+        with pytest.raises(SafetyLatchError, match="UNKNOWN_OUTPUT_STATE"):
+            SafetyLatch(cli_res).assert_can_energize()
+        disk_c = json.loads(marker_c.read_text(encoding="utf-8"))
+        assert disk_c["state"] == "UNKNOWN_OUTPUT_STATE"
+        assert disk_c["last_report"]["confirmed_safe"] is False
+        assert disk_c["last_report"]["disconnect_verified"] is True
+        assert "Simulated RO latch cleanup error" in disk_c["last_report"]["latch_error"]
+
+        rc_c = cli_main(["safe-shutdown", "--resource", cli_res, "--backend", "e5270b"])
+        io_c = capsys.readouterr()
+        assert rc_c == 2
+        cli_json_c = json.loads(io_c.out)
+        assert cli_json_c["confirmed_safe"] is False
+        assert cli_json_c["disconnect_verified"] is True
+        assert cli_json_c["latch_state"] == "UNKNOWN_OUTPUT_STATE"
+        assert "Simulated RO latch cleanup error" in cli_json_c["latch_error"]
+        assert "electrical disconnect WAS verified" in io_c.err
+
+    # Once cleanup permission is restored, safe-shutdown returns 0 and clears latch to SAFE.
+    fail_c["unlink"] = False
+    assert cli_main(["safe-shutdown", "--resource", cli_res, "--backend", "e5270b"]) == 0
+    capsys.readouterr()
+    assert SafetyLatch(cli_res).state == SafetyState.SAFE
+
+    # Case D: SweepEngine.run() with (1) 1-shot transient _fsync_directory marker-clear failure ->
+    # recovers CLEAN on retry 2; (2) persistent Path.unlink failure -> exit 2 CLI notice,
+    # RunStore status.json, SafetyLatchError.shutdown_report, and close-time disk latch all agree.
+    plan_d = ExperimentPlan(
+        name="r47_real_clear_fail",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(role="Force", slot=4, measure_current=True),
+            TerminalMapping(role="Sense", slot=5, measure_current=False, measure_voltage=True),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Force",
+            start_v=0.0,
+            stop_v=0.2,
+            steps=3,
+            current_compliance_a=0.01,
+        ),
+        outer_axes=(
+            OuterVoltageAxis(role="Sense", values_v=(0.5,), current_compliance_a=0.01),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Force": 1.0, "Sense": 1.0},
+            max_abs_current_by_role={"Force": 0.02, "Sense": 0.02},
+        ),
+        acquisition=AcquisitionSettings(output_format=21),
+    )
+
+    # D1: 1-shot transient _fsync_directory failure on marker clear -> retry 2 succeeds SAFE.
+    res_d1 = "MOCK::R47_D1"
+    latch_d1 = SafetyLatch(res_d1, state_dir=tmp_path / "l_r47_d1")
+    marker_d1 = latch_d1._latch_file
+    assert marker_d1 is not None
+    fsync_calls_d1 = {"n": 0, "armed": False}
+
+    def _fsync_d1(directory: Path) -> None:
+        if fsync_calls_d1["armed"] and directory == marker_d1.parent:
+            fsync_calls_d1["n"] += 1
+            if fsync_calls_d1["n"] == 1:
+                raise OSError(errno.EIO, "Transient dir sync glitch")
+        orig_fsync_dir(directory)
+
+    emu_d1 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    def _tr_d1(_r, _t) -> MockVisaTransport:
+        tr = MockVisaTransport(emu_d1)
+        orig_w = tr.write
+
+        def _w(cmd: str) -> None:
+            if cmd.strip().upper() == "XE":
+                fsync_calls_d1["armed"] = True
+            orig_w(cmd)
+
+        tr.write = _w  # type: ignore[method-assign]
+        return tr
+
+    with monkeypatch.context() as mp:
+        mp.setattr(safety_mod, "_fsync_directory", _fsync_d1)
+        res_out_d1 = SweepEngine(
+            E5270BBackend(res_d1, safety_latch=latch_d1, transport_factory=_tr_d1)
+        ).run(plan_d, tmp_path / "eng_d1")
+
+    assert fsync_calls_d1["n"] == 1
+    assert res_out_d1.final_state == "COMPLETED"
+    assert res_out_d1.shutdown_report.confirmed_safe is True
+    assert len(res_out_d1.shutdown_report.failed_attempts) == 1
+    assert res_out_d1.shutdown_report.failed_attempts[0]["disconnect_verified"] is True
+    assert "Transient dir sync glitch" in str(
+        res_out_d1.shutdown_report.failed_attempts[0].get("latch_error", "")
+    )
+    assert latch_d1.state == SafetyState.SAFE
+
+    # D2: Persistent Path.unlink failure on marker clear across SweepEngine retries.
+    res_d2 = "MOCK::R47_D2"
+    latch_d2 = SafetyLatch(res_d2, state_dir=tmp_path / "l_r47_d2")
+    marker_d2 = latch_d2._latch_file
+    assert marker_d2 is not None
+    unlink_hits_d2 = {"n": 0, "armed": False}
+
+    def _unlink_d2(self: Path, missing_ok: bool = False) -> None:
+        if unlink_hits_d2["armed"] and self == marker_d2:
+            unlink_hits_d2["n"] += 1
+            raise PermissionError(errno.EACCES, "Persistent marker unlink EACCES", str(self))
+        orig_unlink(self, missing_ok=missing_ok)
+
+    emu_d2 = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0),
+    )
+
+    def _tr_d2(_r, _t) -> MockVisaTransport:
+        tr = MockVisaTransport(emu_d2)
+        orig_w = tr.write
+
+        def _w(cmd: str) -> None:
+            if cmd.strip().upper() == "XE":
+                unlink_hits_d2["armed"] = True
+            orig_w(cmd)
+
+        tr.write = _w  # type: ignore[method-assign]
+        return tr
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _unlink_d2)
+        with pytest.raises(SafetyLatchError, match="Persistent marker unlink EACCES") as exc_d2:
+            SweepEngine(
+                E5270BBackend(res_d2, safety_latch=latch_d2, transport_factory=_tr_d2)
+            ).run(plan_d, tmp_path / "eng_d2")
+
+    assert unlink_hits_d2["n"] == 2
+    sd_d2 = getattr(exc_d2.value, "shutdown_report", None)
+    assert isinstance(sd_d2, ShutdownReport)
+    assert sd_d2.confirmed_safe is False
+    assert sd_d2.disconnect_verified is True
+    assert sd_d2.latch_error is not None
+    assert "Persistent marker unlink EACCES" in sd_d2.latch_error
+    from pyvar3.cli import _format_unconfirmed_shutdown_warning
+
+    warn_d2 = _format_unconfirmed_shutdown_warning(exc_d2.value)
+    assert warn_d2 is not None
+    assert "electrical disconnect WAS verified" in warn_d2
+    assert "Persistent marker unlink EACCES" in warn_d2
+    assert len(sd_d2.failed_attempts) == 1
+    assert sd_d2.failed_attempts[0]["disconnect_verified"] is True
+    assert "Persistent marker unlink EACCES" in str(sd_d2.failed_attempts[0]["latch_error"])
+
+    run_dir_d2 = getattr(exc_d2.value, "run_dir", None)
+    assert run_dir_d2 is not None
+    rec_d2 = RunStore.recover(run_dir_d2)
+    assert rec_d2.status_valid is True
+    assert rec_d2.status["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert rec_d2.status["shutdown_report"]["disconnect_verified"] is True
+    assert "Persistent marker unlink EACCES" in rec_d2.status["shutdown_report"]["latch_error"]
+
+    disk_d2 = json.loads(marker_d2.read_text(encoding="utf-8"))
+    assert disk_d2["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert "Electrical disconnect verified" in disk_d2["fault_reason"]
+    assert disk_d2["last_report"]["confirmed_safe"] is False
+    assert disk_d2["last_report"]["disconnect_verified"] is True
+    assert "Persistent marker unlink EACCES" in disk_d2["last_report"]["latch_error"]
+
+    # Case E: invalidate_owner_session() without report never persists stale confirmed_safe=True.
+    latch_e = SafetyLatch("MOCK::R47_E", state_dir=tmp_path / "l_r47_e")
+    latch_e.record_shutdown(
+        ShutdownReport(confirmed_safe=True, reason="prior clean", disconnect_verified=True)
+    )
+    latch_e.mark_energized()
+    latch_e.invalidate_owner_session(mark_unknown_reason="session dropped")
+    assert latch_e._latch_file is not None
+    disk_e = json.loads(latch_e._latch_file.read_text(encoding="utf-8"))
+    assert disk_e["state"] == "UNKNOWN_OUTPUT_STATE"
+    assert disk_e["last_report"] is None

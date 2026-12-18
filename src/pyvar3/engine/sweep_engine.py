@@ -15,6 +15,7 @@ from typing import Any, Callable, Sequence
 from pyvar3.exceptions import (
     MeasurementAbortedError,
     ProtocolError,
+    SafetyLatchError,
     ShutdownError,
     StorageError,
     TransportError,
@@ -37,6 +38,7 @@ from pyvar3.instruments.safety import (
     _defer_sigint_during_shutdown,
     _SigintDeferState,
     _WorkerSigintGuard,
+    annotate_shutdown_report_latch_error,
     assert_bridge_cancellation_healthy,
     attach_exception_note,
     attest_bridge_wakeup_ownership,
@@ -1092,13 +1094,8 @@ class SweepEngine:
                     if candidate is not None and candidate is not prev_unconfirmed:
                         if not candidate.confirmed_safe:
                             return candidate, sd_exc
-                        persist_msg = f"Safety latch persistence failed: {sd_exc}"
                         return (
-                            replace(
-                                candidate,
-                                confirmed_safe=False,
-                                errors=tuple(dict.fromkeys((*candidate.errors, persist_msg))),
-                            ),
+                            annotate_shutdown_report_latch_error(candidate, sd_exc),
                             sd_exc,
                         )
                     raw_prev = getattr(self.backend.safety_latch, "_last_report", None)
@@ -1107,6 +1104,11 @@ class SweepEngine:
                         and raw_prev is not prev_shutdown_report
                         and raw_prev is not prev_latch_rep
                     ):
+                        if isinstance(sd_exc, SafetyLatchError):
+                            return (
+                                annotate_shutdown_report_latch_error(raw_prev, sd_exc),
+                                sd_exc,
+                            )
                         fail_msg = f"Safe shutdown failed: {sd_exc}"
                         return (
                             replace(

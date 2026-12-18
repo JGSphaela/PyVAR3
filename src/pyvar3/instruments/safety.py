@@ -1990,6 +1990,7 @@ class ShutdownReport:
     disconnect_verified: bool | None = None
     transition_errors: tuple[str, ...] = field(default_factory=tuple)
     failed_attempts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    latch_error: str | None = None
     timestamp_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -2008,6 +2009,7 @@ class ShutdownReport:
             "disconnect_verified": self.disconnect_verified,
             "transition_errors": list(self.transition_errors),
             "failed_attempts": [dict(a) for a in self.failed_attempts],
+            "latch_error": self.latch_error,
             "timestamp_utc": self.timestamp_utc,
         }
 
@@ -2084,6 +2086,12 @@ class ShutdownReport:
                 f"last_report.failed_attempts must be a list or null, got "
                 f"{type(attempts_raw).__name__}"
             )
+        latch_err_raw = data.get("latch_error")
+        if latch_err_raw is not None and not isinstance(latch_err_raw, str):
+            raise ValueError(
+                f"last_report.latch_error must be a string or null, got "
+                f"{type(latch_err_raw).__name__}"
+            )
         return cls(
             confirmed_safe=bool(data.get("confirmed_safe", False)),
             reason=str(data.get("reason", "")),
@@ -2099,8 +2107,39 @@ class ShutdownReport:
             disconnect_verified=disconnect_verified,
             transition_errors=transition_errors,
             failed_attempts=failed_attempts,
+            latch_error=latch_err_raw,
             timestamp_utc=str(data.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()),
         )
+
+
+def format_latch_persistence_error(exc: BaseException | str) -> str:
+    """Format a safety latch storage/cleanup failure without duplicate prefixes."""
+    raw = str(exc)
+    if "safety latch persistence" in raw.lower():
+        return raw
+    return f"Safety latch persistence failed: {raw}"
+
+
+def annotate_shutdown_report_latch_error(
+    report: ShutdownReport,
+    exc: BaseException | str,
+    *,
+    raw_latch_error: str | None = None,
+) -> ShutdownReport:
+    """Return a non-safe copy of ``report`` recording a latch storage/cleanup error."""
+    detail = str(exc) if raw_latch_error is None else raw_latch_error
+    latch_msg = format_latch_persistence_error(detail if raw_latch_error is None else exc)
+    prev_latch = report.latch_error
+    if prev_latch and detail and detail not in prev_latch:
+        combined_latch_error: str | None = f"{prev_latch}; {detail}"
+    else:
+        combined_latch_error = prev_latch or (detail or None)
+    return replace(
+        report,
+        confirmed_safe=False,
+        latch_error=combined_latch_error,
+        errors=tuple(dict.fromkeys((*report.errors, latch_msg))),
+    )
 
 
 @dataclass(frozen=True)
@@ -2428,6 +2467,7 @@ class SafetyLatch:
         self._last_report: ShutdownReport | None = None
         self._fault_reason: str | None = None
         self._unpersisted_fault_reason: str | None = None
+        self._unpersisted_report: ShutdownReport | None = None
         self._energized_marker_durable = False
         self._energized_marker_stat: tuple[int, int] | None = None
         self._has_unconfirmed_energized_marker = False
@@ -2486,7 +2526,7 @@ class SafetyLatch:
                         filtered.add(legacy_key)
             filtered.discard(canon)
 
-            if self._normalized_resource != canon:
+            if self._normalized_resource != canon and self._unpersisted_report is None:
                 self._last_report = None
             self._normalized_resource = canon
             self._aliases = frozenset(filtered)
@@ -2628,6 +2668,15 @@ class SafetyLatch:
                 matched.append((path, raw, parse_err))
         return matched
 
+    def _restore_unpersisted_fault_locked(self) -> bool:
+        if self._unpersisted_fault_reason is None:
+            return False
+        self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+        self._fault_reason = self._unpersisted_fault_reason
+        if self._unpersisted_report is not None or self._last_report is not None:
+            self._last_report = self._unpersisted_report
+        return True
+
     def _sync_from_disk_locked(self) -> None:
         if not self._persist or self._latch_file is None:
             return
@@ -2635,6 +2684,8 @@ class SafetyLatch:
             markers = self._matching_disk_markers_locked()
         except OSError as exc:
             self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            if self._restore_unpersisted_fault_locked():
+                return
             self._last_report = None
             self._fault_reason = (
                 f"Failed reading safety latch state for {self.resource!r} "
@@ -2645,9 +2696,7 @@ class SafetyLatch:
             self._energized_marker_durable = False
             self._energized_marker_stat = None
             self._has_unconfirmed_energized_marker = False
-            if self._unpersisted_fault_reason is not None:
-                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                self._fault_reason = self._unpersisted_fault_reason
+            if self._restore_unpersisted_fault_locked():
                 return
             if self._state == SafetyState.UNKNOWN_OUTPUT_STATE:
                 self._state = SafetyState.SAFE
@@ -2658,12 +2707,16 @@ class SafetyLatch:
         for path, raw, parse_err in markers:
             if parse_err is not None or raw is None:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                if self._restore_unpersisted_fault_locked():
+                    return
                 self._last_report = None
                 self._fault_reason = f"Corrupt safety latch file {path}: {parse_err}"
                 return
             concrete_values, _ = _extract_marker_identity(raw)
             if len(concrete_values) > 1:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                if self._restore_unpersisted_fault_locked():
+                    return
                 self._last_report = None
                 self._fault_reason = (
                     f"Corrupt safety latch file {path}: conflicting concrete addresses "
@@ -2683,6 +2736,8 @@ class SafetyLatch:
             if not is_this_owner:
                 active_owner_only = False
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+                if self._restore_unpersisted_fault_locked():
+                    return
                 if marker_concrete is None and path != self._latch_file:
                     alias_label = str(
                         raw.get("normalized_resource") or raw.get("resource") or path.name
@@ -2721,9 +2776,7 @@ class SafetyLatch:
                 return
 
         if active_owner_only:
-            if self._unpersisted_fault_reason is not None:
-                self._state = SafetyState.UNKNOWN_OUTPUT_STATE
-                self._fault_reason = self._unpersisted_fault_reason
+            if self._restore_unpersisted_fault_locked():
                 return
             if self._energized_marker_durable:
                 self._state = SafetyState.ENERGIZED
@@ -2985,7 +3038,38 @@ class SafetyLatch:
             self._fault_reason = None
             self._sync_from_disk_locked()
 
-    def invalidate_owner_session(self, *, mark_unknown_reason: str | None = None) -> None:
+    def record_unpersisted_shutdown_failure(
+        self,
+        report: ShutdownReport,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        """Keep in-memory UNKNOWN_OUTPUT_STATE and report consistent without disk persistence."""
+        with self._lock:
+            effective = (
+                report if not report.confirmed_safe else replace(report, confirmed_safe=False)
+            )
+            detail = (
+                reason
+                or effective.latch_error
+                or "; ".join(effective.errors)
+                or f"Unverified shutdown ({effective.reason})"
+            )
+            self._last_report = effective
+            self._unpersisted_report = effective
+            self._state = SafetyState.UNKNOWN_OUTPUT_STATE
+            self._fault_reason = detail
+            self._unpersisted_fault_reason = detail
+            self._audit_log.append(
+                f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {effective.timestamp_utc}"
+            )
+
+    def invalidate_owner_session(
+        self,
+        *,
+        mark_unknown_reason: str | None = None,
+        report: ShutdownReport | None = None,
+    ) -> None:
         """Retire current owner_id authority and latch UNKNOWN if outputs may be energized."""
         with self._lock:
             self._owner_id = uuid.uuid4().hex
@@ -3013,10 +3097,38 @@ class SafetyLatch:
             self._state = SafetyState.UNKNOWN_OUTPUT_STATE
             self._fault_reason = reason
             self._unpersisted_fault_reason = reason
+            if report is not None:
+                effective_rep = (
+                    report
+                    if not report.confirmed_safe
+                    else replace(
+                        report,
+                        confirmed_safe=False,
+                        errors=tuple(dict.fromkeys((*report.errors, reason))),
+                    )
+                )
+                self._last_report = effective_rep
+                self._unpersisted_report = effective_rep
+            else:
+                if self._last_report is not None and self._last_report.confirmed_safe:
+                    self._last_report = None
+                self._unpersisted_report = self._last_report
             ts = datetime.now(timezone.utc).isoformat()
             self._audit_log.append(f"SESSION_CLOSED_UNVERIFIED ({reason}) @ {ts}")
-            self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+            try:
+                self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
+            except SafetyLatchError as exc:
+                if (
+                    self._last_report is not None
+                    and getattr(exc, "shutdown_report", None) is None
+                ):
+                    try:
+                        setattr(exc, "shutdown_report", self._last_report)
+                    except Exception:
+                        pass
+                raise
             self._unpersisted_fault_reason = None
+            self._unpersisted_report = None
 
     def record_shutdown(
         self,
@@ -3033,14 +3145,22 @@ class SafetyLatch:
                         preserved = self._clear_persisted_fault_locked(explicit_offline=False)
                     except SafetyLatchError as exc:
                         detail = str(exc)
+                        corrected = annotate_shutdown_report_latch_error(report, exc)
+                        self._last_report = corrected
+                        self._unpersisted_report = corrected
                         self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                         self._fault_reason = detail
                         self._unpersisted_fault_reason = detail
                         self._audit_log.append(
                             f"LATCHED UNKNOWN_OUTPUT_STATE: {detail} @ {report.timestamp_utc}"
                         )
+                        try:
+                            setattr(exc, "shutdown_report", corrected)
+                        except Exception:
+                            pass
                         raise
                     self._unpersisted_fault_reason = None
+                    self._unpersisted_report = None
                     self._state = SafetyState.SAFE
                     self._fault_reason = None
                     self._sync_from_disk_locked()
@@ -3069,6 +3189,7 @@ class SafetyLatch:
                     self._fault_reason = reason
                     self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                     self._unpersisted_fault_reason = reason
+                    self._unpersisted_report = report
                     self._audit_log.append(
                         f"LATCHED UNKNOWN_OUTPUT_STATE: {reason} @ {report.timestamp_utc}"
                     )
@@ -3082,16 +3203,22 @@ class SafetyLatch:
                     try:
                         self._persist_state_locked(SafetyState.UNKNOWN_OUTPUT_STATE, reason)
                     except SafetyLatchError as exc:
-                        merged_errors = tuple(dict.fromkeys((*report.errors, str(exc))))
-                        self._last_report = replace(report, errors=merged_errors)
-                        combined_reason = "; ".join(merged_errors)
+                        corrected = annotate_shutdown_report_latch_error(report, exc)
+                        self._last_report = corrected
+                        self._unpersisted_report = corrected
+                        combined_reason = "; ".join(corrected.errors)
                         self._fault_reason = combined_reason
                         self._unpersisted_fault_reason = combined_reason
                         self._audit_log.append(
                             f"LATCH_PERSIST_ERROR: {exc} @ {report.timestamp_utc}"
                         )
+                        try:
+                            setattr(exc, "shutdown_report", corrected)
+                        except Exception:
+                            pass
                         raise
                     self._unpersisted_fault_reason = None
+                    self._unpersisted_report = None
         finally:
             if pending_logs:
                 if defer_log is not None:
@@ -3112,8 +3239,12 @@ class SafetyLatch:
                 self._state = SafetyState.UNKNOWN_OUTPUT_STATE
                 self._fault_reason = detail
                 self._unpersisted_fault_reason = detail
+                if self._last_report is not None and self._last_report.confirmed_safe:
+                    self._last_report = None
+                self._unpersisted_report = self._last_report
                 raise
             self._unpersisted_fault_reason = None
+            self._unpersisted_report = None
             self._state = SafetyState.SAFE
             self._fault_reason = None
             self._sync_from_disk_locked()

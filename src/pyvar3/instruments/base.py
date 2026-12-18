@@ -54,6 +54,7 @@ from pyvar3.instruments.safety import (
     ShutdownReport,
     _defer_sigint_during_shutdown,
     _SigintDeferState,
+    annotate_shutdown_report_latch_error,
     attach_exception_note,
 )
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
@@ -513,6 +514,7 @@ class SMUInstrumentBackend(ABC):
             "abort_latency_s": report.abort_latency_s,
             "disconnect_verified": report.disconnect_verified,
             "transition_errors": list(report.transition_errors),
+            "latch_error": report.latch_error,
             "timestamp_utc": report.timestamp_utc,
         }
 
@@ -663,10 +665,13 @@ class SMUInstrumentBackend(ABC):
         try:
             was_open = self.session.is_open
             latch_was_energized = self.safety_latch.has_in_memory_energized_state()
+            unconfirmed_rep = self._session_unconfirmed_shutdown
+            outputs_still_uncertain = (
+                self._outputs_may_be_energized or self._acquisition_active
+            )
             needs_unknown = (
-                self._outputs_may_be_energized
-                or self._acquisition_active
-                or self._session_unconfirmed_shutdown is not None
+                outputs_still_uncertain
+                or unconfirmed_rep is not None
                 or latch_was_energized
             )
             self._initialized_session_generation = None
@@ -694,12 +699,30 @@ class SMUInstrumentBackend(ABC):
                 self._energization_generation += 1
             latch_errors: list[str] = []
             if needs_unknown:
+                if not outputs_still_uncertain and unconfirmed_rep is not None:
+                    err_summary = (
+                        "; ".join(unconfirmed_rep.errors)
+                        or unconfirmed_rep.latch_error
+                        or unconfirmed_rep.reason
+                    )
+                    if self.is_disconnect_verified_report(unconfirmed_rep):
+                        close_reason = (
+                            "Electrical disconnect verified, but shutdown/latch remains "
+                            f"unconfirmed: {err_summary}"
+                        )
+                    else:
+                        close_reason = err_summary
+                    close_report: ShutdownReport | None = unconfirmed_rep
+                else:
+                    close_reason = (
+                        "Instrument session closed while outputs may be energized "
+                        "without verified safe shutdown"
+                    )
+                    close_report = None
                 try:
                     self.safety_latch.invalidate_owner_session(
-                        mark_unknown_reason=(
-                            "Instrument session closed while outputs may be energized "
-                            "without verified safe shutdown"
-                        )
+                        mark_unknown_reason=close_reason,
+                        report=close_report,
                     )
                 except Exception as exc:
                     latch_errors.append(f"safety latch close error: {exc}")
@@ -725,6 +748,43 @@ class SMUInstrumentBackend(ABC):
         self._assert_run_lease_owner("close")
         return self.session.close(expected_generation=expected_generation)
 
+    def _resolve_latch_failure_report(
+        self,
+        report: ShutdownReport,
+        latch_exc: BaseException,
+    ) -> ShutdownReport:
+        """Align session, SafetyLatch, and raised exception on one corrected ShutdownReport."""
+        exc_rep = getattr(latch_exc, "shutdown_report", None)
+        if (
+            isinstance(exc_rep, ShutdownReport)
+            and not exc_rep.confirmed_safe
+            and exc_rep.timestamp_utc == report.timestamp_utc
+        ):
+            failed_rep = exc_rep
+        else:
+            failed_rep = annotate_shutdown_report_latch_error(report, latch_exc)
+        if (
+            getattr(self.safety_latch, "_last_report", None) is not failed_rep
+            or self.safety_latch.in_memory_state != SafetyState.UNKNOWN_OUTPUT_STATE
+        ):
+            self.safety_latch.record_unpersisted_shutdown_failure(
+                failed_rep,
+                reason=failed_rep.latch_error or str(latch_exc),
+            )
+        try:
+            setattr(latch_exc, "shutdown_report", failed_rep)
+        except Exception:
+            pass
+        if failed_rep.disconnect_verified is True:
+            note = (
+                "Electrical disconnect was verified (IN/CL/CM 0/LOP?/WZ?/ERR? succeeded), "
+                "but safety latch storage/cleanup failed; UNKNOWN_OUTPUT_STATE remains latched."
+            )
+            existing_notes = getattr(latch_exc, "__notes__", ()) or ()
+            if not any("Electrical disconnect was verified" in str(n) for n in existing_notes):
+                attach_exception_note(latch_exc, note)
+        return failed_rep
+
     def _latch_unknown_on_short_write(
         self,
         exc: IncompleteVisaWriteError,
@@ -745,11 +805,12 @@ class SMUInstrumentBackend(ABC):
         self._session_unconfirmed_shutdown = report
         self._session_unconfirmed_latch_persisted = False
         try:
-            self.safety_latch.invalidate_owner_session(mark_unknown_reason=msg)
+            self.safety_latch.invalidate_owner_session(mark_unknown_reason=msg, report=report)
         except Exception as latch_exc:
-            self._session_unconfirmed_shutdown = replace(
-                report,
-                errors=(*report.errors, f"Safety latch persistence also failed: {latch_exc}"),
+            failed_rep = annotate_shutdown_report_latch_error(report, latch_exc)
+            self._session_unconfirmed_shutdown = failed_rep
+            self.safety_latch.record_unpersisted_shutdown_failure(
+                failed_rep, reason=failed_rep.latch_error or str(latch_exc)
             )
             attach_exception_note(
                 exc,
@@ -789,10 +850,7 @@ class SMUInstrumentBackend(ABC):
                 report, defer_log=self._deferred_shutdown_logs
             )
         except Exception as latch_exc:
-            report = replace(
-                report,
-                errors=tuple(dict.fromkeys((*report.errors, str(latch_exc)))),
-            )
+            report = self._resolve_latch_failure_report(report, latch_exc)
             self._session_unconfirmed_shutdown = report
             self._session_unconfirmed_latch_persisted = False
             if cause_exc is not None:
@@ -2999,16 +3057,7 @@ class SMUInstrumentBackend(ABC):
                                 )
                             )
                         except Exception as latch_exc:
-                            latch_msg = (
-                                str(latch_exc)
-                                if "safety latch persistence" in str(latch_exc).lower()
-                                else f"Safety latch persistence failed: {latch_exc}"
-                            )
-                            failed_rep = replace(
-                                report,
-                                confirmed_safe=False,
-                                errors=tuple(dict.fromkeys((*report.errors, latch_msg))),
-                            )
+                            failed_rep = self._resolve_latch_failure_report(report, latch_exc)
                             self._op_failed_shutdown_attempts.append(
                                 self._failed_attempt_from_report(failed_rep)
                             )
@@ -3017,12 +3066,14 @@ class SMUInstrumentBackend(ABC):
                             raise
                         except KeyboardInterrupt as ki:
                             _note_ki(ki)
-                            failed_rep = replace(
+                            ki_msg = f"Latch interrupted: {ki}"
+                            failed_rep = annotate_shutdown_report_latch_error(
                                 report,
-                                confirmed_safe=False,
-                                errors=tuple(
-                                    dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
-                                ),
+                                ki_msg,
+                                raw_latch_error=ki_msg,
+                            )
+                            self.safety_latch.record_unpersisted_shutdown_failure(
+                                failed_rep, reason=ki_msg
                             )
                             report = failed_rep
                             self._op_failed_shutdown_attempts.append(
@@ -3430,28 +3481,21 @@ class SMUInstrumentBackend(ABC):
                             )
                         )
                     except Exception as latch_exc:
-                        latch_msg = (
-                            str(latch_exc)
-                            if "safety latch persistence" in str(latch_exc).lower()
-                            else f"Safety latch persistence failed: {latch_exc}"
-                        )
-                        failed_rep = replace(
-                            report,
-                            confirmed_safe=False,
-                            errors=tuple(dict.fromkeys((*report.errors, latch_msg))),
-                        )
+                        failed_rep = self._resolve_latch_failure_report(report, latch_exc)
                         self._session_unconfirmed_shutdown = failed_rep
                         self._session_unconfirmed_latch_persisted = False
                         _record_op_failure_history(failed_rep)
                         raise
                     except KeyboardInterrupt as ki:
                         _note_ki(ki)
-                        failed_rep = replace(
+                        ki_msg = f"Latch interrupted: {ki}"
+                        failed_rep = annotate_shutdown_report_latch_error(
                             report,
-                            confirmed_safe=False,
-                            errors=tuple(
-                                dict.fromkeys((*report.errors, f"Latch interrupted: {ki}"))
-                            ),
+                            ki_msg,
+                            raw_latch_error=ki_msg,
+                        )
+                        self.safety_latch.record_unpersisted_shutdown_failure(
+                            failed_rep, reason=ki_msg
                         )
                         report = failed_rep
                         self._session_unconfirmed_shutdown = failed_rep
@@ -3652,6 +3696,10 @@ class SMUInstrumentBackend(ABC):
                             exit_shutdown_report = report
                         except Exception as sd_exc:
                             sd_failed = True
+                            exit_shutdown_report = (
+                                getattr(sd_exc, "shutdown_report", None)
+                                or self._session_unconfirmed_shutdown
+                            )
                             if exc_type is None:
                                 exit_to_raise = sd_exc
                                 active_exc = sd_exc
@@ -3672,6 +3720,18 @@ class SMUInstrumentBackend(ABC):
                                         setattr(exc_val, "shutdown_error", sd_exc)
                                     except Exception:
                                         pass
+                                    if (
+                                        exit_shutdown_report is not None
+                                        and getattr(exc_val, "shutdown_report", None) is None
+                                    ):
+                                        try:
+                                            setattr(
+                                                exc_val,
+                                                "shutdown_report",
+                                                exit_shutdown_report,
+                                            )
+                                        except Exception:
+                                            pass
                         finally:
                             sd_inter, _sd_sig = self._consume_last_shutdown_interrupt()
                             if sd_inter is not None and exit_shutdown_interrupted is None:

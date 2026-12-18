@@ -121,13 +121,30 @@ def _format_commit_durability_warning(exc: BaseException) -> str | None:
 
 def _format_unconfirmed_shutdown_warning(exc: BaseException) -> str | None:
     """Return CRITICAL safety disclosure when safe OFF was not confirmed or is unknown."""
+    sd = getattr(exc, "shutdown_report", None)
     if isinstance(exc, SafetyLatchError):
+        if sd is not None and getattr(sd, "disconnect_verified", None) is True:
+            trans = getattr(sd, "transition_errors", ()) or ()
+            latch_err = getattr(sd, "latch_error", None)
+            detail = latch_err or "; ".join(getattr(sd, "errors", ()) or ()) or str(exc)
+            if not trans:
+                return (
+                    "CRITICAL: Hardware electrical disconnect WAS verified (outputs OFF), "
+                    "but safety latch storage/cleanup failed (UNKNOWN_OUTPUT_STATE remains "
+                    f"latched: {detail}). Fix latch storage and run `pyvar3 safe-shutdown` "
+                    "before re-energizing."
+                )
+            return (
+                "CRITICAL: Hardware electrical disconnect WAS verified, but prior transition "
+                "fault(s) and/or safety latch storage failure keep UNKNOWN_OUTPUT_STATE "
+                f"latched ({detail}). Physically verify outputs and run `pyvar3 safe-shutdown` "
+                "before re-energizing."
+            )
         return (
             "CRITICAL: Instrument safety latch is in UNKNOWN_OUTPUT_STATE or latched unsafe. "
             "Physically verify outputs are OFF and run `pyvar3 safe-shutdown` before "
             "re-energizing."
         )
-    sd = getattr(exc, "shutdown_report", None)
     sd_err = getattr(exc, "shutdown_error", None)
     if sd_err is not None:
         return (
@@ -322,6 +339,22 @@ def _cmd_safe_shutdown(args: argparse.Namespace) -> int:
     report = run_verified_safe_shutdown(args.resource, family=family)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     ok = bool(report["confirmed_safe"] and report["latch_state"] == SafetyState.SAFE.value)
+    if not ok and report.get("disconnect_verified") is True and report.get("latch_error"):
+        trans = report.get("transition_errors") or ()
+        if trans:
+            print(
+                "CRITICAL: Hardware electrical disconnect was verified, but prior transition "
+                "fault(s) and safety latch persistence/cleanup failed (UNKNOWN_OUTPUT_STATE "
+                f"remains active: {report['latch_error']}).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "CRITICAL: Hardware electrical disconnect WAS verified (outputs OFF), but safety "
+                f"latch cleanup/storage failed (UNKNOWN_OUTPUT_STATE remains active: "
+                f"{report['latch_error']}).",
+                file=sys.stderr,
+            )
     return 0 if ok else 2
 
 

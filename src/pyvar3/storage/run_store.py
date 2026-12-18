@@ -284,6 +284,12 @@ def _validate_status_metadata(
                             "status.json shutdown_report claims confirmed_safe=True despite "
                             f"non-empty or invalid errors={sd_errors_raw!r}"
                         )
+                    latch_err_raw = sd_rep.get("latch_error")
+                    if latch_err_raw is not None:
+                        errors.append(
+                            "status.json shutdown_report claims confirmed_safe=True despite "
+                            f"non-null latch_error={latch_err_raw!r}"
+                        )
                     raw_fa = sd_rep.get("failed_attempts")
                     if raw_fa is not None:
                         if not isinstance(raw_fa, list) or any(
@@ -452,6 +458,12 @@ def _validate_status_metadata(
                         errors.append(
                             "status.json shutdown_report.failed_attempts must be a list of "
                             f"objects, got {raw_fa!r}"
+                        )
+                    latch_err_raw = sd_rep.get("latch_error")
+                    if latch_err_raw is not None and not isinstance(latch_err_raw, str):
+                        errors.append(
+                            "Invalid status.json shutdown_report.latch_error: "
+                            f"{latch_err_raw!r}"
                         )
 
     if state in ("COMPLETED", "FINALIZING"):

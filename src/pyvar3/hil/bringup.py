@@ -20,6 +20,7 @@ from pyvar3.exceptions import (
     MeasurementAbortedError,
     ProtocolError,
     ResourceBusyError,
+    SafetyLatchError,
     ShutdownError,
     StorageError,
     TransportError,
@@ -46,6 +47,8 @@ from pyvar3.instruments.flex_parser import (
 )
 from pyvar3.instruments.safety import (
     CancellationToken,
+    SafetyState,
+    ShutdownReport,
     _fsync_directory,
     _mkdir_durable,
     attach_exception_note,
@@ -1002,14 +1005,33 @@ def run_verified_safe_shutdown(
     out: dict[str, Any] = {}
     try:
         try:
-            report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
+            try:
+                report = backend.verified_safe_shutdown("CLI verified safe-shutdown recovery")
+            except SafetyLatchError as latch_exc:
+                cand = (
+                    getattr(latch_exc, "shutdown_report", None)
+                    or backend.session_unconfirmed_shutdown
+                )
+                if not isinstance(cand, ShutdownReport):
+                    raise
+                report = cand
             out = report.to_dict()
             out["resource"] = resource
             out["canonical_resource"] = backend.session.normalized_resource
             out["family"] = family.value
-            out["latch_state"] = backend.safety_latch.state.value
-            if backend.safety_latch.fault_reason:
-                out["latch_fault_reason"] = backend.safety_latch.fault_reason
+            latch_state = backend.safety_latch.state
+            out["latch_state"] = (
+                SafetyState.UNKNOWN_OUTPUT_STATE.value
+                if (not report.confirmed_safe and latch_state == SafetyState.SAFE)
+                else latch_state.value
+            )
+            fault_reason = (
+                backend.safety_latch.fault_reason
+                or report.latch_error
+                or ("; ".join(report.errors) if not report.confirmed_safe else None)
+            )
+            if fault_reason:
+                out["latch_fault_reason"] = fault_reason
         except BaseException as exc:
             sd_exc = exc
             raise

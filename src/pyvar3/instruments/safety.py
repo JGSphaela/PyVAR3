@@ -2218,24 +2218,30 @@ def default_latch_dir() -> Path:
     return default_state_root() / "safety_latches"
 
 
-def _fsync_directory(directory: Path) -> None:
-    """Flush POSIX directory entry metadata after atomic replace/unlink operations."""
+def _fsync_directory(directory: Path) -> bool | None:
+    """Flush directory metadata. False means missing/read-only; None means unsupported."""
     if os.name == "nt":
-        return
+        return None
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         fd = os.open(directory, flags)
     except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS, errno.ENOENT):
-            return
+        if exc.errno in (errno.ENOENT, errno.EROFS):
+            return False
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
+            return None
         raise
     try:
         os.fsync(fd)
     except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP, errno.EROFS):
-            raise
+        if exc.errno == errno.EROFS:
+            return False
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
+            return None
+        raise
     finally:
         os.close(fd)
+    return True
 
 
 _CONFIRMED_DURABLE_DIRS_LOCK = threading.Lock()
@@ -2471,6 +2477,7 @@ class SafetyLatch:
         self._energized_marker_durable = False
         self._energized_marker_stat: tuple[int, int] | None = None
         self._has_unconfirmed_energized_marker = False
+        self._marker_clear_pending = False
         self._audit_log: list[str] = []
         self._sync_from_disk_locked()
 
@@ -2839,6 +2846,28 @@ class SafetyLatch:
                 f"Failed persisting safety marker ({state.value}) for {self.resource!r}: {exc}"
             ) from exc
 
+    def _sync_marker_clear_locked(self) -> None:
+        # All matching markers live directly in this directory. A previous attempt
+        # may have unlinked some or all of them before failing to sync the removal.
+        # An empty scan on retry is therefore not evidence of a durable clear.
+        assert self._latch_file is not None
+        directory = self._latch_file.parent
+        try:
+            _invalidate_dir_confirmed(directory)
+            if _fsync_directory(directory) is False:
+                if self._marker_clear_pending:
+                    raise SafetyLatchError(
+                        f"Failed syncing safety latch directory {directory}: "
+                        "pending marker removal, but directory is missing or read-only"
+                    )
+                return  # Never-written latch storage need not exist or be writable.
+            _mark_dir_confirmed(directory)
+            self._marker_clear_pending = False
+        except OSError as exc:
+            raise SafetyLatchError(
+                f"Failed syncing safety latch directory {directory}: {exc}"
+            ) from exc
+
     def _clear_persisted_fault_locked(
         self,
         *,
@@ -2870,26 +2899,17 @@ class SafetyLatch:
                 f"Failed scanning safety latch directory {self._latch_root}: {exc}"
             ) from exc
 
-        unlinked_parents: set[Path] = set()
         for path in clearable:
+            self._marker_clear_pending = True
             try:
                 path.unlink()
-                unlinked_parents.add(path.parent)
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 raise SafetyLatchError(
                     f"Failed clearing safety latch file {path}: {exc}"
                 ) from exc
-        for parent_dir in sorted(unlinked_parents):
-            try:
-                _invalidate_dir_confirmed(parent_dir)
-                _fsync_directory(parent_dir)
-                _mark_dir_confirmed(parent_dir)
-            except OSError as exc:
-                raise SafetyLatchError(
-                    f"Failed syncing safety latch directory {parent_dir}: {exc}"
-                ) from exc
+        self._sync_marker_clear_locked()
         if not preserved:
             self._energized_marker_durable = False
             self._energized_marker_stat = None
@@ -2996,6 +3016,7 @@ class SafetyLatch:
             if (
                 self._state != SafetyState.ENERGIZED
                 and not self._has_unconfirmed_energized_marker
+                and not self._marker_clear_pending
             ):
                 return
             if self._persist and self._latch_file is not None:
@@ -3019,11 +3040,9 @@ class SafetyLatch:
                         and loaded.get("owner_id") == self._owner_id
                         and loaded.get("pid") == os.getpid()
                     ):
+                        self._marker_clear_pending = True
                         try:
                             self._latch_file.unlink()
-                            _invalidate_dir_confirmed(self._latch_file.parent)
-                            _fsync_directory(self._latch_file.parent)
-                            _mark_dir_confirmed(self._latch_file.parent)
                         except FileNotFoundError:
                             pass
                         except OSError as exc:
@@ -3031,6 +3050,7 @@ class SafetyLatch:
                                 f"Failed clearing provisional safety marker "
                                 f"{self._latch_file}: {exc}"
                             ) from exc
+                self._sync_marker_clear_locked()
             self._energized_marker_durable = False
             self._energized_marker_stat = None
             self._has_unconfirmed_energized_marker = False

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from pyvar3.benchmark.runner import run_speed_benchmark
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
     MeasurementAbortedError,
@@ -31,6 +32,8 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.model335 import Model335Backend
+from pyvar3.instruments.resource_id import is_sim_resource
 from pyvar3.instruments.safety import (
     CancellationToken,
     SafetyLatch,
@@ -38,6 +41,10 @@ from pyvar3.instruments.safety import (
     SigintCancellationBridge,
 )
 from pyvar3.instruments.session import exclusive_resource_guard
+from pyvar3.sim.dut_models import MosfetDUT, ResistorDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.model335_emulator import Model335Emulator
+from pyvar3.sim.transport import MockVisaTransport
 from pyvar3.storage.exporters import export_derivative_csv
 from pyvar3.storage.run_store import RunStore
 
@@ -201,12 +208,48 @@ def _cmd_run(args: argparse.Namespace) -> int:
     inv = _load_inventory(args.inventory, "e5270b") if args.inventory else None
     family = _family_from_plan_or_resource(plan, args.resource)
 
-    backend = (
-        E5270BBackend(args.resource)
-        if family == InstrumentFamily.E5270B
-        else B1500Backend(args.resource)
-    )
-    engine = SweepEngine(backend)
+    thermal_backend: Model335Backend | None = None
+    th_res = args.thermal_resource
+    if th_res and is_sim_resource(args.resource) and is_sim_resource(th_res):
+        res_l = args.resource.strip().lower()
+        if res_l == "sim://e5270b-pmos":
+            dut = MosfetDUT(gate_slot=4, drain_slot=1, source_slot=2, bulk_slot=3, polarity="pmos")
+        elif res_l == "sim://e5270b-resistor":
+            dut = ResistorDUT(slot_a=4, slot_b=5, resistance_ohm=1000.0)
+        elif family == InstrumentFamily.B1500:
+            dut = MosfetDUT(gate_slot=2, drain_slot=1, source_slot=3, bulk_slot=4, polarity="nmos")
+        else:
+            dut = MosfetDUT(gate_slot=4, drain_slot=1, source_slot=2, bulk_slot=3, polarity="nmos")
+        smu_emu = FlexInstrumentEmulator(family=family, dut=dut)
+        fast_th = th_res.strip().lower() == "sim://model335-fast"
+        m335_emu = Model335Emulator(
+            time_scale=200.0 if fast_th else 1.0,
+            noise_sigma_k=0.01 if fast_th else 0.0,
+            on_temperature_change=lambda t: setattr(smu_emu, "temperature_k", t),
+        )
+        backend = (
+            E5270BBackend(
+                args.resource,
+                transport_factory=lambda _r, _t: MockVisaTransport(smu_emu),
+            )
+            if family == InstrumentFamily.E5270B
+            else B1500Backend(
+                args.resource, transport_factory=lambda _r, _t: MockVisaTransport(smu_emu)
+            )
+        )
+        thermal_backend = Model335Backend(
+            th_res, transport_factory=lambda _r, _t: MockVisaTransport(m335_emu)
+        )
+    else:
+        backend = (
+            E5270BBackend(args.resource)
+            if family == InstrumentFamily.E5270B
+            else B1500Backend(args.resource)
+        )
+        if th_res:
+            thermal_backend = Model335Backend(th_res)
+
+    engine = SweepEngine(backend, thermal_backend=thermal_backend)
     token = CancellationToken()
 
     # 1st SIGINT -> graceful stop after current curve; 2nd SIGINT -> immediate active abort.
@@ -262,6 +305,45 @@ def _cmd_probe(args: argparse.Namespace) -> int:
         out_path=args.out,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_probe_thermal(args: argparse.Namespace) -> int:
+    with Model335Backend(args.resource) as th:
+        inv = th.discover_inventory()
+    payload = inv.to_dict()
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    family = InstrumentFamily.E5270B if args.backend == "e5270b" else InstrumentFamily.B1500
+    report = run_speed_benchmark(
+        args.resource,
+        family=family,
+        out_dir=args.out_dir,
+        repeats=args.repeats,
+        confirm_sacrificial_load=args.confirm_sacrificial_load,
+        force_slot=args.force_slot,
+        sense_slot=args.sense_slot,
+        expected_ohms=args.expected_ohms,
+    )
+    print(
+        json.dumps(
+            {
+                "is_simulated": report["environment"]["is_simulated"],
+                "json_path": report["json_path"],
+                "csv_path": report["csv_path"],
+                "rows": len(report["results"]),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -384,6 +466,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--inventory", default=None, help="Optional inventory override JSON")
     p_run.add_argument("--export-csv", default=None, help="Optional derivative CSV path")
     p_run.add_argument("--asu-slot", action="append", default=[], help="Confirmed E5288A ASU slot")
+    p_run.add_argument(
+        "--thermal-resource",
+        default=None,
+        help="Optional Lake Shore Model 335 VISA resource or sim://model335-fast",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_probe = sub.add_parser("probe", help="Read-only *IDN?, UNT?, LOP?, WZ? discovery probe")
@@ -396,6 +483,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--asu-slot", action="append", default=[], help="Confirmed E5288A ASU slot"
     )
     p_probe.set_defaults(func=_cmd_probe)
+
+    p_pt = sub.add_parser(
+        "probe-thermal",
+        help="Read-only Lake Shore Model 335 identity, sensor unit, loop & TLIMIT probe",
+    )
+    p_pt.add_argument("--resource", required=True, help="VISA resource or sim://model335")
+    p_pt.add_argument(
+        "--out", default=None, help="Optional path to save thermal_inventory.json"
+    )
+    p_pt.set_defaults(func=_cmd_probe_thermal)
+
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Run reproducible EasyEXPERT speed/noise benchmarks across presets & workloads",
+    )
+    p_bench.add_argument("--resource", required=True, help="VISA resource or sim://e5270b")
+    p_bench.add_argument("--backend", choices=["e5270b", "b1500"], default="e5270b")
+    p_bench.add_argument("--out-dir", default="bench_runs")
+    p_bench.add_argument("--repeats", type=int, default=2)
+    p_bench.add_argument(
+        "--force-slot",
+        type=int,
+        default=None,
+        help="Resistor force slot (defaults: 4 for E5270B, 1 for B1500)",
+    )
+    p_bench.add_argument(
+        "--sense-slot",
+        type=int,
+        default=None,
+        help="Resistor sense slot (defaults: 5 for E5270B, 2 for B1500)",
+    )
+    p_bench.add_argument("--expected-ohms", type=float, default=1000.0)
+    p_bench.add_argument("--confirm-sacrificial-load", action="store_true")
+    p_bench.set_defaults(func=_cmd_benchmark)
 
     p_hil = sub.add_parser(
         "hil-resistor",

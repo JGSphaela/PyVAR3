@@ -1,0 +1,219 @@
+"""Tests for continuous-dwell thermal stabilization state machine (#9)."""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timezone
+
+import pytest
+
+from pyvar3.exceptions import (
+    MeasurementAbortedError,
+    ThermalFaultError,
+    ThermalTimeoutError,
+)
+from pyvar3.experiment.plan import ThermalStabilizationPolicy
+from pyvar3.instruments.model335 import (
+    Model335Backend,
+    ThermalMonitor,
+    ThermalReading,
+    ThermalSnapshot,
+)
+from pyvar3.instruments.model335_commands import HeaterStatus, ThermalReadingStatusFlag
+from pyvar3.instruments.safety import CancellationToken
+from pyvar3.sim.model335_emulator import Model335Emulator
+from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
+from pyvar3.thermal.stabilization import ThermalStabilizer, wait_for_stabilization
+
+
+def _snap(
+    seq: int,
+    mono_s: float,
+    temp_k: float,
+    *,
+    rdgst: int = 0,
+    is_ramping: bool = False,
+    heater_status: HeaterStatus = HeaterStatus.NO_ERROR,
+    comm_ok: bool = True,
+    consec_errs: int = 0,
+) -> ThermalSnapshot:
+    now_utc = datetime.now(timezone.utc).isoformat()
+    valid = comm_ok and rdgst == 0
+    return ThermalSnapshot(
+        captured_utc=now_utc,
+        captured_monotonic_s=mono_s,
+        sequence_id=seq,
+        readings={
+            "A": ThermalReading(
+                channel="A",
+                sensor_label="stage",
+                temperature_k=temp_k if valid else float("nan"),
+                raw_status_code=rdgst,
+                status_flags=ThermalReadingStatusFlag(rdgst & 0xF1),
+                is_valid=valid,
+                units="K",
+                timestamp_utc=now_utc,
+                monotonic_s=mono_s,
+                sequence_id=seq,
+            )
+        },
+        control_loop=1,
+        control_channel="A",
+        setpoint_value=100.0,
+        setpoint_units="KELVIN",
+        ramp_enabled=is_ramping,
+        ramp_rate_k_per_min=10.0,
+        is_ramping=is_ramping,
+        heater_range=3,
+        heater_output_pct=20.0,
+        heater_status=heater_status,
+        comm_ok=comm_ok,
+        consecutive_comm_errors=consec_errs,
+    )
+
+
+def test_stabilizer_requires_continuous_dwell_resets_on_drift_slope_stale_and_alarm() -> None:
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.1,
+        max_slope_k_per_min=0.2,
+        slope_window_s=10.0,
+        min_slope_samples=3,
+        min_slope_span_s=2.0,
+        dwell_s=4.0,
+        timeout_s=60.0,
+        max_sample_age_s=2.0,
+        require_ramp_complete=True,
+        max_consecutive_comm_errors=2,
+    )
+    stab = ThermalStabilizer(100.0, pol, control_channel="A")
+
+    # Ramp in progress blocks dwell even when right on setpoint.
+    res = stab.evaluate(_snap(1, 0.0, 100.0, is_ramping=True), now_s=0.0)
+    assert res.stabilized is False and res.reason == "ramp_in_progress"
+
+    # Build steady window; dwell starts at t=2.0.
+    assert stab.evaluate(_snap(2, 1.0, 100.0), now_s=1.0).reason == "insufficient_slope_window"
+    assert stab.evaluate(_snap(3, 2.0, 100.0), now_s=2.0).reason == "insufficient_slope_window"
+    d0 = stab.evaluate(_snap(4, 3.0, 100.0), now_s=3.0)
+    assert d0.reason == "dwelling" and d0.dwell_elapsed_s == pytest.approx(0.0)
+
+    # Single excursion at t=5.0 resets dwell to 0!
+    exc = stab.evaluate(_snap(5, 5.0, 100.25), now_s=5.0)
+    assert exc.reason == "tolerance_exceeded"
+    assert exc.dwell_resets == 1
+
+    # Return to setpoint with steep slope -> slope_exceeded resets/blocks dwell.
+    s_hi = stab.evaluate(_snap(6, 6.0, 100.0), now_s=6.0)
+    assert s_hi.reason in ("slope_exceeded", "dwelling")
+
+    # Stale reading clears window and blocks dwell.
+    stale = stab.evaluate(_snap(7, 7.0, 100.0), now_s=12.0)
+    assert stale.reason == "stale_sample"
+
+    # Sensor alarm invalidates reading.
+    alarm = stab.evaluate(_snap(8, 13.0, 100.0, rdgst=128), now_s=13.0)
+    assert alarm.reason.startswith("invalid_sensor_status:")
+
+    # Fresh stable window achieves dwell across 4.0s continuously.
+    for seq, t in ((9, 14.0), (10, 15.0), (11, 16.0), (12, 18.0), (13, 20.0)):
+        out = stab.evaluate(_snap(seq, t, 100.01), now_s=t)
+    assert out.stabilized is True
+    assert out.dwell_elapsed_s >= 4.0
+
+    # Heater fault raises immediately.
+    with pytest.raises(ThermalFaultError, match="SHORT"):
+        stab.evaluate(_snap(14, 21.0, 100.0, heater_status=HeaterStatus.SHORT), now_s=21.0)
+
+    # Comm errors raise once threshold reached.
+    with pytest.raises(ThermalFaultError, match="communication lost"):
+        stab.evaluate(_snap(15, 22.0, 100.0, comm_ok=False, consec_errs=2), now_s=22.0)
+
+
+def test_wait_for_stabilization_with_simulated_overshoot_cancel_and_timeout() -> None:
+    emu = Model335Emulator(
+        initial_temp_k=300.0,
+        natural_freq_hz=0.5,
+        damping_ratio=0.65,  # underdamped overshoot
+        noise_sigma_k=0.01,
+        time_scale=250.0,
+    )
+    backend = Model335Backend(
+        "sim://m335-stab",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    monitor = ThermalMonitor(backend, monitor_channels=("A", "B"), poll_interval_s=0.02)
+    try:
+        backend.connect()
+        backend.discover_inventory()
+        backend.configure_ramp(1, True, 90.0)
+        monitor.start()
+        monitor.set_setpoint(1, 250.0)
+
+        pol = ThermalStabilizationPolicy(
+            tolerance_k=0.3,
+            max_slope_k_per_min=20.0,
+            slope_window_s=0.4,
+            min_slope_samples=3,
+            min_slope_span_s=0.06,
+            dwell_s=0.15,
+            timeout_s=5.0,
+            max_sample_age_s=2.0,
+            require_ramp_complete=True,
+        )
+        rep = wait_for_stabilization(monitor, 250.0, pol, control_channel="A")
+        assert rep.stabilized is True
+        assert abs(rep.final_error_k) <= 0.3
+
+        # Cancellation during ramp/dwell raises MeasurementAbortedError promptly.
+        tok = CancellationToken()
+        monitor.set_setpoint(1, 100.0)
+        timer = threading.Timer(0.06, lambda: tok.request_stop_after_curve("user cancel"))
+        timer.start()
+        try:
+            with pytest.raises(MeasurementAbortedError):
+                wait_for_stabilization(
+                    monitor, 100.0, pol, control_channel="A", cancel_token=tok
+                )
+        finally:
+            timer.cancel()
+
+        # Impossible timeout raises ThermalTimeoutError.
+        pol_short = ThermalStabilizationPolicy(
+            tolerance_k=0.001,
+            max_slope_k_per_min=0.001,
+            slope_window_s=0.4,
+            min_slope_samples=3,
+            dwell_s=5.0,
+            timeout_s=0.15,
+            max_sample_age_s=2.0,
+        )
+        with pytest.raises(ThermalTimeoutError):
+            wait_for_stabilization(monitor, 50.0, pol_short, control_channel="A")
+    finally:
+        monitor.close()
+
+
+def test_wait_for_stabilization_surfaces_comm_loss() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0, time_scale=200.0)
+    faults = FaultInjectionConfig(disconnect_on_cmd_prefix="KRDG?")
+    backend = Model335Backend(
+        "sim://m335-loss", transport_factory=lambda _r, _t: MockVisaTransport(emu, faults=faults)
+    )
+    monitor = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+    try:
+        backend.connect()
+        monitor.start()
+        pol = ThermalStabilizationPolicy(
+            tolerance_k=0.5,
+            max_slope_k_per_min=5.0,
+            slope_window_s=0.4,
+            min_slope_samples=3,
+            dwell_s=0.1,
+            timeout_s=3.0,
+            max_sample_age_s=2.0,
+            max_consecutive_comm_errors=2,
+        )
+        with pytest.raises(ThermalFaultError, match="communication lost"):
+            wait_for_stabilization(monitor, 300.0, pol, control_channel="A")
+    finally:
+        monitor.close()

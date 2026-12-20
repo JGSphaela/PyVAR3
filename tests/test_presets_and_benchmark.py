@@ -1,0 +1,337 @@
+"""Tests for EasyEXPERT presets, mixed-ADC compilation, DV elision & benchmark (#2, #8)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from pyvar3.benchmark.runner import run_speed_benchmark
+from pyvar3.cli import main as cli_main
+from pyvar3.engine.sweep_engine import SweepEngine
+from pyvar3.exceptions import PlanValidationError, SafetyViolationError
+from pyvar3.experiment.compiler import PlanCompiler
+from pyvar3.experiment.plan import (
+    AcquisitionSettings,
+    ConstantBias,
+    ExperimentPlan,
+    InnerSweepAxis,
+    OuterVoltageAxis,
+    ProtectionPolicy,
+    TerminalMapping,
+)
+from pyvar3.experiment.presets import AcquisitionPreset
+from pyvar3.instruments.capabilities import (
+    ADCType,
+    InstrumentFamily,
+    default_lab_e5270b_inventory,
+)
+from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.sim.dut_models import MosfetDUT
+from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+from pyvar3.sim.transport import MockVisaTransport
+from pyvar3.storage.run_store import RunStore
+
+
+def _base_mosfet_plan(
+    *,
+    acquisition: AcquisitionSettings,
+    gate_adc: ADCType | None = None,
+    drain_adc: ADCType | None = None,
+    drain_i_rng: int = -18,
+    gate_i_rng: int = 0,
+    outer_drain: tuple[float, ...] = (0.05, 1.0),
+) -> ExperimentPlan:
+    return ExperimentPlan(
+        name="preset_test_nmos",
+        instrument_family=InstrumentFamily.E5270B,
+        terminals=(
+            TerminalMapping(
+                role="Gate",
+                slot=4,
+                measure_current=True,
+                current_range_code=gate_i_rng,
+                adc_type=gate_adc,
+            ),
+            TerminalMapping(
+                role="Drain",
+                slot=1,
+                measure_current=True,
+                current_range_code=drain_i_rng,
+                adc_type=drain_adc,
+            ),
+            TerminalMapping(role="Source", slot=2, measure_current=False),
+            TerminalMapping(role="Bulk", slot=3, measure_current=False),
+        ),
+        inner_sweep=InnerSweepAxis(
+            role="Gate",
+            start_v=0.0,
+            stop_v=1.2,
+            steps=5,
+            source_range_code=11,
+            current_compliance_a=0.01,
+        ),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Drain",
+                values_v=outer_drain,
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+        constant_biases=(
+            ConstantBias(
+                role="Source",
+                voltage_v=0.0,
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+            ConstantBias(
+                role="Bulk",
+                voltage_v=0.0,
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+        protection=ProtectionPolicy(
+            max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0, "Source": 0.5, "Bulk": 1.0},
+            max_abs_current_by_role={"Gate": 0.011, "Drain": 0.011, "Source": 0.011, "Bulk": 0.011},
+            max_differential_voltage={"Gate-Source": 2.0, "Drain-Source": 2.0, "Gate-Drain": 2.0},
+        ),
+        acquisition=acquisition,
+    )
+
+
+def test_presets_compile_expected_adc_ait_az_and_preserve_wat() -> None:
+    inv = default_lab_e5270b_inventory()
+
+    fast = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=AcquisitionSettings(preset="fast", output_format=21),
+            gate_i_rng=-14,
+            drain_i_rng=-18,
+        ),
+        inv,
+    )
+    assert fast.acquisition_profile is not None
+    assert fast.acquisition_profile.preset == AcquisitionPreset.FAST
+    assert fast.simultaneous_measurement_eligible is True
+    assert "AAD 4,0" in fast.preview_commands
+    assert "AAD 1,0" in fast.preview_commands
+    assert "AIT 0,0,1" in fast.preview_commands
+    assert "AZ 0" in fast.preview_commands
+    assert "WAT 1,1.0,0.0" in fast.preview_commands
+    assert "WAT 2,1.0,0.0" in fast.preview_commands
+
+    balanced = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=AcquisitionSettings(preset="balanced", output_format=21),
+            gate_i_rng=-14,
+            drain_i_rng=-18,
+        ),
+        inv,
+    )
+    assert balanced.simultaneous_measurement_eligible is True
+    assert "AIT 0,2,1" in balanced.preview_commands
+    assert "AZ 0" in balanced.preview_commands
+
+    precision = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=AcquisitionSettings(preset="precision", output_format=21),
+            gate_i_rng=0,
+            drain_i_rng=-18,
+        ),
+        inv,
+    )
+    assert precision.simultaneous_measurement_eligible is False
+    assert "AAD 4,1" in precision.preview_commands
+    assert "AAD 1,1" in precision.preview_commands
+    assert "AIT 1,0,6" in precision.preview_commands
+    assert "AZ 1" in precision.preview_commands
+    assert "WAT 1,1.0,0.0" in precision.preview_commands
+
+
+def test_mixed_adc_independent_ait_and_runstore_recovery(tmp_path: Path) -> None:
+    plan = _base_mosfet_plan(
+        acquisition=AcquisitionSettings(
+            preset="fast",
+            hsadc_mode=0,
+            hsadc_n=1,
+            hradc_mode=2,
+            hradc_n=2,
+            output_format=21,
+        ),
+        gate_adc=ADCType.HRADC,  # override preset HSADC
+        drain_adc=None,  # inherits HSADC from fast preset
+        gate_i_rng=0,
+        drain_i_rng=-18,
+    )
+    inv = default_lab_e5270b_inventory()
+    compiled = PlanCompiler.compile(plan, inv)
+    assert "AAD 4,1" in compiled.preview_commands
+    assert "AAD 1,0" in compiled.preview_commands
+    assert "AIT 0,0,1" in compiled.preview_commands
+    assert "AIT 1,2,2" in compiled.preview_commands
+    assert compiled.simultaneous_measurement_eligible is False
+
+    meta = compiled.to_dict()
+    by_role = {ch["role"]: ch for ch in meta["channels"]}
+    assert by_role["Gate"]["adc_type"] == "HRADC"
+    assert by_role["Gate"]["adc_source"] == "override"
+    assert by_role["Gate"]["adc_integration_mode"] == 2
+    assert by_role["Gate"]["adc_integration_n"] == 2
+    assert by_role["Drain"]["adc_type"] == "HSADC"
+    assert by_role["Drain"]["adc_source"] == "preset"
+    assert by_role["Drain"]["adc_integration_mode"] == 0
+    assert by_role["Drain"]["adc_integration_n"] == 1
+
+    # Round-trip JSON + RunStore recovery cross-validation.
+    plan_rt = ExperimentPlan.from_dict(plan.to_dict())
+    res = SweepEngine(E5270BBackend("sim://e5270b")).run(plan_rt, tmp_path / "runs")
+    assert res.final_state == "COMPLETED"
+    rec = RunStore.recover(res.run_dir)
+    assert rec.is_clean is True
+    assert rec.manifest_valid is True
+    assert rec.status_valid is True
+    assert rec.status["timing_summary"]["dv_commands_elided"] == 2  # Source + Bulk on curve 1
+
+
+def test_preset_json_omitting_adc_fields_and_invalid_preset_rejected() -> None:
+    d = _base_mosfet_plan(acquisition=AcquisitionSettings(output_format=21)).to_dict()
+    d["acquisition"] = {"preset": "precision", "output_format": 21}
+    d["terminals"][0]["adc_type"] = None
+    d["terminals"][1]["adc_type"] = None
+    p = ExperimentPlan.from_dict(d)
+    assert p.acquisition.auto_zero is True
+    assert p.acquisition.hradc_mode == 0
+    assert p.acquisition.hradc_n == 6
+
+    d_bad = dict(d)
+    d_bad["acquisition"] = {"preset": "turbo_unsafe"}
+    with pytest.raises(PlanValidationError, match="preset"):
+        ExperimentPlan.from_dict(d_bad)
+
+    # Explicit null auto_zero under a preset is still rejected strictly.
+    d_null_az = dict(d)
+    d_null_az["acquisition"] = {"preset": "precision", "auto_zero": None}
+    with pytest.raises(PlanValidationError, match="auto_zero"):
+        ExperimentPlan.from_dict(d_null_az)
+
+
+def test_dv_elision_in_sweep_engine_and_disabled_by_default_on_direct_calls(
+    tmp_path: Path,
+) -> None:
+    plan = _base_mosfet_plan(
+        acquisition=AcquisitionSettings(preset="fast", output_format=21),
+        outer_drain=(0.1, 0.5, 1.0),
+    )
+    emu = FlexInstrumentEmulator(
+        family=InstrumentFamily.E5270B,
+        dut=MosfetDUT(gate_slot=4, drain_slot=1, source_slot=2, bulk_slot=3),
+    )
+    tr = MockVisaTransport(emu)
+    backend = E5270BBackend("sim://e5270b-elide", transport_factory=lambda _r, _t: tr)
+    res = SweepEngine(backend).run(plan, tmp_path / "elide")
+    assert res.timing_summary is not None
+    # 3 curves: curve 0 writes Drain+Source+Bulk (3 DV); curves 1 & 2 elide Source+Bulk (4 elided).
+    assert res.timing_summary.dv_commands_elided == 4
+    dv_cmds = [cmd for op, cmd in tr.history if op == "WRITE" and cmd.startswith("DV ")]
+    source_dvs = [c for c in dv_cmds if c.startswith("DV 2,")]
+    bulk_dvs = [c for c in dv_cmds if c.startswith("DV 3,")]
+    # Initial 0 V compliance in configure_sweep + curve 0 only (2 each, NOT 4!).
+    assert len(source_dvs) == 2
+    assert len(bulk_dvs) == 2
+
+    # Timing buckets are populated and non-negative.
+    ts = res.timing_summary
+    assert ts.config_s >= 0.0
+    assert ts.outer_bias_s >= 0.0
+    assert ts.acquisition_s >= 0.0
+    assert ts.readback_parse_s >= 0.0
+    assert ts.persistence_s >= 0.0
+    assert ts.shutdown_s >= 0.0
+    assert ts.total_wall_s > 0.0
+
+    # Direct set_constant_biases() default skip_unchanged=False MUST still emit DV.
+    emu2 = FlexInstrumentEmulator(family=InstrumentFamily.E5270B)
+    tr2 = MockVisaTransport(emu2)
+    b2 = E5270BBackend("sim://e5270b-direct", transport_factory=lambda _r, _t: tr2)
+    compiled = PlanCompiler.compile(plan, default_lab_e5270b_inventory())
+    with b2:
+        b2.initialize_session(fmt=21, fmt_mode=1)
+        b2.configure_sweep(compiled.execution_config)
+        before = sum(1 for op, cmd in tr2.history if op == "WRITE" and cmd.startswith("DV "))
+        b2.set_constant_biases(compiled.curves[0].bias_commands)
+        mid = sum(1 for op, cmd in tr2.history if op == "WRITE" and cmd.startswith("DV "))
+        b2.set_constant_biases(compiled.curves[0].bias_commands)
+        after = sum(1 for op, cmd in tr2.history if op == "WRITE" and cmd.startswith("DV "))
+        b2.verified_safe_shutdown("test")
+    assert mid > before
+    assert after > mid
+
+
+def test_benchmark_runner_and_cli_gates(tmp_path: Path) -> None:
+    with pytest.raises(SafetyViolationError, match="confirm-sacrificial-load"):
+        run_speed_benchmark(
+            "GPIB0::17::INSTR",
+            family=InstrumentFamily.E5270B,
+            out_dir=tmp_path / "blocked",
+            presets=("fast",),
+            workloads=("resistor_1k",),
+            repeats=1,
+        )
+
+    out_e5270b = tmp_path / "bench_e5270b"
+    rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out_e5270b,
+        presets=("fast", "balanced", "precision", "legacy_v1"),
+        workloads=("resistor_1k", "mosfet_double_sweep", "mosfet_family_var2_host"),
+        repeats=2,
+        timing_scale=0.002,
+    )
+    assert rep["environment"]["is_simulated"] is True
+    assert rep["environment"]["hardware_parity_verified"] is False
+    assert Path(rep["json_path"]).is_file()
+    assert Path(rep["csv_path"]).is_file()
+    assert len(rep["results"]) == 12
+
+    loaded = json.loads(Path(rep["json_path"]).read_text(encoding="utf-8"))
+    by_key = {(r["workload"], r["profile"]): r for r in loaded["results"]}
+    assert by_key[("resistor_1k", "fast")]["simultaneous_eligible"] is True
+    assert by_key[("resistor_1k", "legacy_v1")]["simultaneous_eligible"] is False
+    assert by_key[("mosfet_family_var2_host", "fast")]["dv_commands_elided"] > 0
+    assert by_key[("mosfet_double_sweep", "fast")]["max_hysteresis_delta_a"] is not None
+
+    # CLI smoke for benchmark on B1500 simulator + validate fast preset example.
+    repo_root = Path(__file__).resolve().parents[1]
+    assert (
+        cli_main(
+            [
+                "validate",
+                str(repo_root / "examples" / "plans" / "e5270b_nmos_idvg_fast_preset.json"),
+                "--backend",
+                "sim-e5270b",
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli_main(
+            [
+                "benchmark",
+                "--resource",
+                "sim://b1500",
+                "--backend",
+                "b1500",
+                "--out-dir",
+                str(tmp_path / "bench_b1500"),
+                "--repeats",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert (tmp_path / "bench_b1500" / "benchmark_report.json").is_file()

@@ -8,6 +8,7 @@ and exact FMT 1/5/11/15/21/25 output encoding per E5260-90010 (Ed. 4).
 from __future__ import annotations
 
 import math
+import random
 import threading
 import time
 from dataclasses import dataclass
@@ -97,6 +98,9 @@ class FlexInstrumentEmulator:
         interlock_closed: bool = True,
         step_delay_sim_s: float = 0.0,
         temperature_k: float = 300.0,
+        simulate_adc_timing: bool = False,
+        timing_scale: float = 1.0,
+        noise_seed: int | None = None,
     ) -> None:
         self.family = family
         if inventory is not None:
@@ -114,6 +118,10 @@ class FlexInstrumentEmulator:
         self.interlock_closed = interlock_closed
         self.step_delay_sim_s = step_delay_sim_s
         self.temperature_k = temperature_k
+        self.simulate_adc_timing = bool(simulate_adc_timing)
+        self.timing_scale = float(timing_scale)
+        self.noise_seed = noise_seed
+        self._noise_rng = random.Random(noise_seed) if noise_seed is not None else None
 
         self._lock = threading.RLock()
         self._sweep_thread: threading.Thread | None = None
@@ -843,9 +851,54 @@ class FlexInstrumentEmulator:
             return ",".join(tokens)
         return ",".join(tokens) + "\r\n"
 
+    def _estimated_adc_step_time_s(self) -> float:
+        """Approximate per-step integration + ranging time for offline speed benchmarks."""
+        if not self.mm_channels:
+            return 0.0
+        az_mult = 2.0 if self.az_enabled else 1.0
+        all_hsadc = all(self.aad.get(ch, ADCType.HSADC) == ADCType.HSADC for ch in self.mm_channels)
+        all_fixed = all(
+            (self.rv.get(ch, 0) < 0)
+            if self.cmm.get(ch, 0) in (2, 3)
+            else (self.ri.get(ch, 0) < 0)
+            for ch in self.mm_channels
+        )
+        ch_times: list[float] = []
+        for ch in self.mm_channels:
+            adc = self.aad.get(ch, ADCType.HSADC)
+            ait_mode, ait_n = self.ait.get(adc, (0, 1))
+            if adc == ADCType.HSADC:
+                if ait_mode == 2:
+                    t_ch = (ait_n / 60.0) * az_mult
+                elif ait_mode == 1:
+                    t_ch = max(0.0005, ait_n * 0.00002) * az_mult
+                else:
+                    t_ch = max(0.00064, ait_n * 0.00064) * az_mult
+            else:
+                if ait_mode == 2:
+                    t_ch = (ait_n / 60.0) * az_mult
+                elif ait_mode == 1:
+                    t_ch = max(0.002, ait_n * 0.001) * az_mult
+                else:
+                    t_ch = max(0.0167, ait_n * 0.0167) * az_mult
+            is_fixed = (
+                (self.rv.get(ch, 0) < 0)
+                if self.cmm.get(ch, 0) in (2, 3)
+                else (self.ri.get(ch, 0) < 0)
+            )
+            if not is_fixed:
+                t_ch += 0.0025  # simulated auto-range overhead
+            ch_times.append(t_ch)
+        raw_s = max(ch_times) if (all_hsadc and all_fixed) else sum(ch_times)
+        return max(0.0, raw_s * self.timing_scale)
+
     def _effective_step_delay_s(self) -> float:
         wt_sdelay = self.wt[2] if len(self.wt) >= 3 else 0.0
-        return self.step_delay_sim_s if self.step_delay_sim_s > 0.0 else wt_sdelay
+        if self.step_delay_sim_s > 0.0:
+            return self.step_delay_sim_s
+        if self.simulate_adc_timing:
+            return wt_sdelay + self._estimated_adc_step_time_s()
+        return wt_sdelay
 
     def _start_xe(self) -> None:
         self._abort_event.clear()
@@ -1262,6 +1315,18 @@ class FlexInstrumentEmulator:
                     if meas_dtype == "V"
                     else clamped.get(ch, 0.0)
                 )
+                if (
+                    self._noise_rng is not None
+                    and not (auto_aborted or v_unavail)
+                    and not ch_comp_hit.get(ch, False)
+                    and not ch_overrange.get(ch, False)
+                ):
+                    adc_used = self.aad.get(ch, ADCType.HSADC)
+                    _, ait_n = self.ait.get(adc_used, (0, 1))
+                    base_sigma = 1.5e-12 if adc_used == ADCType.HRADC else 2.5e-11
+                    if self.az_enabled:
+                        base_sigma *= 0.7
+                    val += self._noise_rng.gauss(0.0, base_sigma / math.sqrt(max(1, ait_n)))
                 tokens.append(
                     self._encode_meas_token(
                         prog_ch,
@@ -1354,6 +1419,18 @@ def create_sim_transport(
             dut=MosfetDUT(gate_slot=2, drain_slot=1, source_slot=3, bulk_slot=4, polarity="nmos"),
             **sim_kwargs,  # type: ignore[arg-type]
         )
+    elif norm == "sim://model335":
+        from pyvar3.sim.model335_emulator import Model335Emulator
+
+        m335_emu = Model335Emulator(**sim_kwargs)  # type: ignore[arg-type]
+        return MockVisaTransport(m335_emu)
+    elif norm == "sim://model335-fast":
+        from pyvar3.sim.model335_emulator import Model335Emulator
+
+        sim_kwargs.setdefault("time_scale", 200.0)
+        sim_kwargs.setdefault("noise_sigma_k", 0.01)
+        m335_emu = Model335Emulator(**sim_kwargs)  # type: ignore[arg-type]
+        return MockVisaTransport(m335_emu)
     else:
         raise ValueError(f"Unknown simulator URI: {resource!r}")
 

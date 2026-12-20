@@ -94,6 +94,8 @@ def export_derivative_csv(
         "integrity_clean": report.is_clean,
         "integrity_errors": list(report.integrity_errors),
     }
+    if report.manifest_valid and isinstance(manifest.get("thermal"), dict):
+        header_meta["thermal"] = manifest["thermal"]
 
     lines = [
         "# PyVAR3 v2 Derivative Export",
@@ -132,7 +134,10 @@ def read_derivative_csv(path: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]
 
     header_row = next(csv.reader([raw_lines[body_start].rstrip("\r\n")]), [])
     status_dtypes: dict[str, Any] = {
-        col: str for col in header_row if col.startswith("status_")
+        col: str
+        for col in header_row
+        if col.startswith("status_")
+        or (col.startswith("temp_") and (col.endswith("_status") or col.endswith("_utc")))
     }
     df = pd.read_csv(io.StringIO(body_text), dtype=status_dtypes)
     return df, metadata

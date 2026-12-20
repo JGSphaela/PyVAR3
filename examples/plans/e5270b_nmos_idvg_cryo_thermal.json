@@ -1,0 +1,138 @@
+{
+  "schema_version": 2,
+  "name": "e5270b_nmos_idvg_cryo_thermal",
+  "instrument_family": "E5270B",
+  "terminals": [
+    {
+      "role": "Gate",
+      "slot": 4,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "filter_enabled": false
+    },
+    {
+      "role": "Drain",
+      "slot": 1,
+      "measure_current": true,
+      "measure_voltage": false,
+      "current_range_code": -18,
+      "voltage_range_code": 0,
+      "filter_enabled": false
+    },
+    {
+      "role": "Source",
+      "slot": 2,
+      "measure_current": false,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "filter_enabled": false
+    },
+    {
+      "role": "Bulk",
+      "slot": 3,
+      "measure_current": false,
+      "measure_voltage": false,
+      "current_range_code": 0,
+      "voltage_range_code": 0,
+      "filter_enabled": false
+    }
+  ],
+  "inner_sweep": {
+    "role": "Gate",
+    "start_v": 0.0,
+    "stop_v": 1.8,
+    "steps": 37,
+    "mode": 1,
+    "source_range_code": 11,
+    "current_compliance_a": 0.01,
+    "power_compliance_w": null
+  },
+  "outer_axes": [
+    {
+      "role": "Drain",
+      "values_v": [0.05, 1.0],
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "constant_biases": [
+    {
+      "role": "Source",
+      "voltage_v": 0.0,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    },
+    {
+      "role": "Bulk",
+      "voltage_v": 0.0,
+      "source_range_code": 11,
+      "current_compliance_a": 0.01
+    }
+  ],
+  "protection": {
+    "max_abs_voltage_by_role": {
+      "Gate": 2.0,
+      "Drain": 2.0,
+      "Source": 0.5,
+      "Bulk": 1.0
+    },
+    "max_abs_current_by_role": {
+      "Gate": 0.011,
+      "Drain": 0.011,
+      "Source": 0.011,
+      "Bulk": 0.011
+    },
+    "max_differential_voltage": {
+      "Gate-Source": 2.0,
+      "Drain-Source": 2.0,
+      "Gate-Drain": 2.0
+    },
+    "require_explicit_compliance": true,
+    "allow_high_voltage_above_42v": false
+  },
+  "acquisition": {
+    "preset": "balanced",
+    "auto_abort_on_compliance": true,
+    "post_sweep_state": 1,
+    "timestamps_enabled": false,
+    "output_format": 21
+  },
+  "thermal": {
+    "mode": "controlled_sweep",
+    "control_loop": 1,
+    "control_channel": "A",
+    "monitor_channels": ["A", "B"],
+    "sensor_labels": {
+      "A": "sample_stage",
+      "B": "cold_head"
+    },
+    "setpoints_k": [300.0, 77.0],
+    "min_temp_k": 4.0,
+    "max_temp_k": 350.0,
+    "ramp_rate_k_per_min": 50.0,
+    "heater_range": 3,
+    "poll_interval_s": 0.2,
+    "stabilization": {
+      "tolerance_k": 0.2,
+      "max_slope_k_per_min": 2.0,
+      "slope_window_s": 1.0,
+      "min_slope_samples": 3,
+      "dwell_s": 0.5,
+      "timeout_s": 60.0,
+      "max_sample_age_s": 5.0,
+      "require_ramp_complete": true,
+      "max_consecutive_comm_errors": 3
+    },
+    "max_chunk_sample_age_s": 5.0,
+    "missing_data_policy": "fail",
+    "drift_during_sweep_policy": "pause_and_restabilize",
+    "abort_thermal_policy": "hold_current",
+    "safe_standby_setpoint_k": null
+  },
+  "metadata": {
+    "dut": "1.8V NMOS controlled-temperature sweep preset (cryostat sensor, not junction T)"
+  }
+}

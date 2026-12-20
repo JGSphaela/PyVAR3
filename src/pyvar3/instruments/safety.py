@@ -233,6 +233,7 @@ _SIGINT_DEFER_DEPTH = 0
 _SIGINT_DEFER_RECEIVED = False
 _SIGINT_DEFER_PREV_HANDLER: Any = None
 _PY_SIGINT_FALLBACK_BYTE = 253
+_PY_BEFORE_C_PAIR_WINDOW_S = 2.0
 
 
 @contextmanager
@@ -1536,6 +1537,7 @@ class SigintCancellationBridge:
         self._pending_arming_wakeups = 0
         self._exit_pending_wakeups = 0
         self._unacked_c_wakeups = 0
+        self._unacked_py_wakeups: deque[float] = deque()
         self._exit_restore_handler_hits = 0
         self._reader_failed_reason: str | None = None
         self._in_exit = False
@@ -1619,13 +1621,23 @@ class SigintCancellationBridge:
 
     def _handle_sigint_wakeup(self, *, source: Literal["c", "py"] = "c") -> None:
         with self._arm_lock:
+            if self._phase == "closed":
+                return
+            now = time.monotonic()
+            while (
+                self._unacked_py_wakeups
+                and (now - self._unacked_py_wakeups[0]) > _PY_BEFORE_C_PAIR_WINDOW_S
+            ):
+                self._unacked_py_wakeups.popleft()
             if source == "py":
                 if self._unacked_c_wakeups > 0:
                     self._unacked_c_wakeups -= 1
                     return
-                if _SIGINT_WAKEUP_HUB._wakeup_state == "live":
-                    _SIGINT_WAKEUP_HUB._wakeup_fd_displaced = True
+                self._unacked_py_wakeups.append(now)
             else:
+                if self._unacked_py_wakeups:
+                    self._unacked_py_wakeups.popleft()
+                    return
                 self._unacked_c_wakeups += 1
             if self._phase == "arming":
                 self._pending_arming_wakeups += 1
@@ -1651,6 +1663,7 @@ class SigintCancellationBridge:
                 self._pending_arming_wakeups = 0
                 self._exit_pending_wakeups = 0
                 self._unacked_c_wakeups = 0
+                self._unacked_py_wakeups.clear()
             self._reader_failed_reason = None
             self._in_exit = True
             self._exit_defer_new = True
@@ -1746,6 +1759,7 @@ class SigintCancellationBridge:
                     self._exit_pending_wakeups = 0
                     self._pending_arming_wakeups = 0
                     self._unacked_c_wakeups = 0
+                    self._unacked_py_wakeups.clear()
                 self._exit_defer_new = True
                 with _ACTIVE_BRIDGE_TOKENS_LOCK:
                     _ACTIVE_BRIDGE_TOKENS[:] = [
@@ -1834,6 +1848,7 @@ class SigintCancellationBridge:
                 self._pending_arming_wakeups = 0
                 self._exit_pending_wakeups = 0
                 self._unacked_c_wakeups = 0
+                self._unacked_py_wakeups.clear()
                 self._reader_failed_reason = None
             self._in_exit = False
             self._exit_defer_new = False

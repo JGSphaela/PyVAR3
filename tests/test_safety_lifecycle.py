@@ -17148,3 +17148,50 @@ def test_review_6404327311_real_marker_clear_failure_carries_consistent_report(
     disk_e = json.loads(latch_e._latch_file.read_text(encoding="utf-8"))
     assert disk_e["state"] == "UNKNOWN_OUTPUT_STATE"
     assert disk_e["last_report"] is None
+
+
+def test_sigint_bridge_deduplicates_py_before_c_wakeup_race(monkeypatch):
+    """Reverse py-before-c wakeup delivery pairs cleanly without false FD displacement."""
+    import io
+
+    from pyvar3.instruments import safety as safety_mod
+    from pyvar3.instruments.safety import (
+        _PY_BEFORE_C_PAIR_WINDOW_S,
+        _SIGINT_WAKEUP_HUB,
+        SigintCancellationBridge,
+    )
+
+    # Case 1: reverse order 1st SIGINT, then reverse order 2nd SIGINT.
+    tok1 = CancellationToken()
+    with SigintCancellationBridge(tok1, stream=io.StringIO()) as bridge1:
+        bridge1._handle_sigint_wakeup(source="py")
+        bridge1._handle_sigint_wakeup(source="c")
+        assert tok1.mode == CancelMode.STOP_AFTER_CURVE
+        assert _SIGINT_WAKEUP_HUB.c_wakeup_live is True
+        bridge1._handle_sigint_wakeup(source="py")
+        bridge1._handle_sigint_wakeup(source="c")
+        assert tok1.mode == CancelMode.ACTIVE_ABORT
+        assert _SIGINT_WAKEUP_HUB.c_wakeup_live is True
+
+    # Case 2: reverse order 1st SIGINT, then normal c-before-py order 2nd SIGINT.
+    tok2 = CancellationToken()
+    with SigintCancellationBridge(tok2, stream=io.StringIO()) as bridge2:
+        bridge2._handle_sigint_wakeup(source="py")
+        bridge2._handle_sigint_wakeup(source="c")
+        assert tok2.mode == CancelMode.STOP_AFTER_CURVE
+        bridge2._handle_sigint_wakeup(source="c")
+        bridge2._handle_sigint_wakeup(source="py")
+        assert tok2.mode == CancelMode.ACTIVE_ABORT
+        assert _SIGINT_WAKEUP_HUB.c_wakeup_live is True
+
+    # Case 3: expired unmatched py wakeup does not swallow a later c wakeup.
+    now_box = [100.0]
+    monkeypatch.setattr(safety_mod.time, "monotonic", lambda: now_box[0])
+    tok3 = CancellationToken()
+    with SigintCancellationBridge(tok3, stream=io.StringIO()) as bridge3:
+        bridge3._handle_sigint_wakeup(source="py")
+        assert tok3.mode == CancelMode.STOP_AFTER_CURVE
+        now_box[0] += _PY_BEFORE_C_PAIR_WINDOW_S + 0.1
+        bridge3._handle_sigint_wakeup(source="c")
+        assert tok3.mode == CancelMode.ACTIVE_ABORT
+        assert _SIGINT_WAKEUP_HUB.c_wakeup_live is True

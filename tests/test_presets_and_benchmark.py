@@ -335,3 +335,157 @@ def test_benchmark_runner_and_cli_gates(tmp_path: Path) -> None:
         == 0
     )
     assert (tmp_path / "bench_b1500" / "benchmark_report.json").is_file()
+
+
+def test_partial_preset_override_round_trip_and_runstore(tmp_path: Path) -> None:
+    cases = [
+        (AcquisitionSettings(preset="balanced", adc_n=4, output_format=21), 2, 4, 2, 4),
+        (AcquisitionSettings(preset="precision", adc_mode=2, output_format=21), 2, 1, 2, 6),
+        (
+            AcquisitionSettings(preset="balanced", adc_n=4, hradc_mode=1, output_format=21),
+            2,
+            4,
+            1,
+            4,
+        ),
+    ]
+    inv = default_lab_e5270b_inventory()
+    for idx, (acq, exp_hs_m, exp_hs_n, exp_hr_m, exp_hr_n) in enumerate(cases):
+        plan = _base_mosfet_plan(
+            acquisition=acq,
+            gate_adc=ADCType.HRADC,
+            drain_adc=ADCType.HSADC,
+            gate_i_rng=0,
+            drain_i_rng=-18,
+            outer_drain=(0.5,),
+        )
+        c1 = PlanCompiler.compile(plan, inv)
+        raw = json.loads(json.dumps(plan.to_dict()))
+        reloaded = ExperimentPlan.from_dict(raw)
+        c2 = PlanCompiler.compile(reloaded, inv)
+
+        assert c1.execution_config.hsadc_mode == c2.execution_config.hsadc_mode == exp_hs_m
+        assert c1.execution_config.hsadc_n == c2.execution_config.hsadc_n == exp_hs_n
+        assert c1.execution_config.hradc_mode == c2.execution_config.hradc_mode == exp_hr_m
+        assert c1.execution_config.hradc_n == c2.execution_config.hradc_n == exp_hr_n
+
+        res = SweepEngine(E5270BBackend("sim://e5270b")).run(
+            reloaded, tmp_path / f"partial_rt_{idx}"
+        )
+        rec = RunStore.recover(res.run_dir)
+        assert rec.is_clean is True
+        assert rec.manifest_valid is True
+
+
+def test_benchmark_live_fixture_gate_retention_masking_and_timing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Live hardware rejects missing fixture, mismatched confirmation, and cross-fixture workloads.
+    with pytest.raises(SafetyViolationError, match="--fixture"):
+        run_speed_benchmark(
+            "GPIB0::17::INSTR",
+            family=InstrumentFamily.E5270B,
+            out_dir=tmp_path / "live_no_fix",
+            confirm_sacrificial_load=True,
+            repeats=1,
+        )
+    with pytest.raises(SafetyViolationError, match="--confirm-fixture"):
+        run_speed_benchmark(
+            "GPIB0::17::INSTR",
+            family=InstrumentFamily.E5270B,
+            out_dir=tmp_path / "live_bad_confirm",
+            fixture="resistor_1k",
+            confirm_fixture="mosfet",
+            confirm_sacrificial_load=True,
+            repeats=1,
+        )
+    with pytest.raises(SafetyViolationError, match="conflicts with confirmed live fixture"):
+        run_speed_benchmark(
+            "GPIB0::17::INSTR",
+            family=InstrumentFamily.E5270B,
+            out_dir=tmp_path / "live_cross",
+            fixture="resistor_1k",
+            confirm_fixture="resistor_1k",
+            workloads=("resistor_1k", "open_input_leakage"),
+            confirm_sacrificial_load=True,
+            repeats=1,
+        )
+    assert (
+        cli_main(
+            [
+                "benchmark",
+                "--resource",
+                "GPIB0::17::INSTR",
+                "--backend",
+                "e5270b",
+                "--confirm-sacrificial-load",
+                "--out-dir",
+                str(tmp_path / "cli_live_no_fix"),
+            ]
+        )
+        == 2
+    )
+
+    # Raw repeat RunStores persist even when a later repeat fails!
+    calls = {"n": 0}
+    orig_run = SweepEngine.run
+
+    def _fail_second(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("repeat 2 failed")
+        return orig_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(SweepEngine, "run", _fail_second)
+    fail_out = tmp_path / "bench_partial_fail"
+    with pytest.raises(RuntimeError, match="repeat 2 failed"):
+        run_speed_benchmark(
+            "sim://e5270b",
+            family=InstrumentFamily.E5270B,
+            out_dir=fail_out,
+            presets=("fast",),
+            workloads=("resistor_1k",),
+            repeats=2,
+            timing_scale=0.002,
+        )
+    monkeypatch.setattr(SweepEngine, "run", orig_run)
+    preserved = list((fail_out / "raw_runs" / "resistor_1k_fast_rep00").iterdir())
+    assert len(preserved) == 1
+
+    # Mask invalid and compliance-limited readings out of noise stats & expose distinct rates.
+    orig_recover = RunStore.recover
+
+    def _mask_recover(run_dir):
+        rec = orig_recover(run_dir)
+        df = rec.dataframe.copy()
+        # Mark half of readings compliance-hit and one invalid; remaining stay usable.
+        if "comp_Force_I" in df.columns and len(df) >= 4:
+            df.loc[df.index[0], "valid_Force_I"] = False
+            df.loc[df.index[1:3], "comp_Force_I"] = True
+        from dataclasses import replace as dc_replace
+
+        return dc_replace(rec, dataframe=df)
+
+    monkeypatch.setattr(RunStore, "recover", staticmethod(_mask_recover))
+    ok_out = tmp_path / "bench_masked"
+    rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=ok_out,
+        presets=("fast",),
+        fixture="resistor_1k",
+        repeats=2,
+        timing_scale=0.005,
+    )
+    monkeypatch.setattr(RunStore, "recover", orig_recover)
+    row = rep["results"][0]
+    assert row["invalid_points_total"] == 2
+    assert row["compliance_limited_points_total"] == 4
+    assert row["usable_points_mean"] == row["total_points"] - 3
+    assert len(row["raw_run_dirs"]) == 2
+    assert len(row["repeats"]) == 2
+    assert all((ok_out / rel).is_dir() for rel in row["raw_run_dirs"])
+    assert row["acquisition_points_per_s"] is not None
+    assert row["sweep_active_points_per_s"] is not None
+    assert row["end_to_end_points_per_s"] == pytest.approx(row["points_per_s"])
+    assert row["acquisition_points_per_s"] >= row["end_to_end_points_per_s"]

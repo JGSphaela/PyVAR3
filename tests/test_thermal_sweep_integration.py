@@ -12,6 +12,8 @@ from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
 from pyvar3.exceptions import (
     MeasurementAbortedError,
+    ResourceBusyError,
+    SafetyViolationError,
     ThermalConfigurationError,
     ThermalFaultError,
 )
@@ -28,6 +30,7 @@ from pyvar3.experiment.plan import (
 from pyvar3.instruments.capabilities import InstrumentFamily
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.model335 import Model335Backend
+from pyvar3.instruments.model335_commands import HeaterStatus
 from pyvar3.instruments.safety import CancellationToken
 from pyvar3.sim.dut_models import MosfetDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
@@ -364,3 +367,374 @@ def test_cli_probe_thermal_and_coupled_sim_run(tmp_path: Path, capsys) -> None:
     run_dirs = [p for p in (tmp_path / "cli_runs").iterdir() if p.is_dir()]
     assert len(run_dirs) == 1
     assert RunStore.recover(run_dirs[0]).is_clean is True
+
+
+def test_heating_blocked_until_cancel_smu_off_and_standby_preflight(tmp_path: Path) -> None:
+    # 1. Pre-cancelled run sends zero heating commands (RAMP/SETP/RANGE 1,2);
+    #    abort_policy="disable_heater" still applies RANGE 1,0 safely on abort teardown.
+    plan = _thermal_plan(setpoints_k=(250.0,), abort_policy="disable_heater")
+    plan = ExperimentPlan.from_dict(
+        {
+            **plan.to_dict(),
+            "thermal": {
+                **plan.to_dict()["thermal"],
+                "ramp_rate_k_per_min": 5.0,
+                "heater_range": 2,
+            },
+        }
+    )
+    _s1, m1, _st1, mt1, sb1, mb1 = _coupled_backends(initial_temp_k=300.0)
+    m1.loops[1].heater_range = 0
+    tok = CancellationToken()
+    tok.request_active_abort("pre-cancel")
+    with pytest.raises(MeasurementAbortedError) as pre_exc:
+        SweepEngine(sb1, thermal_backend=mb1).run(plan, tmp_path / "precancel", cancel_token=tok)
+    writes1 = [c for op, c in mt1.history if op == "WRITE"]
+    assert not any(c.startswith(("RAMP ", "SETP ", "RANGE 1,2")) for c in writes1)
+    assert m1.loops[1].heater_range == 0
+    assert getattr(pre_exc.value, "thermal_shutdown_report").confirmed is True
+
+    # 2. reset_instrument=False with energized output fails OFF check before any thermal write.
+    _s2, m2, st2, mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+    sb2 = E5270BBackend("sim://e5270b-smu-on-check", transport_factory=lambda _r, _t: st2)
+    m2.loops[1].heater_range = 0
+    orig_q = st2.query
+
+    def _active_lop_query(cmd: str) -> str:
+        if cmd.strip() == "LOP?":
+            return "LOP01,00,00,00,00,00,00,00"
+        return orig_q(cmd)
+
+    st2.query = _active_lop_query  # type: ignore[method-assign]
+    with pytest.raises(Exception, match="slot1=01"):
+        SweepEngine(sb2, thermal_backend=mb2).run(
+            plan, tmp_path / "smu_on", reset_instrument=False
+        )
+    writes2 = [c for op, c in mt2.history if op == "WRITE"]
+    assert not any(c.startswith(("RAMP ", "SETP ", "RANGE 1,2")) for c in writes2)
+    assert m2.loops[1].heater_range == 0
+
+    # Under hold_current, pre-cancelled run emits ZERO RAMP/SETP/RANGE commands at all.
+    plan_hc = ExperimentPlan.from_dict(
+        {
+            **plan.to_dict(),
+            "thermal": {**plan.to_dict()["thermal"], "abort_thermal_policy": "hold_current"},
+        }
+    )
+    _s1h, m1h, _st1h, mt1h, sb1h, mb1h = _coupled_backends(initial_temp_k=300.0)
+    m1h.loops[1].heater_range = 0
+    tok_h = CancellationToken()
+    tok_h.request_active_abort("pre-cancel-hc")
+    with pytest.raises(MeasurementAbortedError):
+        SweepEngine(sb1h, thermal_backend=mb1h).run(
+            plan_hc, tmp_path / "precancel_hc", cancel_token=tok_h
+        )
+    assert not any(
+        c.startswith(("RAMP ", "SETP ", "RANGE ")) for op, c in mt1h.history if op == "WRITE"
+    )
+
+    # 3. safe_standby_setpoint_k >= TLIMIT fails preflight before enabling heater.
+    plan_sb = _thermal_plan(
+        setpoints_k=(250.0,),
+        abort_policy="restore_safe_setpoint",
+        standby_k=340.0,
+    )
+    _s3, m3, _st3, mt3, sb3, mb3 = _coupled_backends(initial_temp_k=300.0)
+    m3.inputs["A"].tlimit_k = 320.0
+    m3.loops[1].heater_range = 0
+    with pytest.raises(ThermalConfigurationError, match="safe_standby_setpoint_k"):
+        SweepEngine(sb3, thermal_backend=mb3).run(plan_sb, tmp_path / "standby_tlimit")
+    assert not any(c.startswith(("RAMP ", "SETP ", "RANGE ")) for op, c in mt3.history)
+
+    # 4. Controlled startup orders SMU IN/CL -> RAMP -> SETP -> RANGE.
+    _s4, m4, st4, mt4, sb4, mb4 = _coupled_backends(initial_temp_k=250.0)
+    m4.loops[1].heater_range = 0
+    order: list[str] = []
+    orig_sw = st4.write
+    orig_mw = mt4.write
+
+    def _rec_sw(cmd: str) -> None:
+        if cmd.strip() in ("IN", "CL", "XE"):
+            order.append(f"SMU:{cmd.strip()}")
+        orig_sw(cmd)
+
+    def _rec_mw(cmd: str) -> None:
+        prefix = cmd.strip().split(" ", 1)[0]
+        if prefix in ("RAMP", "SETP", "RANGE"):
+            order.append(f"TH:{prefix}")
+        orig_mw(cmd)
+
+    st4.write = _rec_sw  # type: ignore[method-assign]
+    mt4.write = _rec_mw  # type: ignore[method-assign]
+    res4 = SweepEngine(sb4, thermal_backend=mb4).run(plan, tmp_path / "order_ok")
+    assert res4.final_state == "COMPLETED"
+    idx_ramp = order.index("TH:RAMP")
+    idx_setp = order.index("TH:SETP")
+    idx_rng = order.index("TH:RANGE")
+    assert "SMU:CL" in order[:idx_ramp]
+    assert idx_ramp < idx_setp < idx_rng < order.index("SMU:XE")
+
+
+def test_latched_heater_fault_and_in_flight_excursion_caught(tmp_path: Path) -> None:
+    # 1. Latched heater SHORT fails independently even under mark_invalid and in-tolerance temp!
+    p_mark = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="mark_invalid",
+        missing_policy="mark_invalid",
+    )
+    _s1, m1, _st1, _mt1, sb1, mb1 = _coupled_backends(initial_temp_k=300.0)
+    orig_poll = mb1.poll_once
+    orig_exec = sb1.execute_inner_sweep
+    short_lock = threading.Lock()
+    short_state = {"polls": 0, "target": None}
+    short_synced = threading.Event()
+
+    def _poll_short(*args, **kwargs):
+        snap = orig_poll(*args, **kwargs)
+        with short_lock:
+            short_state["polls"] += 1
+            if (
+                short_state["target"] is not None
+                and short_state["polls"] >= short_state["target"]
+            ):
+                short_synced.set()
+        return snap
+
+    def _exec_inject_short(*args, **kwargs):
+        outcome = orig_exec(*args, **kwargs)
+        m1.set_heater_status(1, HeaterStatus.SHORT)
+        with short_lock:
+            short_state["target"] = short_state["polls"] + 2
+            short_synced.clear()
+        assert short_synced.wait(timeout=2.0)
+        return outcome
+
+    mb1.poll_once = _poll_short  # type: ignore[method-assign]
+    sb1.execute_inner_sweep = _exec_inject_short  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="SHORT"):
+        SweepEngine(sb1, thermal_backend=mb1).run(p_mark, tmp_path / "short_fault")
+
+    # 2. Transient in-flight drift excursion that resolves before post-check is still caught!
+    for policy in ("fail", "mark_invalid"):
+        p_tr = _thermal_plan(setpoints_k=(300.0,), drift_policy=policy, tolerance_k=0.2)
+        _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+        excursion_done = threading.Event()
+        recovered_done = threading.Event()
+        lock = threading.Lock()
+        phase = {"state": "idle", "count": 0}
+        orig_p2 = mb2.poll_once
+        orig_e2 = sb2.execute_inner_sweep
+
+        def _poll_transient(*args, _p=orig_p2, _ph=phase, _lk=lock, _ev1=excursion_done,
+                            _ev2=recovered_done, **kwargs):
+            snap = _p(*args, **kwargs)
+            with _lk:
+                if _ph["state"] == "spike":
+                    _ph["count"] += 1
+                    if _ph["count"] >= 2:
+                        _ev1.set()
+                elif _ph["state"] == "recover":
+                    _ph["count"] += 1
+                    if _ph["count"] >= 2:
+                        _ev2.set()
+            return snap
+
+        def _exec_transient(*args, _e=orig_e2, _m=m2, _ph=phase, _lk=lock, _ev1=excursion_done,
+                            _ev2=recovered_done, **kwargs):
+            out = _e(*args, **kwargs)
+            with _lk:
+                _ph["state"] = "spike"
+                _ph["count"] = 0
+                _ev1.clear()
+            _m.set_drift_offset(5.0)
+            assert _ev1.wait(timeout=2.0)
+            with _lk:
+                _ph["state"] = "recover"
+                _ph["count"] = 0
+                _ev2.clear()
+            _m.set_drift_offset(0.0)
+            assert _ev2.wait(timeout=2.0)
+            return out
+
+        mb2.poll_once = _poll_transient  # type: ignore[method-assign]
+        sb2.execute_inner_sweep = _exec_transient  # type: ignore[method-assign]
+        if policy == "fail":
+            with pytest.raises(ThermalFaultError, match="drift"):
+                SweepEngine(sb2, thermal_backend=mb2).run(p_tr, tmp_path / f"tr_{policy}")
+        else:
+            res_m = SweepEngine(sb2, thermal_backend=mb2).run(p_tr, tmp_path / f"tr_{policy}")
+            rec_m = RunStore.recover(res_m.run_dir)
+            assert bool(rec_m.dataframe["thermal_drift_ok"].any()) is False
+
+
+def test_mixed_sim_live_rejected_and_provenance_recorded(tmp_path: Path) -> None:
+    plan = _thermal_plan(setpoints_k=(300.0,))
+    _s, _m, _st, _mt, sb_sim, mb_sim = _coupled_backends(initial_temp_k=300.0)
+    mb_live_uri = Model335Backend("GPIB0::12::INSTR")
+
+    with pytest.raises(SafetyViolationError, match="mixed live and simulated"):
+        SweepEngine(sb_sim, thermal_backend=mb_live_uri).run(plan, tmp_path / "mix1")
+
+    plan_path = tmp_path / "cryo_plan.json"
+    plan_path.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+    assert (
+        cli_main(
+            [
+                "run",
+                str(plan_path),
+                "--resource",
+                "sim://e5270b",
+                "--thermal-resource",
+                "GPIB0::12::INSTR",
+                "--out-dir",
+                str(tmp_path / "cli_mix"),
+            ]
+        )
+        == 2
+    )
+
+    res = SweepEngine(sb_sim, thermal_backend=mb_sim).run(plan, tmp_path / "sim_prov")
+    rec = RunStore.recover(res.run_dir)
+    assert rec.manifest["execution_provenance"]["smu_is_simulated"] is True
+    assert rec.manifest["execution_provenance"]["thermal_is_simulated"] is True
+    assert rec.manifest["execution_provenance"]["mixed_sim_live"] is False
+    assert rec.manifest["thermal"]["is_simulated"] is True
+
+
+def test_thermal_abort_before_blocking_callback_persists_and_cli_surfaces_failure(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import time
+
+    # 1. Non-vacuously prove disable_heater runs WHILE an on_chunk callback is still blocked!
+    plan_2c = _thermal_plan(setpoints_k=(120.0, 125.0), abort_policy="disable_heater")
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=120.0)
+    tok = CancellationToken()
+    cb_entered = threading.Event()
+    release_cb = threading.Event()
+    heater_disabled_while_blocked = {"ok": False}
+
+    def _blocking_chunk(_ch) -> None:
+        cb_entered.set()
+        assert release_cb.wait(timeout=4.0)
+
+    def _abort_and_wait_for_heater_off() -> None:
+        if not cb_entered.wait(timeout=4.0):
+            return
+        tok.request_active_abort("stop while cb blocked")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if m.loops[1].heater_range == 0:
+                heater_disabled_while_blocked["ok"] = True
+                break
+            time.sleep(0.01)
+        release_cb.set()
+
+    watcher = threading.Thread(target=_abort_and_wait_for_heater_off, daemon=True)
+    watcher.start()
+    try:
+        with pytest.raises(MeasurementAbortedError) as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(
+                plan_2c,
+                tmp_path / "cb_abort",
+                cancel_token=tok,
+                on_chunk=_blocking_chunk,
+            )
+    finally:
+        release_cb.set()
+        watcher.join(timeout=5.0)
+    assert cb_entered.is_set()
+    assert heater_disabled_while_blocked["ok"] is True
+    assert m.loops[1].heater_range == 0
+    assert exc_info.value.shutdown_report is not None
+    assert exc_info.value.shutdown_report.confirmed_safe is True
+    assert exc_info.value.run_dir is not None
+    rec = RunStore.recover(exc_info.value.run_dir)
+    assert rec.status["thermal_shutdown_report"]["policy"] == "disable_heater"
+    assert rec.status["thermal_shutdown_report"]["confirmed"] is True
+
+    # 2. Failed heater confirmation surfaces in CLI with exit code 2 (not 130!) on a user-aborted
+    #    MeasurementAbortedError run even when electrical shutdown IS confirmed_safe=True.
+    plan = _thermal_plan(setpoints_k=(120.0,), abort_policy="disable_heater")
+    plan_path = tmp_path / "fail_th_sd.json"
+    plan_path.write_text(json.dumps(plan.to_dict()), encoding="utf-8")
+    orig_apply = Model335Backend.apply_abort_policy
+
+    def _fail_apply(self, *args, **kwargs):
+        from pyvar3.instruments.model335 import ThermalShutdownReport
+
+        return ThermalShutdownReport(
+            policy="disable_heater",
+            action_taken="failed",
+            confirmed=False,
+            errors=("Simulated Model 335 bus failure during RANGE 1,0",),
+        )
+
+    monkeypatch.setattr(Model335Backend, "apply_abort_policy", _fail_apply)
+    orig_exec = E5270BBackend.execute_inner_sweep
+
+    def _abort_sweep(self, *args, cancel_token=None, **kwargs):
+        if cancel_token is not None:
+            cancel_token.request_active_abort("cli abort test")
+        return orig_exec(self, *args, cancel_token=cancel_token, **kwargs)
+
+    monkeypatch.setattr(E5270BBackend, "execute_inner_sweep", _abort_sweep)
+    rc = cli_main(
+        [
+            "run",
+            str(plan_path),
+            "--resource",
+            "sim://e5270b",
+            "--thermal-resource",
+            "sim://model335-fast",
+            "--out-dir",
+            str(tmp_path / "cli_th_fail"),
+        ]
+    )
+    monkeypatch.setattr(Model335Backend, "apply_abort_policy", orig_apply)
+    monkeypatch.setattr(E5270BBackend, "execute_inner_sweep", orig_exec)
+    err_text = capsys.readouterr().err
+    assert rc == 2
+    assert "Cryostat/thermal abort action" in err_text
+    assert "NOT confirmed" in err_text
+    cli_runs = [p for p in (tmp_path / "cli_th_fail").iterdir() if p.is_dir()]
+    assert len(cli_runs) == 1
+    cli_rec = RunStore.recover(cli_runs[0])
+    assert cli_rec.status["shutdown_report"]["confirmed_safe"] is True
+    assert cli_rec.status["thermal_shutdown_report"]["confirmed"] is False
+
+
+def test_concurrent_runs_sharing_thermal_backend_rejected(tmp_path: Path) -> None:
+    plan = _thermal_plan(setpoints_k=(300.0,))
+    _s1, _m1, _st1, _mt1, sb1, mb = _coupled_backends(
+        initial_temp_k=300.0, smu_step_delay_s=0.05
+    )
+    _s2, _m2, _st2, _mt2, sb2, _mb2 = _coupled_backends(initial_temp_k=300.0)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_exec = sb1.execute_inner_sweep
+
+    def _hold(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=3.0)
+        return orig_exec(*args, **kwargs)
+
+    sb1.execute_inner_sweep = _hold  # type: ignore[method-assign]
+    errors: list[Exception] = []
+
+    def _run1() -> None:
+        try:
+            SweepEngine(sb1, thermal_backend=mb).run(plan, tmp_path / "r1")
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run1)
+    t1.start()
+    try:
+        assert entered.wait(timeout=3.0)
+        with pytest.raises(ResourceBusyError):
+            SweepEngine(sb2, thermal_backend=mb).run(plan, tmp_path / "r2")
+    finally:
+        release.set()
+        t1.join(timeout=5.0)
+    assert not errors

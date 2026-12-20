@@ -699,22 +699,27 @@ class AcquisitionSettings:
                 object.__setattr__(self, "hradc_n", spec.hradc_n)
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "adc_mode": self.adc_mode,
-            "adc_n": self.adc_n,
-            "auto_zero": self.auto_zero,
-            "hold_s": self.hold_s,
-            "delay_s": self.delay_s,
-            "step_delay_s": self.step_delay_s,
-            "wait_source_coeff": self.wait_source_coeff,
-            "wait_source_offset_s": self.wait_source_offset_s,
-            "wait_meas_coeff": self.wait_meas_coeff,
-            "wait_meas_offset_s": self.wait_meas_offset_s,
-            "auto_abort_on_compliance": self.auto_abort_on_compliance,
-            "post_sweep_state": self.post_sweep_state,
-            "timestamps_enabled": self.timestamps_enabled,
-            "output_format": self.output_format,
-        }
+        out: dict[str, Any] = {}
+        if self.preset is None or self._legacy_adc_mode_explicit:
+            out["adc_mode"] = self.adc_mode
+        if self.preset is None or self._legacy_adc_n_explicit:
+            out["adc_n"] = self.adc_n
+        out.update(
+            {
+                "auto_zero": self.auto_zero,
+                "hold_s": self.hold_s,
+                "delay_s": self.delay_s,
+                "step_delay_s": self.step_delay_s,
+                "wait_source_coeff": self.wait_source_coeff,
+                "wait_source_offset_s": self.wait_source_offset_s,
+                "wait_meas_coeff": self.wait_meas_coeff,
+                "wait_meas_offset_s": self.wait_meas_offset_s,
+                "auto_abort_on_compliance": self.auto_abort_on_compliance,
+                "post_sweep_state": self.post_sweep_state,
+                "timestamps_enabled": self.timestamps_enabled,
+                "output_format": self.output_format,
+            }
+        )
         if self.preset is not None:
             out["preset"] = self.preset
         if self.hsadc_mode is not None:

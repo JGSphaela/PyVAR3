@@ -217,3 +217,44 @@ def test_wait_for_stabilization_surfaces_comm_loss() -> None:
             wait_for_stabilization(monitor, 300.0, pol, control_channel="A")
     finally:
         monitor.close()
+
+
+def test_stabilizer_resets_dwell_on_sampling_gap_and_insufficient_window() -> None:
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.1,
+        max_slope_k_per_min=0.2,
+        slope_window_s=3.0,
+        min_slope_samples=3,
+        min_slope_span_s=1.0,
+        dwell_s=5.0,
+        timeout_s=60.0,
+        max_sample_age_s=4.0,
+        require_ramp_complete=True,
+    )
+    stab = ThermalStabilizer(100.0, pol, control_channel="A")
+    # Build steady window and enter dwell at t=2.0.
+    assert stab.evaluate(_snap(1, 0.0, 100.0), now_s=0.0).reason == "insufficient_slope_window"
+    assert stab.evaluate(_snap(2, 1.0, 100.0), now_s=1.0).reason == "insufficient_slope_window"
+    d0 = stab.evaluate(_snap(3, 2.0, 100.0), now_s=2.0)
+    assert d0.reason == "dwelling" and d0.dwell_elapsed_s == pytest.approx(0.0)
+    d1 = stab.evaluate(_snap(4, 3.0, 100.0), now_s=3.0)
+    assert d1.reason == "dwelling" and d1.dwell_elapsed_s == pytest.approx(1.0)
+
+    # Gap of 3.5 s (<= max_sample_age_s=4.0) evicts earlier slope_window_s=3.0 points,
+    # triggering insufficient_slope_window -> MUST reset dwell rather than crediting 3.5 s!
+    lost = stab.evaluate(_snap(5, 6.5, 100.0), now_s=6.5)
+    assert lost.reason == "insufficient_slope_window"
+    assert lost.dwell_elapsed_s == 0.0
+    assert lost.dwell_resets == 1
+
+    # Re-enter dwell; then a sampling gap > max_sample_age_s=4.0 must reset dwell & clear window.
+    assert stab.evaluate(_snap(6, 7.5, 100.0), now_s=7.5).reason == "insufficient_slope_window"
+    d2 = stab.evaluate(_snap(7, 8.5, 100.0), now_s=8.5)
+    assert d2.reason == "dwelling" and d2.dwell_elapsed_s == pytest.approx(0.0)
+    gap = stab.evaluate(_snap(8, 13.0, 100.0), now_s=13.0)
+    assert gap.reason == "sampling_gap"
+    assert gap.dwell_elapsed_s == 0.0
+    assert gap.dwell_resets == 2
+    # Must re-accumulate full window before dwelling again.
+    assert stab.evaluate(_snap(9, 14.0, 100.0), now_s=14.0).reason == "insufficient_slope_window"
+    assert stab.evaluate(_snap(10, 15.0, 100.0), now_s=15.0).reason == "dwelling"

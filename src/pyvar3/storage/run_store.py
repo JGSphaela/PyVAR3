@@ -1882,6 +1882,24 @@ def _validate_manifest_metadata(
                                     f"requested_plan inner sweep ({exp_wv_cmd!r})"
                                 )
 
+    if "execution_provenance" in manifest:
+        prov = manifest["execution_provenance"]
+        if not isinstance(prov, dict):
+            errors.append("manifest.json execution_provenance must be an object")
+        else:
+            for bkey in ("smu_is_simulated", "mixed_sim_live", "mixed_sim_live_allowed"):
+                if bkey in prov and not isinstance(prov[bkey], bool):
+                    errors.append(
+                        f"manifest.json execution_provenance.{bkey} must be a bool, "
+                        f"got {prov[bkey]!r}"
+                    )
+            if "thermal_is_simulated" in prov and prov["thermal_is_simulated"] is not None:
+                if not isinstance(prov["thermal_is_simulated"], bool):
+                    errors.append(
+                        "manifest.json execution_provenance.thermal_is_simulated must be "
+                        f"a bool or null, got {prov['thermal_is_simulated']!r}"
+                    )
+
     return errors
 
 
@@ -3025,6 +3043,7 @@ class RunStore:
         requested_plan: ExperimentPlan,
         *,
         thermal_inventory: Any = None,
+        execution_provenance: dict[str, Any] | None = None,
     ) -> RunStore:
         root = Path(out_root)
         try:
@@ -3080,8 +3099,10 @@ class RunStore:
             "effective_plan": compiled.to_dict(),
             "inventory": inventory.to_dict(),
         }
+        if execution_provenance is not None:
+            manifest["execution_provenance"] = dict(execution_provenance)
         if requested_plan.thermal is not None:
-            manifest["thermal"] = {
+            th_meta: dict[str, Any] = {
                 "mode": requested_plan.thermal.mode,
                 "control_loop": requested_plan.thermal.control_loop,
                 "control_channel": requested_plan.thermal.control_channel,
@@ -3099,6 +3120,12 @@ class RunStore:
                     "Model 335, not direct DUT junction temperature."
                 ),
             }
+            if execution_provenance is not None:
+                if "thermal_is_simulated" in execution_provenance:
+                    th_meta["is_simulated"] = execution_provenance["thermal_is_simulated"]
+                if "thermal_resource" in execution_provenance:
+                    th_meta["resource"] = execution_provenance["thermal_resource"]
+            manifest["thermal"] = th_meta
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         store._manifest_sha256 = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
         store._recovery_spec = _build_recovery_spec(manifest)
@@ -3629,6 +3656,9 @@ class RunStore:
         *,
         shutdown_report: ShutdownReport,
         close_errors: Sequence[str] = (),
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> str:
         """Record verified electrical shutdown state before blocking on user callbacks."""
         self._check_status_mutable("checkpoint shutdown")
@@ -3648,6 +3678,9 @@ class RunStore:
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
                 as_terminal=False,
+                timing_summary=timing_summary,
+                thermal_shutdown_report=thermal_shutdown_report,
+                stabilization_reports=stabilization_reports,
             )
             return "UNKNOWN_OUTPUT_STATE"
         if close_errors:
@@ -3667,6 +3700,9 @@ class RunStore:
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
                 as_terminal=False,
+                timing_summary=timing_summary,
+                thermal_shutdown_report=thermal_shutdown_report,
+                stabilization_reports=stabilization_reports,
             )
             return "FAILED"
         self._validate_monotonic_transition("FINALIZING", error=None, allow_completed=False)
@@ -3679,6 +3715,9 @@ class RunStore:
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
             as_terminal=False,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         return "FINALIZING"
 
@@ -3689,6 +3728,9 @@ class RunStore:
         shutdown_report: ShutdownReport,
         error: str | None = None,
         close_errors: Sequence[str] = (),
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> str:
         """Persist or enrich a provisional non-COMPLETED teardown status without sealing."""
         self._check_status_mutable("checkpoint provisional status")
@@ -3729,6 +3771,9 @@ class RunStore:
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
             as_terminal=False,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         return next_state
 

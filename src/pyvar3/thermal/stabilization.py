@@ -99,6 +99,7 @@ class ThermalStabilizer:
         self.control_channel = control_channel.strip().upper()
         self._window: deque[tuple[float, float]] = deque()
         self._dwell_start_s: float | None = None
+        self._last_sample_s: float | None = None
         self._dwell_resets: int = 0
         self._last_reset_reason: str | None = None
         self._samples_evaluated: int = 0
@@ -127,6 +128,7 @@ class ThermalStabilizer:
 
         if snapshot.heater_status != HeaterStatus.NO_ERROR:
             self._reset_dwell(f"heater_fault:{snapshot.heater_status.name}", clear_window=True)
+            self._last_sample_s = None
             raise ThermalFaultError(
                 f"Model 335 loop {snapshot.control_loop} reported heater fault "
                 f"{snapshot.heater_status.name}"
@@ -134,6 +136,7 @@ class ThermalStabilizer:
 
         if not snapshot.comm_ok:
             self._reset_dwell("comm_error", clear_window=True)
+            self._last_sample_s = None
             if snapshot.consecutive_comm_errors >= self.policy.max_consecutive_comm_errors:
                 raise ThermalFaultError(
                     f"Model 335 communication lost ({snapshot.consecutive_comm_errors} "
@@ -151,6 +154,7 @@ class ThermalStabilizer:
         reading = snapshot.readings.get(self.control_channel)
         if reading is None:
             self._reset_dwell("missing_channel_reading", clear_window=True)
+            self._last_sample_s = None
             return StabilizationStepResult(
                 stabilized=False,
                 reason="missing_channel_reading",
@@ -167,6 +171,7 @@ class ThermalStabilizer:
                 f"invalid_sensor_status:{reading.raw_status_code:03d}",
                 clear_window=True,
             )
+            self._last_sample_s = None
             return StabilizationStepResult(
                 stabilized=False,
                 reason=f"invalid_sensor_status:{reading.raw_status_code:03d}",
@@ -179,6 +184,7 @@ class ThermalStabilizer:
         age_s = eval_now - reading.monotonic_s
         if age_s > self.policy.max_sample_age_s:
             self._reset_dwell(f"stale_sample:{age_s:.2f}s", clear_window=True)
+            self._last_sample_s = None
             return StabilizationStepResult(
                 stabilized=False,
                 reason="stale_sample",
@@ -188,8 +194,46 @@ class ThermalStabilizer:
                 dwell_resets=self._dwell_resets,
             )
 
+        t_sample = reading.monotonic_s
+        if self._last_sample_s is not None and t_sample < self._last_sample_s:
+            self._reset_dwell("non_monotonic_timestamp", clear_window=True)
+            self._last_sample_s = t_sample
+            return StabilizationStepResult(
+                stabilized=False,
+                reason="non_monotonic_timestamp",
+                error_k=reading.temperature_k - self.setpoint_k,
+                slope_k_per_min=None,
+                dwell_elapsed_s=0.0,
+                dwell_resets=self._dwell_resets,
+            )
+        if self._last_sample_s is not None and t_sample == self._last_sample_s:
+            return StabilizationStepResult(
+                stabilized=False,
+                reason="duplicate_sample",
+                error_k=reading.temperature_k - self.setpoint_k,
+                slope_k_per_min=None,
+                dwell_elapsed_s=0.0,
+                dwell_resets=self._dwell_resets,
+            )
+        if self._last_sample_s is not None:
+            gap_s = t_sample - self._last_sample_s
+            if gap_s > self.policy.max_sample_age_s:
+                self._reset_dwell(f"sampling_gap:{gap_s:.2f}s", clear_window=True)
+                self._last_sample_s = t_sample
+                if not (self.policy.require_ramp_complete and snapshot.is_ramping):
+                    self._window.append((t_sample, reading.temperature_k))
+                return StabilizationStepResult(
+                    stabilized=False,
+                    reason="sampling_gap",
+                    error_k=reading.temperature_k - self.setpoint_k,
+                    slope_k_per_min=None,
+                    dwell_elapsed_s=0.0,
+                    dwell_resets=self._dwell_resets,
+                )
+
         if self.policy.require_ramp_complete and snapshot.is_ramping:
             self._reset_dwell("ramp_in_progress", clear_window=False)
+            self._last_sample_s = t_sample
             err_k = reading.temperature_k - self.setpoint_k
             return StabilizationStepResult(
                 stabilized=False,
@@ -200,8 +244,8 @@ class ThermalStabilizer:
                 dwell_resets=self._dwell_resets,
             )
 
-        t_sample = reading.monotonic_s
         self._window.append((t_sample, reading.temperature_k))
+        self._last_sample_s = t_sample
         cutoff = t_sample - self.policy.slope_window_s
         while self._window and self._window[0][0] < cutoff:
             self._window.popleft()
@@ -221,6 +265,7 @@ class ThermalStabilizer:
         span_s = (self._window[-1][0] - self._window[0][0]) if len(self._window) >= 2 else 0.0
         min_span_s = self.policy.resolved_min_slope_span_s()
         if len(self._window) < self.policy.min_slope_samples or span_s < min_span_s:
+            self._reset_dwell("insufficient_slope_window", clear_window=False)
             return StabilizationStepResult(
                 stabilized=False,
                 reason="insufficient_slope_window",

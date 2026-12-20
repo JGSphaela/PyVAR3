@@ -42,13 +42,28 @@ Batching multiple curves inside `ST`/`END`/`DO` introduces concrete conflicts wi
 
 Offline simulator runs (`is_simulated: true`, `hardware_parity_verified: false`) validate software overhead, preset compilation, timing buckets, and noise/hysteresis reporting, **not** physical throughput parity. On the Windows lab PC with physical E5270B (`GPIB1::16::INSTR`) and sacrificial `1 kΩ` load + reference MOSFET:
 
-1. Run PyVAR3 benchmark:
+1. Run PyVAR3 benchmarks **one confirmed fixture per invocation**, rewiring between fixtures:
    ```powershell
+   # Fixture 1: 1 kOhm reference resistor (slots 4, 5)
    pyvar3 benchmark --resource "GPIB1::16::INSTR" --backend e5270b `
+     --fixture resistor_1k --confirm-fixture resistor_1k `
      --force-slot 4 --sense-slot 5 --expected-ohms 1000 `
-     --repeats 3 --out-dir bench_live --confirm-sacrificial-load
+     --repeats 3 --out-dir bench_live_resistor --confirm-sacrificial-load
+
+   # Rewire: disconnect load, leave Probe slot open
+   pyvar3 benchmark --resource "GPIB1::16::INSTR" --backend e5270b `
+     --fixture open_input --confirm-fixture open_input `
+     --force-slot 4 --sense-slot 5 `
+     --repeats 3 --out-dir bench_live_open --confirm-sacrificial-load
+
+   # Rewire: connect reference MOSFET (explicitly confirm Gate/Drain/Source/Bulk slots)
+   pyvar3 benchmark --resource "GPIB1::16::INSTR" --backend e5270b `
+     --fixture mosfet --confirm-fixture mosfet `
+     --gate-slot 4 --drain-slot 1 --source-slot 2 --bulk-slot 3 `
+     --repeats 3 --out-dir bench_live_mosfet --confirm-sacrificial-load
    ```
-2. Capture matched EasyEXPERT datasets on the exact same voltage grid, `AAD`, `AIT`, `AZ`, `RI`/`RV`, `WAT`/`WT`, and measured terminal set across:
+   Each repeat preserves its full raw `RunStore` under `<out-dir>/raw_runs/`, retains per-repeat timings in `benchmark_report.json`, excludes invalid/compliance-limited points from noise and hysteresis statistics, and reports `acquisition_points_per_s`, `sweep_active_points_per_s`, and `end_to_end_points_per_s` separately.
+2. Capture matched EasyEXPERT datasets on the exact same voltage grid, `AAD`, `AIT`, `AZ`, `RI`/`RV`, `WAT`/`WT`, and measured terminal set across each fixture:
    - `1 kΩ` reference resistor (`resistor_1k`)
    - Open-input / low-current leakage (`open_input_leakage`)
    - MOSFET on-state, subthreshold, forward/reverse double sweep, and `VAR2` family (`mosfet_family_var2_host`)

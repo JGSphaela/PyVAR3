@@ -7,7 +7,9 @@ import math
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -15,10 +17,12 @@ from typing import Any
 from pyvar3.exceptions import (
     DeviceNotConnectedError,
     ProtocolError,
+    ResourceBusyError,
     ThermalConfigurationError,
     ThermalFaultError,
 )
 from pyvar3.instruments import model335_commands as mc
+from pyvar3.instruments.resource_id import is_sim_resource
 from pyvar3.instruments.session import TimeoutPolicy, VisaSessionOwner
 from pyvar3.sim.transport import VisaTransport
 
@@ -62,7 +66,7 @@ class LoopConfiguration:
     ramp_enabled: bool
     ramp_rate_k_per_min: float
     heater_range: int
-    heater_status: mc.HeaterStatus
+    heater_status: mc.HeaterStatus | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,8 +80,13 @@ class LoopConfiguration:
             "ramp_enabled": self.ramp_enabled,
             "ramp_rate_k_per_min": self.ramp_rate_k_per_min,
             "heater_range": self.heater_range,
-            "heater_status_code": int(self.heater_status),
-            "heater_status": self.heater_status.name,
+            "heater_status_code": (
+                int(self.heater_status) if self.heater_status is not None else None
+            ),
+            "heater_status": (
+                self.heater_status.name if self.heater_status is not None else "NOT_QUERIED"
+            ),
+            "heater_status_queried": self.heater_status is not None,
         }
 
 
@@ -201,6 +210,34 @@ class ThermalShutdownReport:
         }
 
 
+def _is_serial_resource_name(name: str) -> bool:
+    return name.strip().upper().startswith("ASRL")
+
+
+def _is_serial_pyvisa_device(raw_res: Any) -> bool:
+    import pyvisa
+
+    serial_cls = getattr(pyvisa.resources, "SerialInstrument", None)
+    if serial_cls is not None and isinstance(raw_res, serial_cls):
+        return True
+    if getattr(raw_res, "interface_type", None) == pyvisa.constants.InterfaceType.asrl:
+        return True
+    return _is_serial_resource_name(str(getattr(raw_res, "resource_name", "")))
+
+
+class _QueuedThermalCommand:
+    """Lifecycle-tracked command preventing execution after caller timeout."""
+
+    def __init__(self, name: str, fn: Callable[[], Any]) -> None:
+        self.name = name
+        self.fn = fn
+        self.lock = threading.Lock()
+        self.state: str = "PENDING"
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
 class Model335Backend:
     """Exclusive single-owner VISA backend for Lake Shore Model 335 temperature controllers."""
 
@@ -212,15 +249,24 @@ class Model335Backend:
         transport_factory: Callable[[str, TimeoutPolicy], VisaTransport] | None = None,
         resource_manager: Any = None,
         lock_dir: str | None = None,
+        allow_unvalidated_serial: bool = False,
     ) -> None:
         self.resource = resource
         self.timeouts = timeouts or TimeoutPolicy()
+        self._allow_unvalidated_serial = bool(allow_unvalidated_serial)
+        self._active_run_lock = threading.Lock()
+        self._active_run = False
+        self._active_run_owner_tid: int | None = None
+        self._authorized_monitor_tids: set[int] = set()
+        self._active_monitor: ThermalMonitor | None = None
         self.session = VisaSessionOwner(
             resource,
             timeouts=self.timeouts,
             transport_factory=transport_factory,
             resource_manager=resource_manager,
             lock_dir=lock_dir,
+            on_check_owner=self._assert_run_lease_owner,
+            on_configure_device=self._configure_pyvisa_device,
         )
         self._io_lock = threading.RLock()
         self._inventory: Model335Inventory | None = None
@@ -232,15 +278,129 @@ class Model335Backend:
         }
         self._verified_bounds: tuple[float, float] | None = None
 
+    def _assert_run_lease_owner(self, op_name: str) -> None:
+        tid = threading.get_ident()
+        with self._active_run_lock:
+            if (
+                self._active_run
+                and tid != self._active_run_owner_tid
+                and tid not in self._authorized_monitor_tids
+            ):
+                raise ResourceBusyError(
+                    f"Model 335 backend for {self.resource!r} holds an active run lease; "
+                    f"{op_name}() is forbidden from another thread"
+                )
+
+    @contextmanager
+    def _acquire_run_lease(self) -> Iterator[None]:
+        with self._active_run_lock:
+            if self._active_run:
+                raise ResourceBusyError(
+                    f"Model 335 backend for {self.resource!r} already has an active run"
+                )
+            self._active_run = True
+            self._active_run_owner_tid = threading.get_ident()
+        try:
+            yield
+        finally:
+            with self._active_run_lock:
+                self._active_run = False
+                self._active_run_owner_tid = None
+
+    def _claim_monitor(self, monitor: ThermalMonitor) -> None:
+        with self._active_run_lock:
+            if self._active_monitor is not None and self._active_monitor is not monitor:
+                raise ResourceBusyError(
+                    f"Model 335 backend for {self.resource!r} already has an active ThermalMonitor"
+                )
+            self._active_monitor = monitor
+
+    def _release_monitor(self, monitor: ThermalMonitor) -> None:
+        with self._active_run_lock:
+            if self._active_monitor is monitor:
+                self._active_monitor = None
+
+    def _authorize_monitor_tid(self, tid: int) -> None:
+        with self._active_run_lock:
+            self._authorized_monitor_tids.add(tid)
+
+    def _revoke_monitor_tid(self, tid: int) -> None:
+        with self._active_run_lock:
+            self._authorized_monitor_tids.discard(tid)
+
+    def _configure_pyvisa_device(self, raw_res: Any) -> None:
+        import pyvisa
+
+        if _is_serial_pyvisa_device(raw_res):
+            if not self._allow_unvalidated_serial:
+                raise ThermalConfigurationError(
+                    "Lake Shore Model 335 USB serial (ASRL) transport is unvalidated; pass "
+                    "allow_unvalidated_serial=True (--allow-unvalidated-serial) to explicitly "
+                    "configure 57600 baud, 7 data bits, odd parity, 1 stop bit, no flow control, "
+                    "CRLF termination, and 50 ms query delay."
+                )
+            try:
+                raw_res.baud_rate = 57600
+                raw_res.data_bits = 7
+                raw_res.parity = pyvisa.constants.Parity.odd
+                raw_res.stop_bits = pyvisa.constants.StopBits.one
+                raw_res.flow_control = pyvisa.constants.VI_ASRL_FLOW_NONE
+                raw_res.read_termination = "\r\n"
+                raw_res.write_termination = "\r\n"
+                raw_res.query_delay = 0.05
+            except Exception as exc:
+                raise ThermalConfigurationError(
+                    f"Failed configuring Model 335 serial framing on {self.resource!r}: {exc}"
+                ) from exc
+            return
+
+        iface = getattr(raw_res, "interface_type", None)
+        rname_upper = str(getattr(raw_res, "resource_name", "")).strip().upper()
+        is_gpib = (
+            iface == pyvisa.constants.InterfaceType.gpib
+            or rname_upper.startswith("GPIB")
+            or self.session.normalized_resource.strip().upper().startswith("GPIB")
+        )
+        if not is_gpib:
+            raise ThermalConfigurationError(
+                f"Unsupported Model 335 PyVISA interface for {self.resource!r} "
+                f"(interface_type={iface!r}); only GPIB and explicitly opted-in ASRL serial "
+                "are supported."
+            )
+
+    @property
+    def is_simulated_transport(self) -> bool:
+        if self.session.is_open:
+            return bool(
+                getattr(
+                    self.session._raw_transport(),
+                    "is_simulated",
+                    is_sim_resource(self.resource),
+                )
+            )
+        return is_sim_resource(self.resource)
+
     @property
     def inventory(self) -> Model335Inventory | None:
         return self._inventory
 
     def connect(self) -> None:
+        self._assert_run_lease_owner("connect")
+        if (
+            _is_serial_resource_name(self.resource)
+            or _is_serial_resource_name(self.session.normalized_resource)
+        ) and not self._allow_unvalidated_serial:
+            raise ThermalConfigurationError(
+                "Lake Shore Model 335 USB serial (ASRL) transport is unvalidated; pass "
+                "allow_unvalidated_serial=True (--allow-unvalidated-serial) to explicitly "
+                "configure 57600 baud, 7 data bits, odd parity, 1 stop bit, no flow control, "
+                "CRLF termination, and 50 ms query delay."
+            )
         with self._io_lock:
             self.session.open()
 
     def close(self) -> list[str]:
+        self._assert_run_lease_owner("close")
         with self._io_lock:
             return self.session.close()
 
@@ -271,6 +431,7 @@ class Model335Backend:
 
     def clear_latched_heater_fault(self, loop: int | None = None) -> None:
         """Explicitly acknowledge/clear software-latched HTRST? fault state after inspection."""
+        self._assert_run_lease_owner("clear_latched_heater_fault")
         with self._io_lock:
             if loop is None:
                 self._latched_heater_status[1] = mc.HeaterStatus.NO_ERROR
@@ -278,8 +439,31 @@ class Model335Backend:
             else:
                 self._latched_heater_status[mc.require_loop(loop)] = mc.HeaterStatus.NO_ERROR
 
-    def discover_inventory(self) -> Model335Inventory:
-        """Strictly read-only identity, sensor unit, loop mapping, TLIMIT, and fault probe."""
+    def query_heater_status(self, loop: int) -> mc.HeaterStatus:
+        """Query clear-on-read ``HTRST?`` for ``loop`` and latch any nonzero fault in software."""
+        self._assert_run_lease_owner("query_heater_status")
+        lp = mc.require_loop(loop)
+        with self._io_lock:
+            h_st = mc.parse_heater_status(self._query(mc.cmd_query_heater_status(lp)))
+            if h_st != mc.HeaterStatus.NO_ERROR:
+                self._latched_heater_status[lp] = h_st
+            eff_st = self._latched_heater_status[lp]
+            if self._inventory is not None and lp in self._inventory.loops:
+                updated_loops = dict(self._inventory.loops)
+                updated_loops[lp] = replace(updated_loops[lp], heater_status=eff_st)
+                self._inventory = replace(self._inventory, loops=updated_loops)
+            return eff_st
+
+    def discover_inventory(
+        self, *, query_heater_status: bool = False
+    ) -> Model335Inventory:
+        """Discover Model 335 identity, sensor units, loop mapping, and TLIMIT.
+
+        By default ``query_heater_status=False`` so read-only probes never consume the
+        hardware clear-on-read ``HTRST?`` fault indicator. Active runs pass
+        ``query_heater_status=True`` to inspect and latch any active heater fault.
+        """
+        self._assert_run_lease_owner("discover_inventory")
         with self._io_lock:
             raw_idn = self._query(mc.cmd_idn())
             manufacturer, model, serial, firmware = mc.parse_idn(raw_idn)
@@ -313,10 +497,16 @@ class Model335Backend:
                 )
                 ramp_en, ramp_rate = mc.parse_ramp(self._query(mc.cmd_query_ramp(lp)))
                 h_rng = mc.parse_heater_range(self._query(mc.cmd_query_range(lp)))
-                h_st = mc.parse_heater_status(self._query(mc.cmd_query_heater_status(lp)))
-                if h_st != mc.HeaterStatus.NO_ERROR:
-                    self._latched_heater_status[lp] = h_st
-                eff_st = self._latched_heater_status[lp]
+                eff_st: mc.HeaterStatus | None
+                if query_heater_status:
+                    h_st = mc.parse_heater_status(self._query(mc.cmd_query_heater_status(lp)))
+                    if h_st != mc.HeaterStatus.NO_ERROR:
+                        self._latched_heater_status[lp] = h_st
+                    eff_st = self._latched_heater_status[lp]
+                elif self._latched_heater_status[lp] != mc.HeaterStatus.NO_ERROR:
+                    eff_st = self._latched_heater_status[lp]
+                else:
+                    eff_st = None
                 loops[lp] = LoopConfiguration(
                     loop=lp,
                     mode=mode,
@@ -346,14 +536,16 @@ class Model335Backend:
         expected_channel: str,
         *,
         setpoints_k: Sequence[float] = (),
+        safe_standby_setpoint_k: float | None = None,
         min_temp_k: float = 2.0,
         max_temp_k: float = 400.0,
         require_closed_loop: bool = True,
     ) -> None:
-        """Fail closed on mismatched units, wrong sensor mapping, disabled loop, or TLIMIT."""
+        """Fail closed on mismatched units, wrong sensor mapping, ZONE/disabled loop, or TLIMIT."""
+        self._assert_run_lease_owner("validate_control_mapping")
         lp = mc.require_loop(loop)
         ch = mc.normalize_channel(expected_channel)
-        inv = self._inventory or self.discover_inventory()
+        inv = self._inventory or self.discover_inventory(query_heater_status=True)
         loop_cfg = inv.loops[lp]
         in_cfg = inv.inputs[ch]
 
@@ -363,19 +555,24 @@ class Model335Backend:
                 f"Model 335 loop {lp} is mapped to control input {loop_cfg.control_input.name}, "
                 f"expected sensor {ch}"
             )
-        if require_closed_loop and loop_cfg.mode not in (
-            mc.OutputControlMode.CLOSED_LOOP_PID,
-            mc.OutputControlMode.ZONE,
-        ):
+        if require_closed_loop and loop_cfg.mode != mc.OutputControlMode.CLOSED_LOOP_PID:
+            if loop_cfg.mode == mc.OutputControlMode.ZONE:
+                raise ThermalConfigurationError(
+                    f"Model 335 loop {lp} is in ZONE mode, which is unsupported because "
+                    "zone tables override PID, heater range, and ramp rate per setpoint band; "
+                    "switch loop to CLOSED_LOOP_PID."
+                )
             raise ThermalConfigurationError(
                 f"Model 335 loop {lp} is in mode {loop_cfg.mode.name}; "
-                "expected CLOSED_LOOP_PID or ZONE for controlled temperature sweeps"
+                "expected CLOSED_LOOP_PID for controlled temperature sweeps"
             )
         if in_cfg.units != mc.InputUnits.KELVIN:
             raise ThermalConfigurationError(
                 f"Model 335 input {ch} preferred/setpoint units are {in_cfg.units.name}; "
                 "must be KELVIN (1) before sending Kelvin SETP commands"
             )
+        if loop_cfg.heater_status is None:
+            self.query_heater_status(lp)
         if self._latched_heater_status[lp] != mc.HeaterStatus.NO_ERROR:
             raise ThermalFaultError(
                 f"Model 335 loop {lp} reports latched heater fault: "
@@ -389,17 +586,25 @@ class Model335Backend:
             raise ThermalConfigurationError(
                 f"Invalid temperature bounds [{min_temp_k}, {max_temp_k}] K"
             )
-        for sp in setpoints_k:
-            fv = float(sp)
+
+        def _validate_target(val: float, label: str) -> None:
+            if isinstance(val, bool):
+                raise ThermalConfigurationError(f"{label} must be finite > 0, got {val!r}")
+            fv = float(val)
             if not math.isfinite(fv) or not (min_temp_k <= fv <= max_temp_k):
                 raise ThermalConfigurationError(
-                    f"Setpoint {fv} K outside allowed bounds [{min_temp_k}, {max_temp_k}] K"
+                    f"{label} {fv} K outside allowed bounds [{min_temp_k}, {max_temp_k}] K"
                 )
             if in_cfg.tlimit_k > 0.0 and fv >= in_cfg.tlimit_k:
                 raise ThermalConfigurationError(
-                    f"Setpoint {fv} K meets/exceeds Model 335 hardware TLIMIT "
+                    f"{label} {fv} K meets/exceeds Model 335 hardware TLIMIT "
                     f"{in_cfg.tlimit_k} K on sensor {ch}"
                 )
+
+        for sp in setpoints_k:
+            _validate_target(sp, "Setpoint")
+        if safe_standby_setpoint_k is not None:
+            _validate_target(safe_standby_setpoint_k, "safe_standby_setpoint_k")
         self._verified_bounds = (float(min_temp_k), float(max_temp_k))
 
     def _control_channel_for_loop(self, loop: int) -> str | None:
@@ -414,8 +619,9 @@ class Model335Backend:
 
     def set_setpoint(self, loop: int, temp_k: float) -> None:
         """Command a validated Kelvin setpoint on `loop` after confirming Kelvin units."""
+        self._assert_run_lease_owner("set_setpoint")
         lp = mc.require_loop(loop)
-        inv = self._inventory or self.discover_inventory()
+        inv = self._inventory or self.discover_inventory(query_heater_status=True)
         ch = self._control_channel_for_loop(lp)
         if ch is None:
             raise ThermalConfigurationError(f"Model 335 loop {lp} has no mapped control input")
@@ -439,10 +645,12 @@ class Model335Backend:
             self._write(mc.cmd_set_setpoint(lp, temp_k))
 
     def configure_ramp(self, loop: int, enabled: bool, rate_k_per_min: float) -> None:
+        self._assert_run_lease_owner("configure_ramp")
         with self._io_lock:
             self._write(mc.cmd_set_ramp(loop, enabled, rate_k_per_min))
 
     def set_heater_range(self, loop: int, heater_range: int) -> None:
+        self._assert_run_lease_owner("set_heater_range")
         with self._io_lock:
             self._write(mc.cmd_set_range(loop, heater_range))
 
@@ -454,6 +662,7 @@ class Model335Backend:
         sensor_labels: dict[str, str] | None = None,
     ) -> ThermalSnapshot:
         """Perform one serialized read cycle returning an immutable timestamped snapshot."""
+        self._assert_run_lease_owner("poll_once")
         lp = mc.require_loop(control_loop)
         labels = sensor_labels or {}
         with self._io_lock:
@@ -530,6 +739,7 @@ class Model335Backend:
         safe_standby_setpoint_k: float | None = None,
     ) -> ThermalShutdownReport:
         """Apply explicit thermal abort policy independently of SMU electrical shutdown."""
+        self._assert_run_lease_owner("apply_abort_policy")
         lp = mc.require_loop(loop)
         errors: list[str] = []
         final_sp: float | None = None
@@ -611,6 +821,7 @@ class ThermalMonitor:
         control_loop: int = 1,
         sensor_labels: dict[str, str] | None = None,
         poll_interval_s: float = 0.5,
+        max_history: int = 2048,
     ) -> None:
         if (
             isinstance(poll_interval_s, bool)
@@ -618,6 +829,8 @@ class ThermalMonitor:
             or poll_interval_s <= 0.0
         ):
             raise ValueError(f"poll_interval_s must be finite > 0, got {poll_interval_s!r}")
+        if isinstance(max_history, bool) or not isinstance(max_history, int) or max_history < 1:
+            raise ValueError(f"max_history must be int >= 1, got {max_history!r}")
         self.backend = backend
         self.monitor_channels = tuple(mc.normalize_channel(ch) for ch in monitor_channels)
         self.control_loop = mc.require_loop(control_loop)
@@ -626,28 +839,47 @@ class ThermalMonitor:
 
         self._cond = threading.Condition()
         self._latest: ThermalSnapshot | None = None
+        self._history: deque[ThermalSnapshot] = deque(maxlen=max_history)
+        self._history_evicted_before_seq = 0
+        self._indeterminate_writes: list[str] = []
         self._seq = 0
         self._consecutive_comm_errors = 0
         self._stop_event = threading.Event()
-        self._cmd_queue: queue.Queue[tuple[Callable[[], Any], threading.Event, list[Any]]] = (
-            queue.Queue()
-        )
+        self._cmd_queue: queue.Queue[_QueuedThermalCommand] = queue.Queue()
         self._thread: threading.Thread | None = None
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def has_indeterminate_writes(self) -> bool:
+        with self._cond:
+            return bool(self._indeterminate_writes)
+
+    @property
+    def indeterminate_writes(self) -> tuple[str, ...]:
+        with self._cond:
+            return tuple(self._indeterminate_writes)
+
     def start(self) -> None:
         if self.is_running:
             return
+        self.backend._assert_run_lease_owner("ThermalMonitor.start")
+        self.backend._claim_monitor(self)
         self._stop_event.clear()
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._run_loop,
             name="pyvar3-model335-poller",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread = thread
+            thread.start()
+        except BaseException:
+            self._thread = None
+            self.backend._release_monitor(self)
+            raise
 
     def stop(self, timeout_s: float = 5.0) -> None:
         self._stop_event.set()
@@ -658,6 +890,8 @@ class ThermalMonitor:
             th.join(timeout=timeout_s)
         if th is not None and th.is_alive():
             logger.warning("Model 335 poller thread did not exit within %.2fs", timeout_s)
+        else:
+            self.backend._release_monitor(self)
         self._thread = None
 
     def close(self) -> list[str]:
@@ -668,6 +902,15 @@ class ThermalMonitor:
         """Return latest cached immutable snapshot WITHOUT performing any transport I/O."""
         with self._cond:
             return self._latest
+
+    def get_snapshots_since(
+        self, after_sequence_id: int
+    ) -> tuple[tuple[ThermalSnapshot, ...], bool]:
+        """Return ``(snapshots, overflowed)`` newer than ``after_sequence_id`` without I/O."""
+        with self._cond:
+            snaps = tuple(s for s in self._history if s.sequence_id > after_sequence_id)
+            overflowed = self._history_evicted_before_seq > after_sequence_id
+            return snaps, overflowed
 
     def get_latest_reading(self, channel: str) -> ThermalReading | None:
         """Return latest cached immutable reading for ``channel`` WITHOUT transport I/O."""
@@ -698,30 +941,81 @@ class ThermalMonitor:
                     return None
                 self._cond.wait(timeout=min(rem, 0.05))
 
-    def _run_command(self, fn: Callable[[], Any], *, timeout_s: float = 10.0) -> Any:
+    def _run_command(
+        self,
+        name: str,
+        fn: Callable[[], Any],
+        *,
+        timeout_s: float = 10.0,
+    ) -> Any:
+        self.backend._assert_run_lease_owner(f"ThermalMonitor.{name}")
         if not self.is_running:
             return fn()
-        done = threading.Event()
-        outcome: list[Any] = [None, None]
-        self._cmd_queue.put((fn, done, outcome))
+        cmd = _QueuedThermalCommand(name, fn)
+        self._cmd_queue.put(cmd)
         with self._cond:
             self._cond.notify_all()
-        if not done.wait(timeout=timeout_s):
+        cmd.done.wait(timeout=timeout_s)
+        with cmd.lock:
+            if cmd.state == "COMPLETED":
+                if cmd.error is not None:
+                    raise cmd.error
+                return cmd.result
+            if cmd.state == "PENDING":
+                cmd.state = "CANCELLED"
+                raise ThermalFaultError(
+                    f"Timed out waiting {timeout_s:.2f}s for Model 335 control command "
+                    f"{name!r}; queued write cancelled before execution"
+                )
+            if cmd.state == "RUNNING":
+                cmd.state = "TIMED_OUT_IN_FLIGHT"
+                msg = (
+                    f"Timed out waiting {timeout_s:.2f}s for Model 335 control command "
+                    f"{name!r} while already in flight; hardware state is indeterminate"
+                )
+                with self._cond:
+                    self._indeterminate_writes.append(msg)
+                exc = ThermalFaultError(msg)
+                try:
+                    setattr(exc, "write_indeterminate", True)
+                except Exception:
+                    pass
+                raise exc
+            if cmd.error is not None:
+                raise cmd.error
             raise ThermalFaultError(
-                f"Timed out waiting {timeout_s:.2f}s for Model 335 control command completion"
+                f"Model 335 control command {name!r} ended in unexpected state {cmd.state!r}"
             )
-        if outcome[1] is not None:
-            raise outcome[1]
-        return outcome[0]
 
-    def set_setpoint(self, loop: int, temp_k: float) -> None:
-        self._run_command(lambda: self.backend.set_setpoint(loop, temp_k))
+    def set_setpoint(self, loop: int, temp_k: float, *, timeout_s: float = 10.0) -> None:
+        self._run_command(
+            f"SETP {loop},{temp_k:g}",
+            lambda: self.backend.set_setpoint(loop, temp_k),
+            timeout_s=timeout_s,
+        )
 
-    def configure_ramp(self, loop: int, enabled: bool, rate_k_per_min: float) -> None:
-        self._run_command(lambda: self.backend.configure_ramp(loop, enabled, rate_k_per_min))
+    def configure_ramp(
+        self,
+        loop: int,
+        enabled: bool,
+        rate_k_per_min: float,
+        *,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self._run_command(
+            f"RAMP {loop},{int(enabled)},{rate_k_per_min:g}",
+            lambda: self.backend.configure_ramp(loop, enabled, rate_k_per_min),
+            timeout_s=timeout_s,
+        )
 
-    def set_heater_range(self, loop: int, heater_range: int) -> None:
-        self._run_command(lambda: self.backend.set_heater_range(loop, heater_range))
+    def set_heater_range(
+        self, loop: int, heater_range: int, *, timeout_s: float = 10.0
+    ) -> None:
+        self._run_command(
+            f"RANGE {loop},{heater_range}",
+            lambda: self.backend.set_heater_range(loop, heater_range),
+            timeout_s=timeout_s,
+        )
 
     def apply_abort_policy(
         self,
@@ -729,86 +1023,118 @@ class ThermalMonitor:
         loop: int,
         *,
         safe_standby_setpoint_k: float | None = None,
+        timeout_s: float = 10.0,
     ) -> ThermalShutdownReport:
         return self._run_command(
+            f"apply_abort_policy({policy})",
             lambda: self.backend.apply_abort_policy(
                 policy, loop, safe_standby_setpoint_k=safe_standby_setpoint_k
-            )
+            ),
+            timeout_s=timeout_s,
         )
 
-    def _drain_commands(self) -> None:
+    def _drain_commands(self, *, cancel_pending: bool = False) -> None:
         while True:
             try:
-                fn, done, outcome = self._cmd_queue.get_nowait()
+                cmd = self._cmd_queue.get_nowait()
             except queue.Empty:
                 return
+            with cmd.lock:
+                if cmd.state != "PENDING":
+                    continue
+                if cancel_pending or self._stop_event.is_set():
+                    cmd.state = "CANCELLED"
+                    cmd.error = ThermalFaultError(
+                        f"ThermalMonitor stopped before executing queued command {cmd.name!r}"
+                    )
+                    cmd.done.set()
+                    continue
+                cmd.state = "RUNNING"
+            res: Any = None
+            err: BaseException | None = None
             try:
-                outcome[0] = fn()
+                res = cmd.fn()
             except BaseException as exc:
-                outcome[1] = exc
-            finally:
-                done.set()
+                err = exc
+            with cmd.lock:
+                cmd.result = res
+                cmd.error = err
+                cmd.state = "COMPLETED"
+                cmd.done.set()
 
     def _publish_snapshot(self, snap: ThermalSnapshot) -> None:
         with self._cond:
+            if self._history.maxlen is not None and len(self._history) == self._history.maxlen:
+                self._history_evicted_before_seq = max(
+                    self._history_evicted_before_seq,
+                    self._history[0].sequence_id,
+                )
+            self._history.append(snap)
             self._latest = snap
             self._cond.notify_all()
 
     def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            cycle_t0 = time.monotonic()
-            self._drain_commands()
-            if self._stop_event.is_set():
-                break
-
-            try:
-                snap = self.backend.poll_once(
-                    monitor_channels=self.monitor_channels,
-                    control_loop=self.control_loop,
-                    sensor_labels=self.sensor_labels,
-                )
-                self._consecutive_comm_errors = 0
-                self._seq += 1
-                readings_with_seq = {
-                    ch: replace(r, sequence_id=self._seq) for ch, r in snap.readings.items()
-                }
-                self._publish_snapshot(
-                    replace(snap, sequence_id=self._seq, readings=readings_with_seq)
-                )
-            except Exception as exc:
-                self._consecutive_comm_errors += 1
-                self._seq += 1
-                prev_snap = self._latest
-                ctrl_ch = prev_snap.control_channel if prev_snap else None
-                err_snap = ThermalSnapshot(
-                    captured_utc=datetime.now(timezone.utc).isoformat(),
-                    captured_monotonic_s=time.monotonic(),
-                    sequence_id=self._seq,
-                    readings={},
-                    control_loop=self.control_loop,
-                    control_channel=ctrl_ch,
-                    setpoint_value=prev_snap.setpoint_value if prev_snap else None,
-                    setpoint_units=prev_snap.setpoint_units if prev_snap else None,
-                    ramp_enabled=prev_snap.ramp_enabled if prev_snap else None,
-                    ramp_rate_k_per_min=prev_snap.ramp_rate_k_per_min if prev_snap else None,
-                    is_ramping=prev_snap.is_ramping if prev_snap else None,
-                    heater_range=prev_snap.heater_range if prev_snap else None,
-                    heater_output_pct=None,
-                    heater_status=self.backend._latched_heater_status[self.control_loop],
-                    comm_ok=False,
-                    last_error=str(exc),
-                    consecutive_comm_errors=self._consecutive_comm_errors,
-                )
-                self._publish_snapshot(err_snap)
-
-            deadline = cycle_t0 + self.poll_interval_s
+        tid = threading.get_ident()
+        self.backend._authorize_monitor_tid(tid)
+        try:
             while not self._stop_event.is_set():
+                cycle_t0 = time.monotonic()
                 self._drain_commands()
                 if self._stop_event.is_set():
                     break
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    break
-                self._stop_event.wait(timeout=min(rem, 0.02))
 
-        self._drain_commands()
+                try:
+                    snap = self.backend.poll_once(
+                        monitor_channels=self.monitor_channels,
+                        control_loop=self.control_loop,
+                        sensor_labels=self.sensor_labels,
+                    )
+                    self._consecutive_comm_errors = 0
+                    self._seq += 1
+                    readings_with_seq = {
+                        ch: replace(r, sequence_id=self._seq) for ch, r in snap.readings.items()
+                    }
+                    self._publish_snapshot(
+                        replace(snap, sequence_id=self._seq, readings=readings_with_seq)
+                    )
+                except Exception as exc:
+                    self._consecutive_comm_errors += 1
+                    self._seq += 1
+                    prev_snap = self._latest
+                    ctrl_ch = prev_snap.control_channel if prev_snap else None
+                    err_snap = ThermalSnapshot(
+                        captured_utc=datetime.now(timezone.utc).isoformat(),
+                        captured_monotonic_s=time.monotonic(),
+                        sequence_id=self._seq,
+                        readings={},
+                        control_loop=self.control_loop,
+                        control_channel=ctrl_ch,
+                        setpoint_value=prev_snap.setpoint_value if prev_snap else None,
+                        setpoint_units=prev_snap.setpoint_units if prev_snap else None,
+                        ramp_enabled=prev_snap.ramp_enabled if prev_snap else None,
+                        ramp_rate_k_per_min=prev_snap.ramp_rate_k_per_min if prev_snap else None,
+                        is_ramping=prev_snap.is_ramping if prev_snap else None,
+                        heater_range=prev_snap.heater_range if prev_snap else None,
+                        heater_output_pct=None,
+                        heater_status=self.backend._latched_heater_status[self.control_loop],
+                        comm_ok=False,
+                        last_error=str(exc),
+                        consecutive_comm_errors=self._consecutive_comm_errors,
+                    )
+                    self._publish_snapshot(err_snap)
+
+                deadline = cycle_t0 + self.poll_interval_s
+                while not self._stop_event.is_set():
+                    self._drain_commands()
+                    if self._stop_event.is_set():
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._stop_event.wait(timeout=min(rem, 0.02))
+
+            self._drain_commands(cancel_pending=True)
+        finally:
+            self._drain_commands(cancel_pending=True)
+            self.backend._revoke_monitor_tid(tid)
+            self.backend._release_monitor(self)

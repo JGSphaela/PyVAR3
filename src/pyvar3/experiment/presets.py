@@ -201,20 +201,11 @@ def resolve_acquisition_profile(
     legacy_mode = legacy_mode_raw if legacy_mode_raw is not None else 0
     legacy_n = legacy_n_raw if legacy_n_raw is not None else 1
 
-    # Detect whether legacy adc_mode/adc_n were explicitly specified on a preset plan
-    # (when called with an AcquisitionSettings dataclass, _legacy_adc_*_explicit tracks it;
-    # when called with a manifest dict, presence of adc_mode/adc_n without hsadc_*/hradc_*
-    # and with preset set implies legacy override unless equal to default sentinel (0, 1)).
+    # Detect whether legacy adc_mode/adc_n were explicitly specified on a preset plan.
+    # Per-ADC hsadc_*/hradc_* fields still take precedence over legacy values below.
     if isinstance(acq_obj, Mapping):
-        per_adc_present = any(
-            x is not None for x in (hsadc_mode_raw, hsadc_n_raw, hradc_mode_raw, hradc_n_raw)
-        )
-        legacy_mode_explicit = (
-            legacy_mode_present if (preset is None or not per_adc_present) else False
-        )
-        legacy_n_explicit = (
-            legacy_n_present if (preset is None or not per_adc_present) else False
-        )
+        legacy_mode_explicit = legacy_mode_present
+        legacy_n_explicit = legacy_n_present
     else:
         legacy_mode_explicit = bool(getattr(acq_obj, "_legacy_adc_mode_explicit", preset is None))
         legacy_n_explicit = bool(getattr(acq_obj, "_legacy_adc_n_explicit", preset is None))

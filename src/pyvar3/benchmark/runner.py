@@ -8,11 +8,11 @@ Live non-``sim://`` hardware requires ``confirm_sacrificial_load=True``.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import platform
 import sys
-import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,15 +50,44 @@ DEFAULT_BENCHMARK_WORKLOADS: tuple[str, ...] = (
     "mosfet_double_sweep",
     "mosfet_family_var2_host",
 )
+BENCHMARK_FIXTURES: dict[str, tuple[str, ...]] = {
+    "resistor_1k": ("resistor_1k",),
+    "open_input": ("open_input_leakage",),
+    "mosfet": (
+        "mosfet_on_state",
+        "mosfet_subthreshold",
+        "mosfet_double_sweep",
+        "mosfet_family_var2_host",
+    ),
+}
+WORKLOAD_TO_FIXTURE: dict[str, str] = {
+    wl: fix for fix, wls in BENCHMARK_FIXTURES.items() for wl in wls
+}
 
 
 def _slots_for_family(
-    family: InstrumentFamily, force_slot: int, sense_slot: int
+    family: InstrumentFamily,
+    force_slot: int,
+    sense_slot: int,
+    *,
+    gate_slot: int | None = None,
+    drain_slot: int | None = None,
+    source_slot: int | None = None,
+    bulk_slot: int | None = None,
 ) -> tuple[int, int, int, int, int, int]:
     """Return ``(gate, drain, source, bulk, res_force, res_sense)`` slots."""
     if family == InstrumentFamily.B1500:
-        return (2, 1, 3, 4, force_slot, sense_slot)
-    return (4, 1, 2, 3, force_slot, sense_slot)
+        dg, dd, ds, db = 2, 1, 3, 4
+    else:
+        dg, dd, ds, db = 4, 1, 2, 3
+    return (
+        dg if gate_slot is None else gate_slot,
+        dd if drain_slot is None else drain_slot,
+        ds if source_slot is None else source_slot,
+        db if bulk_slot is None else bulk_slot,
+        force_slot,
+        sense_slot,
+    )
 
 
 def _build_acquisition_for_profile(profile: str, fmt: int) -> tuple[AcquisitionSettings, bool, int]:
@@ -93,11 +122,21 @@ def _build_workload_plan(
     *,
     force_slot: int,
     sense_slot: int,
-) -> tuple[ExperimentPlan, str]:
-    """Build a conservative ExperimentPlan and primary current column name for ``workload``."""
+    gate_slot: int | None = None,
+    drain_slot: int | None = None,
+    source_slot: int | None = None,
+    bulk_slot: int | None = None,
+) -> tuple[ExperimentPlan, str, str, str]:
+    """Build an ExperimentPlan plus ``(target_col, target_role, target_suffix)``."""
     fmt = 21 if family == InstrumentFamily.E5270B else 11
     gate_s, drain_s, source_s, bulk_s, rf_s, rs_s = _slots_for_family(
-        family, force_slot, sense_slot
+        family,
+        force_slot,
+        sense_slot,
+        gate_slot=gate_slot,
+        drain_slot=drain_slot,
+        source_slot=source_slot,
+        bulk_slot=bulk_slot,
     )
     acq, use_fixed, hradc_flag = _build_acquisition_for_profile(profile, fmt)
     meas_bulk = hradc_flag == 2
@@ -150,7 +189,7 @@ def _build_workload_plan(
             acquisition=acq,
             metadata={"workload": workload, "profile": profile},
         )
-        return plan, "meas_Force_I_A"
+        return plan, "meas_Force_I_A", "Force", "I"
 
     if workload == "open_input_leakage":
         plan = ExperimentPlan(
@@ -180,7 +219,7 @@ def _build_workload_plan(
             acquisition=acq,
             metadata={"workload": workload, "profile": profile},
         )
-        return plan, "meas_Probe_I_A"
+        return plan, "meas_Probe_I_A", "Probe", "I"
 
     # MOSFET workloads (on-state, subthreshold, double sweep, host-looped VAR2 family).
     terminals = (
@@ -358,7 +397,7 @@ def _build_workload_plan(
         acquisition=acq,
         metadata={"workload": workload, "profile": profile},
     )
-    return plan, "meas_Drain_I_A"
+    return plan, "meas_Drain_I_A", "Drain", "I"
 
 
 def _dut_for_workload(
@@ -368,9 +407,19 @@ def _dut_for_workload(
     force_slot: int,
     sense_slot: int,
     expected_ohms: float,
+    gate_slot: int | None = None,
+    drain_slot: int | None = None,
+    source_slot: int | None = None,
+    bulk_slot: int | None = None,
 ) -> DUTModel:
     gate_s, drain_s, source_s, bulk_s, rf_s, rs_s = _slots_for_family(
-        family, force_slot, sense_slot
+        family,
+        force_slot,
+        sense_slot,
+        gate_slot=gate_slot,
+        drain_slot=drain_slot,
+        source_slot=source_slot,
+        bulk_slot=bulk_slot,
     )
     if workload == "resistor_1k":
         return ResistorDUT(slot_a=rf_s, slot_b=rs_s, resistance_ohm=expected_ohms)
@@ -385,39 +434,118 @@ def run_speed_benchmark(
     family: InstrumentFamily = InstrumentFamily.E5270B,
     out_dir: str | Path,
     presets: Sequence[str] = DEFAULT_BENCHMARK_PRESETS,
-    workloads: Sequence[str] = DEFAULT_BENCHMARK_WORKLOADS,
+    workloads: Sequence[str] | None = None,
+    fixture: str | None = None,
+    confirm_fixture: str | None = None,
     repeats: int = 2,
     confirm_sacrificial_load: bool = False,
     force_slot: int | None = None,
     sense_slot: int | None = None,
+    gate_slot: int | None = None,
+    drain_slot: int | None = None,
+    source_slot: int | None = None,
+    bulk_slot: int | None = None,
     expected_ohms: float = 1000.0,
     timing_scale: float = 0.005,
     noise_seed: int = 42,
 ) -> dict[str, Any]:
-    """Run reproducible speed/noise benchmarks and emit JSON + CSV reports."""
+    """Run reproducible speed/noise benchmarks and retain raw per-repeat RunStore evidence."""
     if repeats < 1 or isinstance(repeats, bool):
         raise ValueError(f"repeats must be int >= 1, got {repeats!r}")
     is_sim = is_sim_resource(resource)
-    if not is_sim and not confirm_sacrificial_load:
-        raise SafetyViolationError(
-            [
-                "Refusing to run speed benchmark on live VISA hardware without "
-                "--confirm-sacrificial-load"
-            ]
+    if not is_sim:
+        if not confirm_sacrificial_load:
+            raise SafetyViolationError(
+                [
+                    "Refusing to run speed benchmark on live VISA hardware without "
+                    "--confirm-sacrificial-load"
+                ]
+            )
+        if fixture not in BENCHMARK_FIXTURES:
+            raise SafetyViolationError(
+                [
+                    "Live speed benchmarks require one explicit --fixture "
+                    f"({', '.join(sorted(BENCHMARK_FIXTURES))}) per invocation to avoid "
+                    "energizing unconfirmed fixtures without a rewire checkpoint."
+                ]
+            )
+        if confirm_fixture != fixture:
+            raise SafetyViolationError(
+                [
+                    f"Live speed benchmark for fixture {fixture!r} requires explicit "
+                    f"--confirm-fixture {fixture} (got {confirm_fixture!r})."
+                ]
+            )
+        eff_workloads = (
+            tuple(workloads) if workloads is not None else BENCHMARK_FIXTURES[fixture]
         )
+        if not eff_workloads:
+            raise ValueError("workloads must be non-empty")
+        for wl in eff_workloads:
+            if wl not in WORKLOAD_TO_FIXTURE:
+                raise ValueError(
+                    f"Unsupported benchmark workload {wl!r}; expected one of "
+                    f"{DEFAULT_BENCHMARK_WORKLOADS}"
+                )
+            if WORKLOAD_TO_FIXTURE[wl] != fixture:
+                raise SafetyViolationError(
+                    [
+                        f"Workload {wl!r} requires fixture {WORKLOAD_TO_FIXTURE[wl]!r}, "
+                        f"which conflicts with confirmed live fixture {fixture!r}. "
+                        "Rewire and invoke separately per fixture."
+                    ]
+                )
+    else:
+        if workloads is not None:
+            eff_workloads = tuple(workloads)
+            if not eff_workloads:
+                raise ValueError("workloads must be non-empty")
+            for wl in eff_workloads:
+                if wl not in WORKLOAD_TO_FIXTURE:
+                    raise ValueError(
+                        f"Unsupported benchmark workload {wl!r}; expected one of "
+                        f"{DEFAULT_BENCHMARK_WORKLOADS}"
+                    )
+            if fixture is not None:
+                if fixture not in BENCHMARK_FIXTURES:
+                    raise ValueError(
+                        f"Unsupported benchmark fixture {fixture!r}; expected one of "
+                        f"{tuple(BENCHMARK_FIXTURES)}"
+                    )
+                for wl in eff_workloads:
+                    if WORKLOAD_TO_FIXTURE[wl] != fixture:
+                        raise ValueError(
+                            f"Workload {wl!r} does not belong to fixture {fixture!r}"
+                        )
+        elif fixture is not None:
+            if fixture not in BENCHMARK_FIXTURES:
+                raise ValueError(
+                    f"Unsupported benchmark fixture {fixture!r}; expected one of "
+                    f"{tuple(BENCHMARK_FIXTURES)}"
+                )
+            eff_workloads = BENCHMARK_FIXTURES[fixture]
+        else:
+            eff_workloads = DEFAULT_BENCHMARK_WORKLOADS
+
     default_force, default_sense = (1, 2) if family == InstrumentFamily.B1500 else (4, 5)
     eff_force_slot = default_force if force_slot is None else force_slot
     eff_sense_slot = default_sense if sense_slot is None else sense_slot
 
     out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
+    raw_runs_root = out_root / "raw_runs"
+    raw_runs_root.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
+    csv_rows: list[dict[str, Any]] = []
     env_meta = {
         "pyvar3_version": pyvar3.__version__,
         "python_version": sys.version,
         "platform": platform.platform(),
         "resource": resource,
         "family": family.value,
+        "fixture": fixture,
+        "confirm_fixture": confirm_fixture,
+        "workloads": list(eff_workloads),
+        "raw_runs_dir": str(raw_runs_root),
         "is_simulated": is_sim,
         "hardware_parity_verified": False,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -425,125 +553,230 @@ def run_speed_benchmark(
         "repeats": repeats,
     }
 
-    with tempfile.TemporaryDirectory(prefix="pyvar3_bench_") as tmp_runs:
-        for workload in workloads:
-            dut = _dut_for_workload(
+    for workload in eff_workloads:
+        dut = _dut_for_workload(
+            workload,
+            family,
+            force_slot=eff_force_slot,
+            sense_slot=eff_sense_slot,
+            expected_ohms=expected_ohms,
+            gate_slot=gate_slot,
+            drain_slot=drain_slot,
+            source_slot=source_slot,
+            bulk_slot=bulk_slot,
+        )
+        for profile in presets:
+            plan, target_col, target_role, target_suffix = _build_workload_plan(
                 workload,
+                profile,
                 family,
                 force_slot=eff_force_slot,
                 sense_slot=eff_sense_slot,
-                expected_ohms=expected_ohms,
+                gate_slot=gate_slot,
+                drain_slot=drain_slot,
+                source_slot=source_slot,
+                bulk_slot=bulk_slot,
             )
-            for profile in presets:
-                plan, target_col = _build_workload_plan(
-                    workload,
-                    profile,
-                    family,
-                    force_slot=eff_force_slot,
-                    sense_slot=eff_sense_slot,
-                )
-                repeat_timings: list[dict[str, Any]] = []
-                repeat_traces: list[np.ndarray] = []
-                hysteresis_deltas: list[float] = []
-                sim_eligible: bool | None = None
-                total_points = 0
-                dv_elided_last = 0
+            repeat_timings: list[dict[str, Any]] = []
+            repeat_records: list[dict[str, Any]] = []
+            repeat_traces: list[np.ndarray] = []
+            hysteresis_deltas: list[float] = []
+            raw_run_dirs: list[str] = []
+            usable_counts: list[int] = []
+            invalid_total = 0
+            comp_total = 0
+            sim_eligible: bool | None = None
+            total_points = 0
+            dv_elided_last = 0
 
-                for rep in range(repeats):
-                    if is_sim:
-                        def _make_sim_transport(
-                            _res: str,
-                            _to: Any,
-                            *,
-                            _dut: DUTModel = dut,
-                            _seed: int = noise_seed + rep,
-                        ) -> MockVisaTransport:
-                            return MockVisaTransport(
-                                FlexInstrumentEmulator(
-                                    family=family,
-                                    dut=_dut,
-                                    simulate_adc_timing=True,
-                                    timing_scale=timing_scale,
-                                    noise_seed=_seed,
-                                )
+            for rep in range(repeats):
+                if is_sim:
+                    def _make_sim_transport(
+                        _res: str,
+                        _to: Any,
+                        *,
+                        _dut: DUTModel = dut,
+                        _seed: int = noise_seed + rep,
+                    ) -> MockVisaTransport:
+                        return MockVisaTransport(
+                            FlexInstrumentEmulator(
+                                family=family,
+                                dut=_dut,
+                                simulate_adc_timing=True,
+                                timing_scale=timing_scale,
+                                noise_seed=_seed,
                             )
-
-                        backend = (
-                            E5270BBackend(resource, transport_factory=_make_sim_transport)
-                            if family == InstrumentFamily.E5270B
-                            else B1500Backend(resource, transport_factory=_make_sim_transport)
-                        )
-                    else:
-                        backend = (
-                            E5270BBackend(resource)
-                            if family == InstrumentFamily.E5270B
-                            else B1500Backend(resource)
                         )
 
-                    res = SweepEngine(backend).run(
-                        plan,
-                        Path(tmp_runs) / f"{workload}_{profile}_{rep}",
+                    backend = (
+                        E5270BBackend(resource, transport_factory=_make_sim_transport)
+                        if family == InstrumentFamily.E5270B
+                        else B1500Backend(resource, transport_factory=_make_sim_transport)
                     )
-                    assert res.timing_summary is not None
-                    repeat_timings.append(res.timing_summary.to_dict())
-                    dv_elided_last = res.timing_summary.dv_commands_elided
+                else:
+                    backend = (
+                        E5270BBackend(resource)
+                        if family == InstrumentFamily.E5270B
+                        else B1500Backend(resource)
+                    )
 
-                    rec = RunStore.recover(res.run_dir)
-                    eff = rec.manifest.get("effective_plan", {})
-                    if isinstance(eff, dict):
-                        sim_eligible = eff.get("simultaneous_measurement_eligible")
-                    df = rec.dataframe
-                    total_points = len(df)
-                    if target_col in df.columns and len(df) > 0:
-                        vals = df[target_col].to_numpy(dtype=float)
-                        repeat_traces.append(vals)
-                        if workload == "mosfet_double_sweep" and len(vals) % 2 == 0:
-                            half = len(vals) // 2
-                            fwd = vals[:half]
-                            rev = vals[half:][::-1]
-                            hysteresis_deltas.append(float(np.nanmax(np.abs(fwd - rev))))
+                rep_root = raw_runs_root / f"{workload}_{profile}_rep{rep:02d}"
+                res = SweepEngine(backend).run(plan, rep_root)
+                assert res.timing_summary is not None
+                t_dict = res.timing_summary.to_dict()
+                repeat_timings.append(t_dict)
+                dv_elided_last = res.timing_summary.dv_commands_elided
+                rel_dir = str(res.run_dir.relative_to(out_root))
+                raw_run_dirs.append(rel_dir)
 
-                def _mean(key: str) -> float:
-                    return float(np.mean([t[key] for t in repeat_timings]))
+                rec = RunStore.recover(res.run_dir)
+                eff = rec.manifest.get("effective_plan", {})
+                if isinstance(eff, dict):
+                    sim_eligible = eff.get("simultaneous_measurement_eligible")
+                df = rec.dataframe
+                total_points = len(df)
+                usable_cnt = 0
+                inv_cnt = 0
+                comp_hit_cnt = 0
+                hyst_val: float | None = None
+                if target_col in df.columns and len(df) > 0:
+                    vals = df[target_col].to_numpy(dtype=float)
+                    finite_mask = np.isfinite(vals)
+                    pt_valid = (
+                        df["is_point_valid"].to_numpy(dtype=bool)
+                        if "is_point_valid" in df.columns
+                        else np.ones(len(df), dtype=bool)
+                    )
+                    valid_col = f"valid_{target_role}_{target_suffix}"
+                    ch_valid = (
+                        df[valid_col].to_numpy(dtype=bool)
+                        if valid_col in df.columns
+                        else np.ones(len(df), dtype=bool)
+                    )
+                    comp_col = f"comp_{target_role}_{target_suffix}"
+                    comp_hits = (
+                        df[comp_col].to_numpy(dtype=bool)
+                        if comp_col in df.columns
+                        else np.zeros(len(df), dtype=bool)
+                    )
+                    valid_reading_mask = finite_mask & pt_valid & ch_valid
+                    usable_mask = valid_reading_mask & (~comp_hits)
+                    inv_cnt = int(np.sum(~valid_reading_mask))
+                    comp_hit_cnt = int(np.sum(comp_hits))
+                    usable_cnt = int(np.sum(usable_mask))
+                    masked_vals = np.where(usable_mask, vals, np.nan)
+                    repeat_traces.append(masked_vals)
+                    if workload == "mosfet_double_sweep" and len(masked_vals) % 2 == 0:
+                        half = len(masked_vals) // 2
+                        fwd = masked_vals[:half]
+                        rev = masked_vals[half:][::-1]
+                        diffs = np.abs(fwd - rev)
+                        finite_diffs = diffs[np.isfinite(diffs)]
+                        if finite_diffs.size > 0:
+                            hyst_val = float(np.max(finite_diffs))
+                            hysteresis_deltas.append(hyst_val)
 
-                mean_total_s = _mean("total_wall_s")
-                pts_per_s = (total_points / mean_total_s) if mean_total_s > 0.0 else math.nan
-                noise_std_a: float | None = None
-                noise_iqr_a: float | None = None
-                if len(repeat_traces) >= 2 and all(
-                    len(tr) == len(repeat_traces[0]) for tr in repeat_traces
-                ):
-                    mat = np.vstack(repeat_traces)
-                    point_stds = np.nanstd(mat, axis=0, ddof=1)
-                    q75, q25 = np.nanpercentile(mat, [75, 25], axis=0)
-                    noise_std_a = float(np.nanmedian(point_stds))
-                    noise_iqr_a = float(np.nanmedian(q75 - q25))
-
-                rows.append(
+                usable_counts.append(usable_cnt)
+                invalid_total += inv_cnt
+                comp_total += comp_hit_cnt
+                rep_acq_s = t_dict["acquisition_s"]
+                rep_act_s = (
+                    t_dict["outer_bias_s"]
+                    + t_dict["acquisition_s"]
+                    + t_dict["readback_parse_s"]
+                )
+                rep_wall_s = t_dict["total_wall_s"]
+                repeat_records.append(
                     {
-                        "workload": workload,
-                        "profile": profile,
-                        "simultaneous_eligible": sim_eligible,
+                        "repeat_index": rep,
+                        "run_id": res.run_id,
+                        "run_dir": rel_dir,
+                        "final_state": res.final_state,
                         "total_points": total_points,
-                        "total_wall_s": mean_total_s,
-                        "points_per_s": pts_per_s,
-                        "config_s": _mean("config_s"),
-                        "outer_bias_s": _mean("outer_bias_s"),
-                        "acquisition_s": _mean("acquisition_s"),
-                        "readback_parse_s": _mean("readback_parse_s"),
-                        "persistence_s": _mean("persistence_s"),
-                        "shutdown_s": _mean("shutdown_s"),
-                        "dv_commands_elided": dv_elided_last,
-                        "median_repeat_std_a": noise_std_a,
-                        "median_repeat_iqr_a": noise_iqr_a,
-                        "max_hysteresis_delta_a": (
-                            float(np.mean(hysteresis_deltas)) if hysteresis_deltas else None
+                        "usable_points": usable_cnt,
+                        "invalid_points": inv_cnt,
+                        "compliance_hit_points": comp_hit_cnt,
+                        "timing": t_dict,
+                        "acquisition_points_per_s": (
+                            (total_points / rep_acq_s) if rep_acq_s > 0.0 else None
                         ),
+                        "sweep_active_points_per_s": (
+                            (total_points / rep_act_s) if rep_act_s > 0.0 else None
+                        ),
+                        "end_to_end_points_per_s": (
+                            (total_points / rep_wall_s) if rep_wall_s > 0.0 else None
+                        ),
+                        "hysteresis_delta_a": hyst_val,
                     }
                 )
 
+            def _mean(key: str) -> float:
+                return float(np.mean([t[key] for t in repeat_timings]))
+
+            mean_total_s = _mean("total_wall_s")
+            mean_acq_s = _mean("acquisition_s")
+            mean_outer_s = _mean("outer_bias_s")
+            mean_parse_s = _mean("readback_parse_s")
+            mean_sweep_active_s = mean_outer_s + mean_acq_s + mean_parse_s
+            pts_per_s = (total_points / mean_total_s) if mean_total_s > 0.0 else math.nan
+            acq_pts_per_s = (total_points / mean_acq_s) if mean_acq_s > 0.0 else None
+            act_pts_per_s = (
+                (total_points / mean_sweep_active_s) if mean_sweep_active_s > 0.0 else None
+            )
+            noise_std_a: float | None = None
+            noise_iqr_a: float | None = None
+            if len(repeat_traces) >= 2 and all(
+                len(tr) == len(repeat_traces[0]) for tr in repeat_traces
+            ):
+                mat = np.vstack(repeat_traces)
+                valid_per_col = np.sum(np.isfinite(mat), axis=0)
+                good_cols = mat[:, valid_per_col >= 2]
+                if good_cols.shape[1] > 0:
+                    point_stds = np.nanstd(good_cols, axis=0, ddof=1)
+                    q75, q25 = np.nanpercentile(good_cols, [75, 25], axis=0)
+                    noise_std_a = float(np.nanmedian(point_stds))
+                    noise_iqr_a = float(np.nanmedian(q75 - q25))
+
+            summary_row = {
+                "workload": workload,
+                "fixture": WORKLOAD_TO_FIXTURE[workload],
+                "profile": profile,
+                "simultaneous_eligible": sim_eligible,
+                "total_points": total_points,
+                "usable_points_mean": float(np.mean(usable_counts)) if usable_counts else 0.0,
+                "invalid_points_total": invalid_total,
+                "compliance_limited_points_total": comp_total,
+                "total_wall_s": mean_total_s,
+                "end_to_end_wall_s": mean_total_s,
+                "points_per_s": pts_per_s,
+                "end_to_end_points_per_s": pts_per_s,
+                "config_s": _mean("config_s"),
+                "outer_bias_s": mean_outer_s,
+                "acquisition_s": mean_acq_s,
+                "acquisition_points_per_s": acq_pts_per_s,
+                "sweep_active_s": mean_sweep_active_s,
+                "sweep_active_points_per_s": act_pts_per_s,
+                "readback_parse_s": mean_parse_s,
+                "persistence_s": _mean("persistence_s"),
+                "shutdown_s": _mean("shutdown_s"),
+                "dv_commands_elided": dv_elided_last,
+                "median_repeat_std_a": noise_std_a,
+                "median_repeat_iqr_a": noise_iqr_a,
+                "max_hysteresis_delta_a": (
+                    float(np.mean(hysteresis_deltas)) if hysteresis_deltas else None
+                ),
+            }
+            json_row = dict(summary_row)
+            json_row["raw_run_dirs"] = raw_run_dirs
+            json_row["repeats"] = repeat_records
+            rows.append(json_row)
+
+            csv_row = dict(summary_row)
+            csv_row["raw_run_dirs"] = ";".join(raw_run_dirs)
+            csv_rows.append(csv_row)
+
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "environment": env_meta,
         "results": rows,
     }
@@ -551,13 +784,11 @@ def run_speed_benchmark(
     csv_path = out_root / "benchmark_summary.csv"
     _atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False))
 
-    fieldnames = list(rows[0].keys()) if rows else []
-    import io
-
+    fieldnames = list(csv_rows[0].keys()) if csv_rows else []
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(csv_rows)
     _atomic_write_text(csv_path, buf.getvalue())
     report["json_path"] = str(json_path)
     report["csv_path"] = str(csv_path)

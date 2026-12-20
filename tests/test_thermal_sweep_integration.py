@@ -193,32 +193,68 @@ def test_coupled_controlled_sweep_smu_off_between_temps_and_recovery(tmp_path: P
     assert set(df_exp["temp_A_status"].unique()) == {"000"}
 
 
+def _install_sync_drift_after_sweep(
+    smu_backend: E5270BBackend,
+    m_emu: Model335Emulator,
+    m_backend: Model335Backend,
+    offset_k: float,
+    *,
+    once: bool = False,
+) -> dict[str, bool]:
+    """Inject drift synchronously as ``execute_inner_sweep`` returns and wait for polls."""
+    lock = threading.Lock()
+    state = {"polls": 0, "target": None}
+    fired = {"done": False, "cleared": False}
+    synced = threading.Event()
+    orig_poll = m_backend.poll_once
+    orig_exec = smu_backend.execute_inner_sweep
+
+    def _wrapped_poll(*args, **kwargs):
+        snap = orig_poll(*args, **kwargs)
+        with lock:
+            state["polls"] += 1
+            if state["target"] is not None and state["polls"] >= state["target"]:
+                synced.set()
+        return snap
+
+    def _wrapped_exec(*args, **kwargs):
+        outcome = orig_exec(*args, **kwargs)
+        if not once or not fired["done"]:
+            fired["done"] = True
+            m_emu.set_drift_offset(offset_k)
+            with lock:
+                # Wait for 2 completed polls after injection so ThermalMonitor has
+                # already published the drifted snapshot before post_snap reads it.
+                state["target"] = state["polls"] + 2
+                synced.clear()
+            if not synced.wait(timeout=2.0):
+                raise TimeoutError("Timed out waiting for ThermalMonitor to poll injected drift")
+        return outcome
+
+    m_backend.poll_once = _wrapped_poll  # type: ignore[method-assign]
+    smu_backend.execute_inner_sweep = _wrapped_exec  # type: ignore[method-assign]
+    return fired
+
+
 def test_drift_policies_fail_mark_invalid_and_pause_and_restabilize(tmp_path: Path) -> None:
     # 1. mark_invalid marks thermal_drift_ok=False and completes.
     p_mark = _thermal_plan(setpoints_k=(300.0,), drift_policy="mark_invalid", tolerance_k=0.2)
     _s1, m1, _st1, _mt1, sb1, mb1 = _coupled_backends()
     m1.set_drift_offset(0.0)
-    # Wait: use monitor_only/controlled — trigger drift right after initial stabilization via hook!
-    def _inject_on_arm() -> None:
-        m1.set_drift_offset(5.0)
-
-    res_mark = SweepEngine(sb1, thermal_backend=mb1).run(
-        p_mark, tmp_path / "mark", on_xe_in_flight=_inject_on_arm
-    )
+    _install_sync_drift_after_sweep(sb1, m1, mb1, 5.0)
+    res_mark = SweepEngine(sb1, thermal_backend=mb1).run(p_mark, tmp_path / "mark")
     assert res_mark.final_state == "COMPLETED"
     rec_mark = RunStore.recover(res_mark.run_dir)
     assert rec_mark.is_clean is True
+    assert bool(rec_mark.dataframe["thermal_drift_ok"].any()) is False
 
     # 2. fail policy raises ThermalFaultError after electrical safe shutdown.
     p_fail = _thermal_plan(setpoints_k=(300.0,), drift_policy="fail", tolerance_k=0.2)
-    _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends(smu_step_delay_s=0.01)
+    _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends()
+    _install_sync_drift_after_sweep(sb2, m2, mb2, 5.0)
 
     with pytest.raises(ThermalFaultError, match="drift"):
-        SweepEngine(sb2, thermal_backend=mb2).run(
-            p_fail,
-            tmp_path / "fail",
-            on_xe_in_flight=lambda: m2.set_drift_offset(5.0),
-        )
+        SweepEngine(sb2, thermal_backend=mb2).run(p_fail, tmp_path / "fail")
 
     # 3. pause_and_restabilize shuts down SMU, re-stabilizes once drift clears, and completes!
     p_pause = _thermal_plan(
@@ -227,19 +263,21 @@ def test_drift_policies_fail_mark_invalid_and_pause_and_restabilize(tmp_path: Pa
         tolerance_k=0.5,
         dwell_s=0.06,
     )
-    _s3, m3, st3, _mt3, sb3, mb3 = _coupled_backends(smu_step_delay_s=0.01)
-    fired = {"done": False}
+    _s3, m3, st3, _mt3, sb3, mb3 = _coupled_backends()
+    fired = _install_sync_drift_after_sweep(sb3, m3, mb3, 3.0, once=True)
+    orig_write = st3.write
 
-    def _pulse_drift() -> None:
-        if not fired["done"]:
-            fired["done"] = True
-            m3.set_drift_offset(3.0)
-            threading.Timer(0.15, lambda: m3.set_drift_offset(0.0)).start()
+    def _clear_on_pause_cl(cmd: str) -> None:
+        orig_write(cmd)
+        if fired["done"] and not fired["cleared"] and cmd.strip() == "CL":
+            fired["cleared"] = True
+            m3.set_drift_offset(0.0)
 
-    res_pause = SweepEngine(sb3, thermal_backend=mb3).run(
-        p_pause, tmp_path / "pause", on_xe_in_flight=_pulse_drift
-    )
+    st3.write = _clear_on_pause_cl  # type: ignore[method-assign]
+
+    res_pause = SweepEngine(sb3, thermal_backend=mb3).run(p_pause, tmp_path / "pause")
     assert res_pause.final_state == "COMPLETED"
+    assert fired["cleared"] is True
     assert len(res_pause.stabilization_reports) >= 2
     writes3 = [cmd for op, cmd in st3.history if op == "WRITE"]
     assert writes3.count("XE") >= 2

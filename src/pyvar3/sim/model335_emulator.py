@@ -151,35 +151,48 @@ class Model335Emulator:
 
         active_lp_id, loop = _select_active_loop()
         dt_sim = wall_dt * self.time_scale
-        sub_steps = max(1, min(200, int(math.ceil(dt_sim / 0.05))))
-        h = dt_sim / sub_steps
         omega = 2.0 * math.pi * self.natural_freq_hz
         zeta = self.damping_ratio
+        max_h = min(0.05, 0.25 / max(omega, 1.0))
 
         self._ramping_by_loop[1] = False
         self._ramping_by_loop[2] = False
         if loop is not None and active_lp_id is not None:
-            for _ in range(sub_steps):
-                target = loop.setpoint
-                if loop.ramp_enabled and loop.ramp_rate_k_per_min > 0.0:
-                    max_step = (loop.ramp_rate_k_per_min / 60.0) * h
-                    diff = target - self._eff_target_k
-                    if abs(diff) <= max_step:
-                        self._eff_target_k = target
-                        self._ramping_by_loop[active_lp_id] = False
-                    else:
-                        self._eff_target_k += math.copysign(max_step, diff)
-                        self._ramping_by_loop[active_lp_id] = True
-                else:
+            prev_eff_target = self._eff_target_k
+            target = loop.setpoint
+            is_still_ramping = False
+            if loop.ramp_enabled and loop.ramp_rate_k_per_min > 0.0:
+                max_step = (loop.ramp_rate_k_per_min / 60.0) * dt_sim
+                diff = target - prev_eff_target
+                if abs(diff) <= max_step:
                     self._eff_target_k = target
-                    self._ramping_by_loop[active_lp_id] = False
+                else:
+                    self._eff_target_k = prev_eff_target + math.copysign(max_step, diff)
+                    is_still_ramping = True
+            else:
+                self._eff_target_k = target
+            self._ramping_by_loop[active_lp_id] = is_still_ramping
 
-                accel = (
-                    (omega**2) * (self._eff_target_k - self._temp_k)
-                    - 2.0 * zeta * omega * self._vel_k_s
-                )
-                self._vel_k_s += accel * h
-                self._temp_k = max(1.0, self._temp_k + self._vel_k_s * h)
+            decay_rate = max(0.05, zeta * omega)
+            settle_dt = 15.0 / decay_rate
+            # Prevent explicit-Euler blow-up on CI stalls where wall_dt spikes at high time_scale:
+            # after >=15 damping time constants at a fixed target, the damped stage has settled.
+            if not is_still_ramping and dt_sim >= settle_dt:
+                self._temp_k = max(1.0, self._eff_target_k)
+                self._vel_k_s = 0.0
+            else:
+                sim_span = min(dt_sim, settle_dt)
+                sub_steps = max(1, min(2000, int(math.ceil(sim_span / max_h))))
+                h = min(max_h, sim_span / sub_steps)
+                for step_i in range(1, sub_steps + 1):
+                    frac = step_i / sub_steps
+                    cur_target = prev_eff_target + (self._eff_target_k - prev_eff_target) * frac
+                    accel = (
+                        (omega**2) * (cur_target - self._temp_k)
+                        - 2.0 * zeta * omega * self._vel_k_s
+                    )
+                    self._vel_k_s += accel * h
+                    self._temp_k = max(1.0, self._temp_k + self._vel_k_s * h)
 
         drift = self._drift_offset_k
         if self._active_drift is not None:

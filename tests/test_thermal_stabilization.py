@@ -258,3 +258,17 @@ def test_stabilizer_resets_dwell_on_sampling_gap_and_insufficient_window() -> No
     # Must re-accumulate full window before dwelling again.
     assert stab.evaluate(_snap(9, 14.0, 100.0), now_s=14.0).reason == "insufficient_slope_window"
     assert stab.evaluate(_snap(10, 15.0, 100.0), now_s=15.0).reason == "dwelling"
+
+
+def test_model335_emulator_remains_stable_across_large_ci_stall() -> None:
+    emu = Model335Emulator(
+        initial_temp_k=300.0,
+        natural_freq_hz=0.8,
+        damping_ratio=0.9,
+        time_scale=400.0,
+    )
+    emu.loops[1].setpoint = 120.0
+    # Simulate a 0.5 s wall-clock runner stall (dt_sim = 200 s, which previously blew up Euler).
+    emu._last_update_s -= 0.5
+    reading = emu._current_temp_locked("A")
+    assert reading == pytest.approx(120.0, abs=0.05)

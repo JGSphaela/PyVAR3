@@ -57,12 +57,31 @@ def export_derivative_csv(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     df = report.dataframe.copy()
+    manifest = report.manifest
+    status = report.status
     if not include_invalid and not df.empty:
         valid_cols = [c for c in df.columns if c.startswith("valid_")]
+        temp_valid_cols = [
+            c for c in df.columns if c.startswith("temp_") and c.endswith("_valid")
+        ]
+        temp_alarm_cols = [
+            c
+            for c in df.columns
+            if c.startswith("temp_") and c.endswith(("_alarm_high", "_alarm_low"))
+        ]
+        has_drift_ok = "thermal_drift_ok" in df.columns
+        has_stab = "thermal_stabilized" in df.columns
         has_pt_valid = "is_point_valid" in df.columns
         needs_reconstruct = (not has_pt_valid) or bool(df["is_point_valid"].isna().any())
         legacy_pt_valid = reconstruct_legacy_point_validity(report) if needs_reconstruct else None
-        if has_pt_valid or legacy_pt_valid is not None or valid_cols:
+        if (
+            has_pt_valid
+            or legacy_pt_valid is not None
+            or valid_cols
+            or temp_valid_cols
+            or temp_alarm_cols
+            or has_drift_ok
+        ):
             if legacy_pt_valid is not None:
                 mask = legacy_pt_valid.fillna(bool(allow_unverified_legacy_validity)).astype(bool)
             elif has_pt_valid:
@@ -71,10 +90,28 @@ def export_derivative_csv(
                 mask = pd.Series(True, index=df.index, dtype=bool)
             if valid_cols:
                 mask = mask & df[valid_cols].fillna(False).astype(bool).all(axis=1)
+            if temp_valid_cols:
+                mask = mask & df[temp_valid_cols].fillna(False).astype(bool).all(axis=1)
+            if temp_alarm_cols:
+                mask = mask & (~df[temp_alarm_cols].fillna(True).astype(bool).any(axis=1))
+            if has_drift_ok:
+                mask = mask & df["thermal_drift_ok"].fillna(False).astype(bool)
+            th_raw = manifest.get("thermal") if isinstance(manifest.get("thermal"), dict) else None
+            req_raw = manifest.get("requested_plan")
+            req_th = (
+                req_raw.get("thermal")
+                if isinstance(req_raw, dict) and isinstance(req_raw.get("thermal"), dict)
+                else None
+            )
+            th_mode = (
+                th_raw.get("mode")
+                if th_raw is not None
+                else (req_th.get("mode") if req_th is not None else None)
+            )
+            if th_mode == "controlled_sweep" and has_stab:
+                mask = mask & df["thermal_stabilized"].fillna(False).astype(bool)
             df = df.loc[mask].copy()
 
-    manifest = report.manifest
-    status = report.status
     eff_raw = manifest.get("effective_plan")
     eff_plan = eff_raw if isinstance(eff_raw, dict) else {}
     inv_raw = manifest.get("inventory")
@@ -96,6 +133,8 @@ def export_derivative_csv(
     }
     if report.manifest_valid and isinstance(manifest.get("thermal"), dict):
         header_meta["thermal"] = manifest["thermal"]
+    if report.manifest_valid and isinstance(manifest.get("execution_provenance"), dict):
+        header_meta["execution_provenance"] = dict(manifest["execution_provenance"])
 
     lines = [
         "# PyVAR3 v2 Derivative Export",

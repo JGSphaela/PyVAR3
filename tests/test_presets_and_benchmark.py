@@ -488,4 +488,114 @@ def test_benchmark_live_fixture_gate_retention_masking_and_timing(
     assert row["acquisition_points_per_s"] is not None
     assert row["sweep_active_points_per_s"] is not None
     assert row["end_to_end_points_per_s"] == pytest.approx(row["points_per_s"])
+    assert row["end_to_end_wall_s"] >= row["engine_wall_s"]
     assert row["acquisition_points_per_s"] >= row["end_to_end_points_per_s"]
+
+
+def test_acquisition_replace_strict_bool_hysteresis_and_abort_timing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.exceptions import MeasurementAbortedError
+    from pyvar3.instruments.safety import CancellationToken
+
+    # 1. dataclasses.replace() preserves implicit preset fields instead of flipping mode 2 -> 0.
+    inv = default_lab_e5270b_inventory()
+    base_acq = AcquisitionSettings(preset="balanced", adc_n=4, output_format=21)
+    held_acq = dc_replace(base_acq, hold_s=0.1)
+    c_held = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=held_acq,
+            gate_i_rng=-14,
+            drain_i_rng=-18,
+            outer_drain=(0.5,),
+        ),
+        inv,
+    )
+    assert c_held.execution_config.hsadc_mode == 2
+    assert c_held.execution_config.hsadc_n == 4
+
+    explicit_zero = dc_replace(base_acq, adc_mode=0)
+    c_zero = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=explicit_zero,
+            gate_i_rng=-14,
+            drain_i_rng=-18,
+            outer_drain=(0.5,),
+        ),
+        inv,
+    )
+    assert c_zero.execution_config.hsadc_mode == 0
+    assert c_zero.execution_config.hsadc_n == 4
+
+    preset_then_n = dc_replace(AcquisitionSettings(preset="balanced", output_format=21), adc_n=4)
+    c_pn = PlanCompiler.compile(
+        _base_mosfet_plan(
+            acquisition=preset_then_n,
+            gate_i_rng=-14,
+            drain_i_rng=-18,
+            outer_drain=(0.5,),
+        ),
+        inv,
+    )
+    assert c_pn.execution_config.hsadc_mode == 2
+    assert c_pn.execution_config.hsadc_n == 4
+
+    # 2. Non-bool confirm_sacrificial_load must be rejected before opening resources.
+    with pytest.raises(ValueError, match="bool"):
+        run_speed_benchmark(
+            "GPIB0::17::INSTR",
+            family=InstrumentFamily.E5270B,
+            out_dir=tmp_path / "bad_confirm",
+            confirm_sacrificial_load="false",  # type: ignore[arg-type]
+            fixture="resistor_1k",
+            confirm_fixture="resistor_1k",
+            repeats=1,
+        )
+
+    # 3. Benchmark distinguishes worst hysteresis vs mean of per-repeat maxima.
+    orig_recover = RunStore.recover
+    rep_counter = {"n": 0}
+
+    def _skew_hyst(run_dir):
+        rec = orig_recover(run_dir)
+        df = rec.dataframe.copy()
+        if "meas_Drain_I_A" in df.columns and len(df) >= 2:
+            idx = rep_counter["n"]
+            rep_counter["n"] += 1
+            df["meas_Drain_I_A"] = 0.0
+            df.loc[df.index[0], "meas_Drain_I_A"] = 0.0
+            df.loc[df.index[-1], "meas_Drain_I_A"] = 1.0 if idx == 0 else 3.0
+        return dc_replace(rec, dataframe=df)
+
+    monkeypatch.setattr(RunStore, "recover", staticmethod(_skew_hyst))
+    h_rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=tmp_path / "bench_hyst",
+        presets=("fast",),
+        workloads=("mosfet_double_sweep",),
+        repeats=2,
+        timing_scale=0.002,
+    )
+    monkeypatch.setattr(RunStore, "recover", orig_recover)
+    h_row = h_rep["results"][0]
+    assert h_row["max_hysteresis_delta_a"] == pytest.approx(3.0)
+    assert h_row["mean_repeat_max_hysteresis_delta_a"] == pytest.approx(2.0)
+
+    # 4. Non-thermal aborted run retains timing_summary in status.json.
+    plan = _base_mosfet_plan(
+        acquisition=AcquisitionSettings(preset="fast", output_format=21),
+        outer_drain=(0.1, 0.5),
+    )
+    tok = CancellationToken()
+    tok.request_active_abort("abort timing check")
+    with pytest.raises(MeasurementAbortedError) as ab_exc:
+        SweepEngine(E5270BBackend("sim://e5270b")).run(
+            plan, tmp_path / "nonthermal_abort", cancel_token=tok
+        )
+    assert ab_exc.value.run_dir is not None
+    rec_ab = RunStore.recover(ab_exc.value.run_dir)
+    assert isinstance(rec_ab.status.get("timing_summary"), dict)
+    assert "total_wall_s" in rec_ab.status["timing_summary"]

@@ -32,6 +32,8 @@ def _snap(
     temp_k: float,
     *,
     rdgst: int = 0,
+    alarm_high: bool = False,
+    alarm_low: bool = False,
     is_ramping: bool = False,
     heater_status: HeaterStatus = HeaterStatus.NO_ERROR,
     comm_ok: bool = True,
@@ -55,6 +57,8 @@ def _snap(
                 timestamp_utc=now_utc,
                 monotonic_s=mono_s,
                 sequence_id=seq,
+                alarm_high=alarm_high,
+                alarm_low=alarm_low,
             )
         },
         control_loop=1,
@@ -272,3 +276,83 @@ def test_model335_emulator_remains_stable_across_large_ci_stall() -> None:
     emu._last_update_s -= 0.5
     reading = emu._current_temp_locked("A")
     assert reading == pytest.approx(120.0, abs=0.05)
+
+
+def test_wait_for_stabilization_drains_history_and_catches_excursion_gap_and_alarm() -> None:
+    import time
+
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.2,
+        max_slope_k_per_min=5.0,
+        slope_window_s=2.0,
+        min_slope_samples=2,
+        min_slope_span_s=0.1,
+        dwell_s=0.3,
+        timeout_s=1.0,
+        max_sample_age_s=2.0,
+        require_ramp_complete=False,
+    )
+
+    class _FakeMonitor:
+        def __init__(self, batches: list[tuple[list[ThermalSnapshot], bool]]) -> None:
+            self._batches = list(batches)
+            self._latest: ThermalSnapshot | None = None
+            self._idx = 0
+
+        def get_latest_snapshot(self) -> ThermalSnapshot | None:
+            return self._latest
+
+        def wait_for_fresh_snapshot(self, *, after_sequence_id, timeout_s, wake_event=None):
+            if self._idx >= len(self._batches):
+                return None
+            snaps, _ov = self._batches[self._idx]
+            return snaps[-1] if snaps else None
+
+        def get_snapshots_since(self, after_sequence_id: int):
+            snaps, ov = self._batches[self._idx]
+            self._idx += 1
+            return tuple(s for s in snaps if s.sequence_id > after_sequence_id), ov
+
+    t0 = time.monotonic()
+    # Batch 1 establishes dwell; Batch 2 hides a 100 -> 105 -> 100 K excursion before latest.
+    batch1 = [_snap(1, t0, 100.0), _snap(2, t0 + 0.15, 100.0)]
+    batch2 = [
+        _snap(3, t0 + 0.25, 105.0),
+        _snap(4, t0 + 0.35, 100.0),
+        _snap(5, t0 + 0.50, 100.0),
+    ]
+    reasons: list[str] = []
+    mon_exc = _FakeMonitor([(batch1, False), (batch2, False)])
+    with pytest.raises(ThermalTimeoutError):
+        wait_for_stabilization(
+            mon_exc,  # type: ignore[arg-type]
+            100.0,
+            pol,
+            control_channel="A",
+            on_sample=lambda _s, st: reasons.append(st.reason),
+        )
+    assert "tolerance_exceeded" in reasons
+
+    # Ring-buffer overflow and missing sequence gaps reset dwell.
+    ov_reasons: list[str] = []
+    batch_ov = [_snap(10, t0 + 0.45, 100.0)]
+    mon_ov = _FakeMonitor([(batch1, False), (batch_ov, True)])
+    with pytest.raises(ThermalTimeoutError) as ov_exc:
+        wait_for_stabilization(
+            mon_ov,  # type: ignore[arg-type]
+            100.0,
+            pol,
+            control_channel="A",
+            on_sample=lambda _s, st: ov_reasons.append(st.reason),
+        )
+    assert "dwell_resets=1" in str(ov_exc.value)
+
+    # Active ALARMST? alarm resets dwell and fails stabilization with ThermalFaultError.
+    mon_alarm = _FakeMonitor([([_snap(1, t0, 100.0, alarm_high=True)], False)])
+    with pytest.raises(ThermalFaultError, match="temperature_alarm"):
+        wait_for_stabilization(
+            mon_alarm,  # type: ignore[arg-type]
+            100.0,
+            pol,
+            control_channel="A",
+        )

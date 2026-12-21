@@ -23,6 +23,10 @@ EXPERIMENT_SCHEMA_VERSION = 2
 
 _UNSET: Any = object()
 
+
+class _ImplicitInt(int):
+    """Int subclass marking preset/default-populated values across dataclass replace()."""
+
 _PLAN_ALLOWED_KEYS = frozenset(
     {
         "schema_version",
@@ -663,8 +667,8 @@ class AcquisitionSettings:
         raw_mode = self.adc_mode
         raw_n = self.adc_n
         raw_az = self.auto_zero
-        mode_explicit = raw_mode is not _UNSET
-        n_explicit = raw_n is not _UNSET
+        mode_explicit = raw_mode is not _UNSET and not isinstance(raw_mode, _ImplicitInt)
+        n_explicit = raw_n is not _UNSET and not isinstance(raw_n, _ImplicitInt)
         az_explicit = raw_az is not _UNSET
 
         spec = None
@@ -677,8 +681,8 @@ class AcquisitionSettings:
             except ValueError:
                 spec = None
 
-        object.__setattr__(self, "adc_mode", raw_mode if mode_explicit else 0)
-        object.__setattr__(self, "adc_n", raw_n if n_explicit else 1)
+        object.__setattr__(self, "adc_mode", raw_mode if mode_explicit else _ImplicitInt(0))
+        object.__setattr__(self, "adc_n", raw_n if n_explicit else _ImplicitInt(1))
         object.__setattr__(
             self,
             "auto_zero",
@@ -687,23 +691,28 @@ class AcquisitionSettings:
         object.__setattr__(self, "_legacy_adc_mode_explicit", mode_explicit)
         object.__setattr__(self, "_legacy_adc_n_explicit", n_explicit)
 
+        # Reset carried implicit per-ADC values so replace() re-resolves preset/overrides cleanly.
+        for attr_name in ("hsadc_mode", "hsadc_n", "hradc_mode", "hradc_n"):
+            if isinstance(getattr(self, attr_name), _ImplicitInt):
+                object.__setattr__(self, attr_name, None)
+
         # Populate per-ADC fields from preset unless legacy adc_mode/adc_n explicitly override.
         if spec is not None and not (mode_explicit or n_explicit):
             if self.hsadc_mode is None:
-                object.__setattr__(self, "hsadc_mode", spec.hsadc_mode)
+                object.__setattr__(self, "hsadc_mode", _ImplicitInt(spec.hsadc_mode))
             if self.hsadc_n is None:
-                object.__setattr__(self, "hsadc_n", spec.hsadc_n)
+                object.__setattr__(self, "hsadc_n", _ImplicitInt(spec.hsadc_n))
             if self.hradc_mode is None:
-                object.__setattr__(self, "hradc_mode", spec.hradc_mode)
+                object.__setattr__(self, "hradc_mode", _ImplicitInt(spec.hradc_mode))
             if self.hradc_n is None:
-                object.__setattr__(self, "hradc_n", spec.hradc_n)
+                object.__setattr__(self, "hradc_n", _ImplicitInt(spec.hradc_n))
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         if self.preset is None or self._legacy_adc_mode_explicit:
-            out["adc_mode"] = self.adc_mode
+            out["adc_mode"] = int(self.adc_mode)
         if self.preset is None or self._legacy_adc_n_explicit:
-            out["adc_n"] = self.adc_n
+            out["adc_n"] = int(self.adc_n)
         out.update(
             {
                 "auto_zero": self.auto_zero,
@@ -723,13 +732,13 @@ class AcquisitionSettings:
         if self.preset is not None:
             out["preset"] = self.preset
         if self.hsadc_mode is not None:
-            out["hsadc_mode"] = self.hsadc_mode
+            out["hsadc_mode"] = int(self.hsadc_mode)
         if self.hsadc_n is not None:
-            out["hsadc_n"] = self.hsadc_n
+            out["hsadc_n"] = int(self.hsadc_n)
         if self.hradc_mode is not None:
-            out["hradc_mode"] = self.hradc_mode
+            out["hradc_mode"] = int(self.hradc_mode)
         if self.hradc_n is not None:
-            out["hradc_n"] = self.hradc_n
+            out["hradc_n"] = int(self.hradc_n)
         return out
 
     @classmethod

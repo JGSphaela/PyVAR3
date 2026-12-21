@@ -23,6 +23,11 @@ class _LoopState:
     ramp_rate_k_per_min: float = 10.0
     heater_range: int = 3
     heater_status: mc.HeaterStatus = mc.HeaterStatus.NO_ERROR
+    heater_type: mc.HeaterOutputType = mc.HeaterOutputType.CURRENT
+    heater_resistance: int = 1
+    max_current: int = 1
+    max_user_current: float = 0.0
+    current_or_power: int = 1
     pid: tuple[float, float, float] = (50.0, 20.0, 0.0)
 
 
@@ -35,6 +40,8 @@ class _InputState:
     units: mc.InputUnits = mc.InputUnits.KELVIN
     tlimit_k: float = 350.0
     rdgst: int = 0
+    alarm_high: bool = False
+    alarm_low: bool = False
 
 
 class Model335Emulator:
@@ -108,6 +115,17 @@ class Model335Emulator:
         ch = mc.normalize_channel(channel)
         with self._lock:
             self.inputs[ch].rdgst = int(status_code)
+
+    def set_alarm_status(self, channel: str, *, high: bool = False, low: bool = False) -> None:
+        ch = mc.normalize_channel(channel)
+        with self._lock:
+            self.inputs[ch].alarm_high = bool(high)
+            self.inputs[ch].alarm_low = bool(low)
+
+    def set_heater_type(self, loop: int, heater_type: mc.HeaterOutputType) -> None:
+        lp = mc.require_loop(loop)
+        with self._lock:
+            self.loops[lp].heater_type = mc.HeaterOutputType(heater_type)
 
     def set_heater_status(self, loop: int, status: mc.HeaterStatus) -> None:
         lp = mc.require_loop(loop)
@@ -277,6 +295,10 @@ class Model335Emulator:
             if upper.startswith("RDGST?"):
                 ch = mc.normalize_channel(cmd[6:])
                 return f"{self.inputs[ch].rdgst:03d}\r\n"
+            if upper.startswith("ALARMST?"):
+                ch = mc.normalize_channel(cmd[8:])
+                inp = self.inputs[ch]
+                return f"{1 if inp.alarm_high else 0},{1 if inp.alarm_low else 0}\r\n"
             if upper.startswith("INTYPE?"):
                 ch = mc.normalize_channel(cmd[7:])
                 inp = self.inputs[ch]
@@ -320,6 +342,13 @@ class Model335Emulator:
                 # Match real Model 335 hardware: HTRST? clears indicator upon query.
                 self.loops[lp].heater_status = mc.HeaterStatus.NO_ERROR
                 return f"{int(err)}\r\n"
+            if upper.startswith("HTRSET?"):
+                lp = mc.require_loop(int(cmd[7:].strip()))
+                st = self.loops[lp]
+                return (
+                    f"{int(st.heater_type)},{st.heater_resistance},{st.max_current},"
+                    f"{st.max_user_current:.3f},{st.current_or_power}\r\n"
+                )
             if upper.startswith("PID?"):
                 lp = mc.require_loop(int(cmd[4:].strip()))
                 p, i, d = self.loops[lp].pid

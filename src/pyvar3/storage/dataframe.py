@@ -44,6 +44,8 @@ def _thermal_row_fields(
             st_raw = r.get("status_code")
             out[f"temp_{ch}_status"] = str(st_raw) if st_raw is not None else "MISSING"
             out[f"temp_{ch}_valid"] = bool(r.get("is_valid", False))
+            out[f"temp_{ch}_alarm_high"] = bool(r.get("alarm_high", False))
+            out[f"temp_{ch}_alarm_low"] = bool(r.get("alarm_low", False))
             age_raw = r.get("age_s")
             out[f"temp_{ch}_age_s"] = (
                 float(age_raw)
@@ -66,6 +68,8 @@ def _thermal_row_fields(
             out[f"meas_temp_{ch}_K"] = math.nan
             out[f"temp_{ch}_status"] = "MISSING"
             out[f"temp_{ch}_valid"] = False
+            out[f"temp_{ch}_alarm_high"] = False
+            out[f"temp_{ch}_alarm_low"] = False
             out[f"temp_{ch}_age_s"] = math.nan
             out[f"temp_{ch}_utc"] = ""
             out[f"temp_{ch}_monotonic_s"] = math.nan
@@ -77,7 +81,7 @@ def _thermal_row_fields(
         else math.nan
     )
     out["thermal_stabilized"] = bool(ctx.get("thermal_stabilized", False))
-    out["thermal_drift_ok"] = bool(ctx.get("thermal_drift_ok", True))
+    out["thermal_drift_ok"] = bool(ctx.get("thermal_drift_ok", False))
     return out
 
 
@@ -91,6 +95,8 @@ def _thermal_column_names(thermal_channels: Sequence[str]) -> list[str]:
                 f"meas_temp_{ch}_K",
                 f"temp_{ch}_status",
                 f"temp_{ch}_valid",
+                f"temp_{ch}_alarm_high",
+                f"temp_{ch}_alarm_low",
                 f"temp_{ch}_age_s",
                 f"temp_{ch}_utc",
                 f"temp_{ch}_monotonic_s",

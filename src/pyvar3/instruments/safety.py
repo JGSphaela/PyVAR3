@@ -62,6 +62,8 @@ class CancellationToken:
         self._reason: str | None = None
         self._listeners: list[Callable[[], None]] = []
         self._internal_wake_events: list[tuple[threading.Event, bool]] = []
+        self._child_tokens: list[CancellationToken] = []
+        self._parent_token: CancellationToken | None = None
 
     @property
     def mode(self) -> CancelMode:
@@ -108,6 +110,31 @@ class CancellationToken:
 
         return _unregister
 
+    def _link_child_token(self, child: CancellationToken) -> Callable[[], None]:
+        """Propagate parent cancellation transitions into a run-local child token."""
+        cur_mode = CancelMode.NONE
+        cur_reason: str | None = None
+        with self._lock:
+            self._child_tokens.append(child)
+            child._parent_token = self
+            cur_mode = self._mode
+            cur_reason = self._reason
+        if cur_mode == CancelMode.ACTIVE_ABORT:
+            child._transition_active_abort(cur_reason or "Parent token active abort")
+        elif cur_mode == CancelMode.STOP_AFTER_CURVE:
+            child._transition_stop_after_curve(cur_reason or "Parent token stop after curve")
+
+        def _unlink() -> None:
+            with self._lock:
+                try:
+                    self._child_tokens.remove(child)
+                except ValueError:
+                    pass
+                if child._parent_token is self:
+                    child._parent_token = None
+
+        return _unlink
+
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Register a listener invoked outside internal locks on cancellation transitions."""
         with self._lock:
@@ -141,6 +168,7 @@ class CancellationToken:
     ) -> tuple[bool, tuple[Callable[[], None], ...]]:
         internal_events: tuple[threading.Event, ...] = ()
         listeners: tuple[Callable[[], None], ...] = ()
+        children: tuple[CancellationToken, ...] = ()
         changed = False
         with self._lock:
             if self._mode == CancelMode.NONE:
@@ -151,9 +179,12 @@ class CancellationToken:
                     ev for ev, abort_only in self._internal_wake_events if not abort_only
                 )
                 listeners = tuple(self._listeners)
+                children = tuple(self._child_tokens)
                 changed = True
         for ev in internal_events:
             ev.set()
+        for child in children:
+            child._transition_stop_after_curve(reason)
         return changed, listeners
 
     def _transition_active_abort(
@@ -166,8 +197,11 @@ class CancellationToken:
             self._event.set()
             internal_events = tuple(ev for ev, _ in self._internal_wake_events)
             listeners = tuple(self._listeners)
+            children = tuple(self._child_tokens)
         for ev in internal_events:
             ev.set()
+        for child in children:
+            child._transition_active_abort(reason)
         return (not was_abort), listeners
 
     def request_stop_after_curve(self, reason: str = "Operator requested stop after curve") -> None:

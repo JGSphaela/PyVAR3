@@ -536,7 +536,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--allow-unvalidated-serial",
         action="store_true",
-        help="Opt in to unvalidated Model 335 ASRL serial transport (57600 7O1 CRLF, 50ms delay)",
+        help=(
+            "Opt in to unvalidated Model 335 ASRL serial transport "
+            "(57600 7O1 CRLF, 50ms post-transaction pacing)"
+        ),
     )
     p_run.set_defaults(func=_cmd_run)
 
@@ -567,7 +570,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument(
         "--allow-unvalidated-serial",
         action="store_true",
-        help="Opt in to unvalidated Model 335 ASRL serial transport (57600 7O1 CRLF, 50ms delay)",
+        help=(
+            "Opt in to unvalidated Model 335 ASRL serial transport "
+            "(57600 7O1 CRLF, 50ms post-transaction pacing)"
+        ),
     )
     p_pt.set_defaults(func=_cmd_probe_thermal)
 

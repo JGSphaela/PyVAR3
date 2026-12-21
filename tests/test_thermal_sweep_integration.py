@@ -738,3 +738,211 @@ def test_concurrent_runs_sharing_thermal_backend_rejected(tmp_path: Path) -> Non
         release.set()
         t1.join(timeout=5.0)
     assert not errors
+
+
+def test_startup_cancel_and_ignored_setpoint_prevent_range_enable(tmp_path: Path) -> None:
+    plan = ExperimentPlan.from_dict(
+        {
+            **_thermal_plan(setpoints_k=(250.0,), abort_policy="hold_current").to_dict(),
+            "thermal": {
+                **_thermal_plan(setpoints_k=(250.0,), abort_policy="hold_current").to_dict()[
+                    "thermal"
+                ],
+                "ramp_rate_k_per_min": 5.0,
+                "heater_range": 2,
+            },
+        }
+    )
+    # 1. Ignored SETP fails before RANGE enables heat.
+    _s1, m1, _st1, mt1, sb1, mb1 = _coupled_backends(initial_temp_k=300.0)
+    m1.loops[1].heater_range = 0
+    orig_mw = mt1.write
+
+    def _drop_setp(cmd: str) -> None:
+        if cmd.strip().startswith("SETP "):
+            return
+        orig_mw(cmd)
+
+    mt1.write = _drop_setp  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="setpoint write was not confirmed"):
+        SweepEngine(sb1, thermal_backend=mb1).run(plan, tmp_path / "drop_setp")
+    assert not any(c.startswith("RANGE ") for op, c in mt1.history if op == "WRITE")
+    assert m1.loops[1].heater_range == 0
+
+    # 2. Cancellation triggered during SETP prevents RANGE from enabling heat.
+    _s2, m2, _st2, mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+    m2.loops[1].heater_range = 0
+    tok = CancellationToken()
+    orig_mw2 = mt2.write
+
+    def _cancel_on_setp(cmd: str) -> None:
+        orig_mw2(cmd)
+        if cmd.strip().startswith("SETP "):
+            tok.request_active_abort("cancel between setp and range")
+
+    mt2.write = _cancel_on_setp  # type: ignore[method-assign]
+    with pytest.raises(MeasurementAbortedError):
+        SweepEngine(sb2, thermal_backend=mb2).run(
+            plan, tmp_path / "cancel_setp", cancel_token=tok
+        )
+    assert not any(c.startswith("RANGE ") for op, c in mt2.history if op == "WRITE")
+    assert m2.loops[1].heater_range == 0
+
+
+def test_in_flight_heater_fault_wakes_blocked_sweep_and_leaves_caller_token_clean(
+    tmp_path: Path,
+) -> None:
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0, smu_step_delay_s=0.1)
+    caller_tok = CancellationToken()
+    orig_exec = sb.execute_inner_sweep
+    saw_run_abort = {"ok": False}
+
+    def _watch_and_inject(schema, *, cancel_token=None, **kwargs):
+        # Inject heater SHORT while sweep is in flight; confirm run-local token wakes!
+        assert cancel_token is not None and cancel_token is not caller_tok
+        m.set_heater_status(1, HeaterStatus.SHORT)
+        assert cancel_token.wait(timeout_s=3.0)
+        saw_run_abort["ok"] = True
+        return orig_exec(schema, cancel_token=cancel_token, **kwargs)
+
+    sb.execute_inner_sweep = _watch_and_inject  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="SHORT"):
+        SweepEngine(sb, thermal_backend=mb).run(
+            plan, tmp_path / "in_flight_fault", cancel_token=caller_tok
+        )
+    assert saw_run_abort["ok"] is True
+    assert caller_tok.is_cancelled is False
+    assert m.loops[1].heater_range == 0
+
+
+def test_alarm_policy_thermal_before_blocked_store_and_interrupt_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    # 1. Active ALARMST? alarm fails controlled sweep; monitor_only + mark_invalid marks row.
+    p_ctrl = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _sa, ma, _sta, _mta, sba, mba = _coupled_backends(initial_temp_k=300.0)
+    ma.set_alarm_status("A", high=True, low=False)
+    with pytest.raises(ThermalFaultError, match="alarm"):
+        SweepEngine(sba, thermal_backend=mba).run(p_ctrl, tmp_path / "alarm_fail")
+
+    p_mon = _thermal_plan(
+        mode="monitor_only", missing_policy="mark_invalid", drift_policy="mark_invalid"
+    )
+    _sm, mm, _stm, _mtm, sbm, mbm = _coupled_backends(initial_temp_k=300.0)
+    mm.set_alarm_status("A", high=True, low=False)
+    res_mon = SweepEngine(sbm, thermal_backend=mbm).run(p_mon, tmp_path / "alarm_mon")
+    rec_mon = RunStore.recover(res_mon.run_dir)
+    assert bool(rec_mon.dataframe["temp_A_valid"].all()) is True
+    assert bool(rec_mon.dataframe["temp_A_alarm_high"].all()) is True
+    assert bool(rec_mon.dataframe["thermal_drift_ok"].any()) is False
+
+    # 2. CSV valid-only export drops alarmed/drifted rows, keeps valid monitor_only rows,
+    #    and carries typed execution_provenance.
+    csv_all = export_derivative_csv(res_mon.run_dir, tmp_path / "mon_all.csv")
+    _df_all, meta_all = read_derivative_csv(csv_all)
+    assert meta_all["execution_provenance"]["smu_is_simulated"] is True
+    assert meta_all["execution_provenance"]["thermal_is_simulated"] is True
+    assert meta_all["execution_provenance"]["mixed_sim_live"] is False
+    csv_filt = export_derivative_csv(
+        res_mon.run_dir, tmp_path / "mon_filt.csv", include_invalid=False
+    )
+    df_filt, _ = read_derivative_csv(csv_filt)
+    assert len(df_filt) == 0
+
+    mm2 = _coupled_backends(initial_temp_k=300.0)
+    res_mon_ok = SweepEngine(mm2[4], thermal_backend=mm2[5]).run(p_mon, tmp_path / "mon_ok")
+    csv_mon_ok = export_derivative_csv(
+        res_mon_ok.run_dir, tmp_path / "mon_ok_filt.csv", include_invalid=False
+    )
+    df_mon_ok, _ = read_derivative_csv(csv_mon_ok)
+    assert len(df_mon_ok) > 0
+    assert bool(df_mon_ok["thermal_stabilized"].any()) is False
+
+    # 3. Terminal abort applies disable_heater BEFORE blocked RunStore.commit_chunk returns.
+    p_blk = _thermal_plan(setpoints_k=(120.0,), abort_policy="disable_heater")
+    _sb, mb, _stb, _mtb, sb_b, mb_b = _coupled_backends(
+        initial_temp_k=120.0, smu_step_delay_s=0.05
+    )
+    tok_b = CancellationToken()
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    heater_off_during_commit = {"ok": False}
+    orig_commit = RunStore.commit_chunk
+
+    def _blocked_commit(self, chunk):
+        commit_entered.set()
+        release_commit.wait(timeout=4.0)
+        return orig_commit(self, chunk)
+
+    def _wait_heater_off() -> None:
+        if not commit_entered.wait(timeout=4.0):
+            return
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if mb.loops[1].heater_range == 0:
+                heater_off_during_commit["ok"] = True
+                break
+            time.sleep(0.01)
+        release_commit.set()
+
+    monkeypatch.setattr(RunStore, "commit_chunk", _blocked_commit)
+    wt = threading.Thread(target=_wait_heater_off, daemon=True)
+    wt.start()
+    try:
+        with pytest.raises(MeasurementAbortedError) as ab_exc:
+            SweepEngine(sb_b, thermal_backend=mb_b).run(
+                p_blk,
+                tmp_path / "blocked_store",
+                cancel_token=tok_b,
+                on_xe_in_flight=lambda: tok_b.request_active_abort("abort before commit"),
+            )
+    finally:
+        release_commit.set()
+        wt.join(timeout=5.0)
+        monkeypatch.setattr(RunStore, "commit_chunk", orig_commit)
+    assert heater_off_during_commit["ok"] is True
+    assert mb.loops[1].heater_range == 0
+    # Salvaged partial curve must NOT default to thermal_drift_ok=True.
+    assert ab_exc.value.run_dir is not None
+    rec_ab = RunStore.recover(ab_exc.value.run_dir)
+    if len(rec_ab.dataframe) > 0:
+        assert bool(rec_ab.dataframe["thermal_drift_ok"].any()) is False
+
+    # 4. KeyboardInterrupt inside apply_abort_policy triggers retry & keeps report non-None.
+    _si, mi, _sti, _mti, sb_i, mb_i = _coupled_backends(
+        initial_temp_k=120.0, smu_step_delay_s=0.05
+    )
+    tok_i = CancellationToken()
+    orig_apply = mb_i.apply_abort_policy
+    apply_calls = {"n": 0}
+
+    def _interrupt_once(*args, **kwargs):
+        apply_calls["n"] += 1
+        if apply_calls["n"] == 1:
+            raise KeyboardInterrupt("simulated interrupt mid-policy")
+        return orig_apply(*args, **kwargs)
+
+    mb_i.apply_abort_policy = _interrupt_once  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt) as ki_exc:
+        SweepEngine(sb_i, thermal_backend=mb_i).run(
+            p_blk,
+            tmp_path / "ki_retry",
+            cancel_token=tok_i,
+            on_xe_in_flight=lambda: tok_i.request_active_abort("abort with ki"),
+        )
+    assert apply_calls["n"] >= 2
+    th_rep_ki = getattr(ki_exc.value, "thermal_shutdown_report", None)
+    assert th_rep_ki is not None
+    assert th_rep_ki.confirmed is True
+    assert mi.loops[1].heater_range == 0
+
+    # 5. Non-bool allow_mixed_sim_live rejected before opening resources.
+    with pytest.raises(ValueError, match="bool"):
+        SweepEngine(sb_i, thermal_backend=mb_i).run(
+            p_blk,
+            tmp_path / "bad_bool",
+            allow_mixed_sim_live="false",  # type: ignore[arg-type]
+        )

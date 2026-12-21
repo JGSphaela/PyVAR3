@@ -1919,9 +1919,12 @@ class SMUInstrumentBackend(ABC):
                             _exc.append(exc)
                         except BaseException as fatal_exc:
                             _fatal.append(fatal_exc)
-                            _changed, listeners = _tok._transition_active_abort(
+                            _abort_tok = getattr(_tok, "_parent_token", None) or _tok
+                            _changed, listeners = _abort_tok._transition_active_abort(
                                 type(fatal_exc).__name__
                             )
+                            if _abort_tok is not _tok:
+                                _tok._transition_active_abort(type(fatal_exc).__name__)
                             if listeners:
                                 try:
                                     threading.Thread(

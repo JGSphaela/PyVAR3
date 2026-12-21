@@ -116,6 +116,19 @@ class ThermalStabilizer:
         if clear_window:
             self._window.clear()
 
+    def reset_dwell_for_gap(self, reason: str) -> StabilizationStepResult:
+        """Reset active dwell and slope window after snapshot overflow or sequence gap."""
+        self._reset_dwell(reason, clear_window=True)
+        self._last_sample_s = None
+        return StabilizationStepResult(
+            stabilized=False,
+            reason=reason,
+            error_k=None,
+            slope_k_per_min=None,
+            dwell_elapsed_s=0.0,
+            dwell_resets=self._dwell_resets,
+        )
+
     def evaluate(
         self,
         snapshot: ThermalSnapshot,
@@ -176,6 +189,22 @@ class ThermalStabilizer:
                 stabilized=False,
                 reason=f"invalid_sensor_status:{reading.raw_status_code:03d}",
                 error_k=None,
+                slope_k_per_min=None,
+                dwell_elapsed_s=0.0,
+                dwell_resets=self._dwell_resets,
+            )
+
+        if reading.alarm_active:
+            alarm_reason = (
+                f"temperature_alarm:high={int(reading.alarm_high)},"
+                f"low={int(reading.alarm_low)}"
+            )
+            self._reset_dwell(alarm_reason, clear_window=True)
+            self._last_sample_s = None
+            return StabilizationStepResult(
+                stabilized=False,
+                reason=alarm_reason,
+                error_k=reading.temperature_k - self.setpoint_k,
                 slope_k_per_min=None,
                 dwell_elapsed_s=0.0,
                 dwell_resets=self._dwell_resets,
@@ -373,31 +402,66 @@ def wait_for_stabilization(
                     f"dwell_resets={stabilizer.dwell_resets})"
                 )
 
-            snap = monitor.wait_for_fresh_snapshot(
+            woke_snap = monitor.wait_for_fresh_snapshot(
                 after_sequence_id=last_seq,
                 timeout_s=min(remaining, 0.25),
                 wake_event=wake,
             )
-            if snap is None:
+            if woke_snap is None:
                 continue
-            last_seq = snap.sequence_id
 
-            step = stabilizer.evaluate(snap, now_s=time.monotonic())
-            last_reason = step.reason
-            if on_sample is not None:
-                on_sample(snap, step)
-
-            if fail_on_sensor_alarm and step.reason.startswith("invalid_sensor_status:"):
-                raise ThermalFaultError(
-                    f"Model 335 sensor {control_channel} alarm during stabilization: {step.reason}"
+            snaps, overflowed = monitor.get_snapshots_since(last_seq)
+            if overflowed or (snaps and snaps[0].sequence_id != last_seq + 1):
+                gap_reason = (
+                    "snapshot_history_overflow"
+                    if overflowed
+                    else "missing_snapshot_sequence"
                 )
+                gap_step = stabilizer.reset_dwell_for_gap(gap_reason)
+                last_reason = gap_step.reason
+            if not snaps:
+                last_seq = max(last_seq, woke_snap.sequence_id)
+                continue
 
-            if step.stabilized:
-                reading = snap.readings[control_channel.strip().upper()]
+            norm_ch = control_channel.strip().upper()
+            final_snap: ThermalSnapshot | None = None
+            final_step: StabilizationStepResult | None = None
+            for idx, snap in enumerate(snaps):
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise MeasurementAbortedError(
+                        f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                        f"({cancel_token.mode.value})",
+                        mode=cancel_token.mode.value,
+                    )
+                if idx > 0 and snap.sequence_id != last_seq + 1:
+                    gap_step = stabilizer.reset_dwell_for_gap("missing_snapshot_sequence")
+                    last_reason = gap_step.reason
+                last_seq = snap.sequence_id
+                eval_now = (
+                    time.monotonic() if idx == len(snaps) - 1 else snap.captured_monotonic_s
+                )
+                step = stabilizer.evaluate(snap, now_s=eval_now)
+                last_reason = step.reason
+                final_snap = snap
+                final_step = step
+                if on_sample is not None:
+                    on_sample(snap, step)
+
+                if fail_on_sensor_alarm and (
+                    step.reason.startswith("invalid_sensor_status:")
+                    or step.reason.startswith("temperature_alarm:")
+                ):
+                    raise ThermalFaultError(
+                        f"Model 335 sensor {control_channel} alarm during stabilization: "
+                        f"{step.reason}"
+                    )
+
+            if final_step is not None and final_step.stabilized and final_snap is not None:
+                reading = final_snap.readings[norm_ch]
                 return stabilizer.build_report(
                     elapsed_s=max(0.0, time.monotonic() - t0),
                     last_temp_k=reading.temperature_k,
-                    step=step,
+                    step=final_step,
                 )
     finally:
         unsub()

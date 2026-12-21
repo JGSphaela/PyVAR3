@@ -1899,6 +1899,17 @@ def _validate_manifest_metadata(
                         "manifest.json execution_provenance.thermal_is_simulated must be "
                         f"a bool or null, got {prov['thermal_is_simulated']!r}"
                     )
+            if "smu_resource" in prov and not isinstance(prov["smu_resource"], str):
+                errors.append(
+                    "manifest.json execution_provenance.smu_resource must be a string, "
+                    f"got {prov['smu_resource']!r}"
+                )
+            if "thermal_resource" in prov and prov["thermal_resource"] is not None:
+                if not isinstance(prov["thermal_resource"], str):
+                    errors.append(
+                        "manifest.json execution_provenance.thermal_resource must be "
+                        f"a string or null, got {prov['thermal_resource']!r}"
+                    )
 
     return errors
 
@@ -2510,7 +2521,9 @@ def _compare_csv_chunk_with_rebuilt_raw(
             continue
         actual_vals = csv_df[col].tolist()
         exp_vals = rebuilt_df[col].tolist()
-        if col in ("thermal_stabilized", "thermal_drift_ok") or col.endswith("_valid"):
+        if col in ("thermal_stabilized", "thermal_drift_ok") or col.endswith(
+            ("_valid", "_alarm_high", "_alarm_low")
+        ):
             for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
                 if not _strict_bool_match(act, exp):
                     errors.append(

@@ -48,6 +48,13 @@ class HeaterStatus(IntEnum):
     SHORT = 2
 
 
+class HeaterOutputType(IntEnum):
+    """`HTRSET? <output>` hardware output type (`0=current`, `1=voltage`)."""
+
+    CURRENT = 0
+    VOLTAGE = 1
+
+
 class OutputControlMode(IntEnum):
     """`OUTMODE <output>,<mode>,<input>,<powerup>` mode codes."""
 
@@ -203,6 +210,14 @@ def cmd_query_heater_status(loop: int) -> str:
     return f"HTRST? {require_loop(loop)}"
 
 
+def cmd_query_alarm_status(channel: str) -> str:
+    return f"ALARMST? {normalize_channel(channel)}"
+
+
+def cmd_query_heater_setup(loop: int) -> str:
+    return f"HTRSET? {require_loop(loop)}"
+
+
 def cmd_query_tlimit(channel: str) -> str:
     return f"TLIMIT? {normalize_channel(channel)}"
 
@@ -340,6 +355,39 @@ def parse_heater_status(raw: str) -> HeaterStatus:
         return HeaterStatus(code)
     except ValueError as exc:
         raise ProtocolError(f"Invalid Model 335 HTRST? code: {raw!r}") from exc
+
+
+def parse_alarm_status(raw: str) -> tuple[bool, bool]:
+    """Parse read-only `ALARMST? <input>` response -> `(high_alarm, low_alarm)`."""
+    text = _require_nonempty(raw, "ALARMST?")
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 2:
+        raise ProtocolError(f"Expected 2 fields in Model 335 ALARMST?, got {raw!r}")
+    high_i = _parse_int_token(parts[0], "ALARMST?.high")
+    low_i = _parse_int_token(parts[1], "ALARMST?.low")
+    if high_i not in (0, 1) or low_i not in (0, 1):
+        raise ProtocolError(f"Invalid Model 335 ALARMST? flag in {raw!r}")
+    return (high_i == 1), (low_i == 1)
+
+
+def parse_heater_setup(raw: str) -> tuple[HeaterOutputType, int, int, float, int]:
+    """Parse `HTRSET? <output>` -> `(type, resistance, max_current, max_user_current, disp)`."""
+    text = _require_nonempty(raw, "HTRSET?")
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 5:
+        raise ProtocolError(f"Expected 5 fields in Model 335 HTRSET?, got {raw!r}")
+    htr_type_i = _parse_int_token(parts[0], "HTRSET?.type")
+    try:
+        htr_type = HeaterOutputType(htr_type_i)
+    except ValueError as exc:
+        raise ProtocolError(f"Invalid Model 335 HTRSET? output type: {raw!r}") from exc
+    htr_res = _parse_int_token(parts[1], "HTRSET?.resistance")
+    max_curr = _parse_int_token(parts[2], "HTRSET?.max_current")
+    max_user_curr = parse_float_reading(parts[3], label="HTRSET?.max_user_current")
+    if max_user_curr < 0.0:
+        raise ProtocolError(f"Negative Model 335 HTRSET? max_user_current: {raw!r}")
+    curr_or_pwr = _parse_int_token(parts[4], "HTRSET?.current_or_power")
+    return htr_type, htr_res, max_curr, max_user_curr, curr_or_pwr
 
 
 def parse_tlimit(raw: str) -> float:

@@ -13,6 +13,7 @@ import json
 import math
 import platform
 import sys
+import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -452,9 +453,13 @@ def run_speed_benchmark(
     """Run reproducible speed/noise benchmarks and retain raw per-repeat RunStore evidence."""
     if repeats < 1 or isinstance(repeats, bool):
         raise ValueError(f"repeats must be int >= 1, got {repeats!r}")
+    if not isinstance(confirm_sacrificial_load, bool):
+        raise ValueError(
+            f"confirm_sacrificial_load must be a bool, got {confirm_sacrificial_load!r}"
+        )
     is_sim = is_sim_resource(resource)
     if not is_sim:
-        if not confirm_sacrificial_load:
+        if confirm_sacrificial_load is not True:
             raise SafetyViolationError(
                 [
                     "Refusing to run speed benchmark on live VISA hardware without "
@@ -578,6 +583,7 @@ def run_speed_benchmark(
                 bulk_slot=bulk_slot,
             )
             repeat_timings: list[dict[str, Any]] = []
+            repeat_outer_wall_s: list[float] = []
             repeat_records: list[dict[str, Any]] = []
             repeat_traces: list[np.ndarray] = []
             hysteresis_deltas: list[float] = []
@@ -621,10 +627,13 @@ def run_speed_benchmark(
                     )
 
                 rep_root = raw_runs_root / f"{workload}_{profile}_rep{rep:02d}"
+                inv_t0 = time.monotonic()
                 res = SweepEngine(backend).run(plan, rep_root)
+                rep_inv_wall_s = max(0.0, time.monotonic() - inv_t0)
                 assert res.timing_summary is not None
                 t_dict = res.timing_summary.to_dict()
                 repeat_timings.append(t_dict)
+                repeat_outer_wall_s.append(rep_inv_wall_s)
                 dv_elided_last = res.timing_summary.dv_commands_elided
                 rel_dir = str(res.run_dir.relative_to(out_root))
                 raw_run_dirs.append(rel_dir)
@@ -685,7 +694,7 @@ def run_speed_benchmark(
                     + t_dict["acquisition_s"]
                     + t_dict["readback_parse_s"]
                 )
-                rep_wall_s = t_dict["total_wall_s"]
+                rep_engine_wall_s = t_dict["total_wall_s"]
                 repeat_records.append(
                     {
                         "repeat_index": rep,
@@ -697,14 +706,21 @@ def run_speed_benchmark(
                         "invalid_points": inv_cnt,
                         "compliance_hit_points": comp_hit_cnt,
                         "timing": t_dict,
+                        "engine_wall_s": rep_engine_wall_s,
+                        "end_to_end_wall_s": rep_inv_wall_s,
                         "acquisition_points_per_s": (
                             (total_points / rep_acq_s) if rep_acq_s > 0.0 else None
                         ),
                         "sweep_active_points_per_s": (
                             (total_points / rep_act_s) if rep_act_s > 0.0 else None
                         ),
+                        "engine_points_per_s": (
+                            (total_points / rep_engine_wall_s)
+                            if rep_engine_wall_s > 0.0
+                            else None
+                        ),
                         "end_to_end_points_per_s": (
-                            (total_points / rep_wall_s) if rep_wall_s > 0.0 else None
+                            (total_points / rep_inv_wall_s) if rep_inv_wall_s > 0.0 else None
                         ),
                         "hysteresis_delta_a": hyst_val,
                     }
@@ -713,12 +729,16 @@ def run_speed_benchmark(
             def _mean(key: str) -> float:
                 return float(np.mean([t[key] for t in repeat_timings]))
 
-            mean_total_s = _mean("total_wall_s")
+            mean_engine_s = _mean("total_wall_s")
+            mean_total_s = float(np.mean(repeat_outer_wall_s)) if repeat_outer_wall_s else 0.0
             mean_acq_s = _mean("acquisition_s")
             mean_outer_s = _mean("outer_bias_s")
             mean_parse_s = _mean("readback_parse_s")
             mean_sweep_active_s = mean_outer_s + mean_acq_s + mean_parse_s
             pts_per_s = (total_points / mean_total_s) if mean_total_s > 0.0 else math.nan
+            engine_pts_per_s = (
+                (total_points / mean_engine_s) if mean_engine_s > 0.0 else None
+            )
             acq_pts_per_s = (total_points / mean_acq_s) if mean_acq_s > 0.0 else None
             act_pts_per_s = (
                 (total_points / mean_sweep_active_s) if mean_sweep_active_s > 0.0 else None
@@ -746,9 +766,11 @@ def run_speed_benchmark(
                 "usable_points_mean": float(np.mean(usable_counts)) if usable_counts else 0.0,
                 "invalid_points_total": invalid_total,
                 "compliance_limited_points_total": comp_total,
-                "total_wall_s": mean_total_s,
+                "total_wall_s": mean_engine_s,
+                "engine_wall_s": mean_engine_s,
                 "end_to_end_wall_s": mean_total_s,
                 "points_per_s": pts_per_s,
+                "engine_points_per_s": engine_pts_per_s,
                 "end_to_end_points_per_s": pts_per_s,
                 "config_s": _mean("config_s"),
                 "outer_bias_s": mean_outer_s,
@@ -763,6 +785,9 @@ def run_speed_benchmark(
                 "median_repeat_std_a": noise_std_a,
                 "median_repeat_iqr_a": noise_iqr_a,
                 "max_hysteresis_delta_a": (
+                    float(np.max(hysteresis_deltas)) if hysteresis_deltas else None
+                ),
+                "mean_repeat_max_hysteresis_delta_a": (
                     float(np.mean(hysteresis_deltas)) if hysteresis_deltas else None
                 ),
             }

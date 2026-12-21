@@ -1596,3 +1596,115 @@ def test_rereview_live_revalidation_between_temperature_groups(
     assert not any(c.strip().startswith("SETP 1,310") for op, c in mt.history if op == "WRITE")
     assert m.loops[1].setpoint == pytest.approx(300.0)
     assert m.loops[1].heater_range == 0
+
+
+@pytest.mark.parametrize("failure_kind", ("storage_pre", "sigint_pre", "storage_post"))
+def test_rereview_final_seal_failure_applies_thermal_abort_policy(
+    tmp_path: Path, monkeypatch, failure_kind: str
+) -> None:
+    from pyvar3.exceptions import StorageError
+
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    orig_finalize = RunStore.finalize
+    injected = {"done": False}
+    store_holder: list[RunStore] = []
+
+    def _finalize_hook(self: RunStore, state: str, **kwargs):
+        if state == "COMPLETED" and not injected["done"]:
+            injected["done"] = True
+            store_holder.append(self)
+            if failure_kind == "storage_pre":
+                assert self.completed_commit_state == "not_committed"
+                raise StorageError("simulated pre-commit COMPLETED seal failure")
+            if failure_kind == "sigint_pre":
+                assert self.completed_commit_state == "not_committed"
+                raise KeyboardInterrupt("simulated pre-commit Ctrl-C during seal")
+            # storage_post: actually commit COMPLETED, then raise post-commit sync error.
+            orig_finalize(self, state, **kwargs)
+            assert self.completed_commit_state == "committed"
+            raise StorageError("simulated post-commit dir-fsync failure")
+        return orig_finalize(self, state, **kwargs)
+
+    monkeypatch.setattr(RunStore, "finalize", _finalize_hook)
+    if failure_kind == "sigint_pre":
+        with pytest.raises(KeyboardInterrupt) as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / f"seal_{failure_kind}")
+    else:
+        with pytest.raises(StorageError) as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / f"seal_{failure_kind}")
+
+    assert injected["done"] is True
+    store_dir = store_holder[0].run_dir
+    status = json.loads((store_dir / "status.json").read_text(encoding="utf-8"))
+    th_rep = getattr(exc_info.value, "thermal_shutdown_report", None)
+    assert th_rep is not None
+
+    if failure_kind == "storage_post":
+        # Confirmed post-commit success must NOT run failure thermal policy.
+        assert getattr(exc_info.value, "final_state", None) == "COMPLETED"
+        assert m.loops[1].heater_range != 0
+        assert th_rep.action_taken == "completed_hold_current"
+        assert th_rep.confirmed is True
+        assert status["state"] == "COMPLETED"
+    else:
+        # Pre-commit seal failure must execute disable_heater and persist FAILED + report.
+        assert m.loops[1].heater_range == 0
+        assert th_rep.action_taken == "disabled_heater_range_0"
+        assert th_rep.confirmed is True
+        assert status["state"] == "FAILED"
+        assert status["thermal_shutdown_report"]["action_taken"] == "disabled_heater_range_0"
+        assert status["thermal_shutdown_report"]["confirmed"] is True
+
+
+def test_rereview_cancel_during_live_setpoint_validation_blocks_setp_dispatch(
+    tmp_path: Path,
+) -> None:
+    plan = _thermal_plan(setpoints_k=(300.0, 310.0), abort_policy="hold_current")
+    _s, m, _st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    tok = CancellationToken()
+    orig_mq = mt.query
+    group1_done = {"ok": False}
+    val_paused = threading.Event()
+    release_val = threading.Event()
+    cancelled_in_val = {"done": False}
+
+    def _on_chunk(_chunk) -> None:
+        group1_done["ok"] = True
+
+    def _query_hook(cmd: str) -> str:
+        resp = orig_mq(cmd)
+        if (
+            group1_done["ok"]
+            and not cancelled_in_val["done"]
+            and cmd.strip() == "INTYPE? A"
+        ):
+            cancelled_in_val["done"] = True
+            val_paused.set()
+            assert release_val.wait(timeout=3.0)
+        return resp
+
+    mt.query = _query_hook  # type: ignore[method-assign]
+
+    def _canceller() -> None:
+        if val_paused.wait(timeout=5.0):
+            tok.request_active_abort()
+            release_val.set()
+
+    canceller = threading.Thread(target=_canceller, daemon=True)
+    canceller.start()
+    try:
+        with pytest.raises(MeasurementAbortedError):
+            SweepEngine(sb, thermal_backend=mb).run(
+                plan,
+                tmp_path / "cancel_during_live_val",
+                cancel_token=tok,
+                on_chunk=_on_chunk,
+            )
+    finally:
+        release_val.set()
+        canceller.join(timeout=3.0)
+
+    assert cancelled_in_val["done"] is True
+    assert not any(c.strip().startswith("SETP 1,310") for op, c in mt.history if op == "WRITE")
+    assert m.loops[1].setpoint == pytest.approx(300.0)

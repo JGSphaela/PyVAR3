@@ -591,6 +591,8 @@ def run_speed_benchmark(
             usable_counts: list[int] = []
             invalid_total = 0
             comp_total = 0
+            target_comp_total = 0
+            bias_comp_total = 0
             sim_eligible: bool | None = None
             total_points = 0
             dv_elided_last = 0
@@ -647,30 +649,39 @@ def run_speed_benchmark(
                 usable_cnt = 0
                 inv_cnt = 0
                 comp_hit_cnt = 0
+                target_comp_hit_cnt = 0
+                bias_comp_hit_cnt = 0
                 hyst_val: float | None = None
                 if target_col in df.columns and len(df) > 0:
                     vals = df[target_col].to_numpy(dtype=float)
                     finite_mask = np.isfinite(vals)
                     pt_valid = (
-                        df["is_point_valid"].to_numpy(dtype=bool)
+                        df["is_point_valid"].fillna(False).to_numpy(dtype=bool)
                         if "is_point_valid" in df.columns
                         else np.ones(len(df), dtype=bool)
                     )
                     valid_col = f"valid_{target_role}_{target_suffix}"
                     ch_valid = (
-                        df[valid_col].to_numpy(dtype=bool)
+                        df[valid_col].fillna(False).to_numpy(dtype=bool)
                         if valid_col in df.columns
                         else np.ones(len(df), dtype=bool)
                     )
                     comp_col = f"comp_{target_role}_{target_suffix}"
-                    comp_hits = (
-                        df[comp_col].to_numpy(dtype=bool)
+                    target_comp_hits = (
+                        df[comp_col].fillna(False).to_numpy(dtype=bool)
                         if comp_col in df.columns
                         else np.zeros(len(df), dtype=bool)
                     )
+                    bias_comp_hits = np.zeros(len(df), dtype=bool)
+                    for other_comp_col in df.columns:
+                        if other_comp_col.startswith("comp_") and other_comp_col != comp_col:
+                            bias_comp_hits |= df[other_comp_col].fillna(False).to_numpy(dtype=bool)
+                    comp_hits = target_comp_hits | bias_comp_hits
                     valid_reading_mask = finite_mask & pt_valid & ch_valid
                     usable_mask = valid_reading_mask & (~comp_hits)
                     inv_cnt = int(np.sum(~valid_reading_mask))
+                    target_comp_hit_cnt = int(np.sum(target_comp_hits))
+                    bias_comp_hit_cnt = int(np.sum(bias_comp_hits))
                     comp_hit_cnt = int(np.sum(comp_hits))
                     usable_cnt = int(np.sum(usable_mask))
                     masked_vals = np.where(usable_mask, vals, np.nan)
@@ -688,6 +699,8 @@ def run_speed_benchmark(
                 usable_counts.append(usable_cnt)
                 invalid_total += inv_cnt
                 comp_total += comp_hit_cnt
+                target_comp_total += target_comp_hit_cnt
+                bias_comp_total += bias_comp_hit_cnt
                 rep_acq_s = t_dict["acquisition_s"]
                 rep_act_s = (
                     t_dict["outer_bias_s"]
@@ -705,6 +718,8 @@ def run_speed_benchmark(
                         "usable_points": usable_cnt,
                         "invalid_points": inv_cnt,
                         "compliance_hit_points": comp_hit_cnt,
+                        "target_compliance_hit_points": target_comp_hit_cnt,
+                        "bias_compliance_hit_points": bias_comp_hit_cnt,
                         "timing": t_dict,
                         "engine_wall_s": rep_engine_wall_s,
                         "end_to_end_wall_s": rep_inv_wall_s,
@@ -766,6 +781,8 @@ def run_speed_benchmark(
                 "usable_points_mean": float(np.mean(usable_counts)) if usable_counts else 0.0,
                 "invalid_points_total": invalid_total,
                 "compliance_limited_points_total": comp_total,
+                "target_compliance_limited_points_total": target_comp_total,
+                "bias_compliance_limited_points_total": bias_comp_total,
                 "total_wall_s": mean_engine_s,
                 "engine_wall_s": mean_engine_s,
                 "end_to_end_wall_s": mean_total_s,

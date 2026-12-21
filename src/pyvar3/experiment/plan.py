@@ -7,6 +7,7 @@ import math
 from collections.abc import Collection, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import FrozenInstanceError, dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -21,7 +22,11 @@ from pyvar3.instruments.capabilities import (
 
 EXPERIMENT_SCHEMA_VERSION = 2
 
-_UNSET: Any = object()
+class _UnsetSentinel(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Any = _UnsetSentinel.UNSET
 
 
 class _ImplicitInt(int):
@@ -766,12 +771,23 @@ class AcquisitionSettings:
         return self._auto_zero_override is not _UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        def _strict_int_override(field_name: str, value: Any) -> int:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise PlanValidationError(
+                    [f"acquisition.{field_name} must be an integer, got {value!r}"]
+                )
+            return int(value)
+
         out: dict[str, Any] = {}
         if self._legacy_adc_mode_explicit:
-            out["adc_mode"] = int(self.adc_mode)
+            out["adc_mode"] = _strict_int_override("adc_mode", self.adc_mode)
         if self._legacy_adc_n_explicit:
-            out["adc_n"] = int(self.adc_n)
+            out["adc_n"] = _strict_int_override("adc_n", self.adc_n)
         if self._auto_zero_explicit:
+            if not isinstance(self.auto_zero, bool):
+                raise PlanValidationError(
+                    [f"acquisition.auto_zero must be a boolean, got {self.auto_zero!r}"]
+                )
             out["auto_zero"] = self.auto_zero
         out.update(
             {
@@ -791,13 +807,13 @@ class AcquisitionSettings:
         if self.preset is not None:
             out["preset"] = self.preset
         if self.hsadc_mode is not None and not isinstance(self.hsadc_mode, _ImplicitInt):
-            out["hsadc_mode"] = int(self.hsadc_mode)
+            out["hsadc_mode"] = _strict_int_override("hsadc_mode", self.hsadc_mode)
         if self.hsadc_n is not None and not isinstance(self.hsadc_n, _ImplicitInt):
-            out["hsadc_n"] = int(self.hsadc_n)
+            out["hsadc_n"] = _strict_int_override("hsadc_n", self.hsadc_n)
         if self.hradc_mode is not None and not isinstance(self.hradc_mode, _ImplicitInt):
-            out["hradc_mode"] = int(self.hradc_mode)
+            out["hradc_mode"] = _strict_int_override("hradc_mode", self.hradc_mode)
         if self.hradc_n is not None and not isinstance(self.hradc_n, _ImplicitInt):
-            out["hradc_n"] = int(self.hradc_n)
+            out["hradc_n"] = _strict_int_override("hradc_n", self.hradc_n)
         return out
 
     @classmethod

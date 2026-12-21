@@ -713,3 +713,87 @@ def test_rereview_explicit_auto_zero_and_unnamed_roundtrip() -> None:
     )
     assert c_exp.execution_config.hradc_n == 1
     assert c_exp.execution_config.auto_zero is False
+
+
+def test_rereview_deepcopy_pickle_invalid_adc_and_mosfet_gate_compliance(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import copy
+    import pickle
+    from dataclasses import replace as dc_replace
+
+    inv = default_lab_e5270b_inventory()
+
+    # 1. Default/implicit auto_zero provenance survives copy, deepcopy, and pickle.
+    for base in (
+        AcquisitionSettings(output_format=21),
+        AcquisitionSettings(preset="fast", output_format=21),
+    ):
+        assert base._auto_zero_explicit is False
+        assert "auto_zero" not in base.to_dict()
+        for copied in (
+            copy.copy(base),
+            copy.deepcopy(base),
+            pickle.loads(pickle.dumps(base)),
+        ):
+            assert copied._auto_zero_explicit is False
+            assert "auto_zero" not in copied.to_dict()
+            sw_prec = dc_replace(copied, preset="precision")
+            assert sw_prec.auto_zero is True
+            c_prec = PlanCompiler.compile(
+                _base_mosfet_plan(acquisition=sw_prec, outer_drain=(0.5,)), inv
+            )
+            assert c_prec.execution_config.auto_zero is True
+            assert c_prec.execution_config.hradc_n == 6
+
+    # 2. Invalid ADC overrides fail consistently on both save (to_dict) and compile.
+    for bad_acq in (
+        AcquisitionSettings(preset="precision", adc_n=True, output_format=21),  # type: ignore[arg-type]
+        AcquisitionSettings(hradc_n=5.75, output_format=21),  # type: ignore[arg-type]
+        AcquisitionSettings(auto_zero=None, output_format=21),
+    ):
+        with pytest.raises(PlanValidationError):
+            bad_acq.to_dict()
+        with pytest.raises(PlanValidationError):
+            PlanCompiler.compile(
+                _base_mosfet_plan(acquisition=bad_acq, outer_drain=(0.5,)), inv
+            )
+
+    # 3. MOSFET benchmark excludes gate-compliance points from usable noise & hysteresis stats.
+    orig_recover = RunStore.recover
+
+    def _gate_comp_recover(run_dir):
+        rec = orig_recover(run_dir)
+        df = rec.dataframe.copy()
+        assert "comp_Drain_I" in df.columns
+        assert "valid_Drain_I" in df.columns
+        df["comp_Gate_I"] = False
+        df["comp_Drain_I"] = False
+        df["valid_Drain_I"] = True
+        # Inject gate compliance on forward/reverse index 0 pair with huge drain outlier.
+        last_idx = len(df) - 1
+        df.loc[df.index[0], "comp_Gate_I"] = True
+        df.loc[df.index[0], "meas_Drain_I_A"] = 0.999
+        df.loc[df.index[last_idx], "comp_Gate_I"] = True
+        df.loc[df.index[last_idx], "meas_Drain_I_A"] = -0.999
+        return dc_replace(rec, dataframe=df)
+
+    monkeypatch.setattr(RunStore, "recover", staticmethod(_gate_comp_recover))
+    rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=tmp_path / "bench_gate_comp",
+        presets=("legacy_v1",),
+        workloads=("mosfet_double_sweep",),
+        repeats=2,
+        timing_scale=0.002,
+    )
+    row = rep["results"][0]
+    assert row["target_compliance_limited_points_total"] == 0
+    assert row["bias_compliance_limited_points_total"] == 4
+    assert row["compliance_limited_points_total"] == 4
+    assert row["usable_points_mean"] == row["total_points"] - 2
+    assert row["max_hysteresis_delta_a"] is not None
+    assert row["max_hysteresis_delta_a"] < 0.05
+    assert row["median_repeat_std_a"] is not None
+    assert row["median_repeat_std_a"] < 0.05

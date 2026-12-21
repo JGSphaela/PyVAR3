@@ -2101,7 +2101,11 @@ class SweepEngine:
                 if is_abort_or_fail:
                     thermal_teardown_state = "in_progress"
                     try:
-                        if thermal_monitor is not None and thermal_monitor.is_running:
+                        if (
+                            thermal_monitor is not None
+                            and thermal_monitor.is_running
+                            and not thermal_monitor.is_stopping
+                        ):
                             rep = thermal_monitor.apply_abort_policy(
                                 th_cfg.abort_thermal_policy,
                                 th_cfg.control_loop,
@@ -3841,7 +3845,11 @@ class SweepEngine:
                                     thermal_monitor.stop()
                                 except Exception:
                                     pass
-                            if thermal_monitor is not None and thermal_monitor.is_running:
+                            if (
+                            thermal_monitor is not None
+                            and thermal_monitor.is_running
+                            and not thermal_monitor.is_stopping
+                        ):
                                 if primary_exc is None:
                                     primary_exc = ThermalFaultError(
                                         "Model 335 poller thread failed to stop before "
@@ -4134,6 +4142,18 @@ class SweepEngine:
                 return fin_sigint
 
             post_finalize_sigint_state: _SigintDeferState | None = None
+
+            def _apply_post_seal_failure_thermal_policy() -> None:
+                nonlocal teardown_interrupted, post_finalize_sigint_state
+                if th_cfg is None or active_thermal_backend is None:
+                    return
+                with _defer_sigint_during_shutdown() as th_fail_sigint:
+                    _run_thermal_teardown(is_abort_or_fail=True, stop_monitor=True)
+                if th_fail_sigint.received:
+                    teardown_interrupted = True
+                    if post_finalize_sigint_state is None:
+                        post_finalize_sigint_state = th_fail_sigint
+
             cur_th_key, cur_stab_cnt = _thermal_sd_key()
             if terminal_finalize_failed:
                 final_state = "FAILED"
@@ -4194,6 +4214,7 @@ class SweepEngine:
                     elif commit_state == "uncertain":
                         final_state = "UNKNOWN"
                         terminal_finalize_failed = True
+                        _apply_post_seal_failure_thermal_policy()
                         attach_exception_note(
                             fin_exc,
                             "Run COMPLETED commit visibility and power-loss durability could "
@@ -4210,6 +4231,7 @@ class SweepEngine:
                     else:
                         final_state = "FAILED"
                         terminal_finalize_failed = True
+                        _apply_post_seal_failure_thermal_policy()
                         fin_sigint = _finalize_deferred_non_completed(
                             "FAILED",
                             f"RunStore finalization failed: {fin_exc}",
@@ -4217,7 +4239,8 @@ class SweepEngine:
                         )
                         if fin_sigint.received:
                             teardown_interrupted = True
-                            post_finalize_sigint_state = fin_sigint
+                            if post_finalize_sigint_state is None:
+                                post_finalize_sigint_state = fin_sigint
                     if primary_exc is None:
                         primary_exc = fin_exc
                     elif fin_exc is not primary_exc:
@@ -4249,6 +4272,7 @@ class SweepEngine:
                         teardown_interrupted = True
                         replayed_sig_done = True
                         replayed_sig_exc = sig_exc
+                        _apply_post_seal_failure_thermal_policy()
                         attach_exception_note(
                             replayed_sig_exc,
                             "Interruption occurred during COMPLETED commit; archive commit "
@@ -4265,6 +4289,7 @@ class SweepEngine:
                         teardown_interrupted = True
                         replayed_sig_done = True
                         replayed_sig_exc = sig_exc
+                        _apply_post_seal_failure_thermal_policy()
                         fin_sigint = _finalize_deferred_non_completed(
                             "FAILED",
                             (
@@ -4275,7 +4300,8 @@ class SweepEngine:
                             note_exc=replayed_sig_exc,
                         )
                         if fin_sigint.received:
-                            post_finalize_sigint_state = fin_sigint
+                            if post_finalize_sigint_state is None:
+                                post_finalize_sigint_state = fin_sigint
             else:
                 store_finalize_sigint = _finalize_deferred_non_completed(req_state, err_str)
                 if store_finalize_sigint.received:

@@ -371,9 +371,14 @@ def test_thermal_monitor_expires_queued_writes_and_tracks_in_flight() -> None:
             orig_set_sp(loop, temp_k)
 
         backend.set_setpoint = _slow_set_sp  # type: ignore[method-assign]
+        prev_snap = monitor.get_latest_snapshot()
+        prev_seq = prev_snap.sequence_id if prev_snap is not None else 0
         monitor.start()
+        assert (
+            monitor.wait_for_fresh_snapshot(after_sequence_id=prev_seq, timeout_s=2.0) is not None
+        )
         with pytest.raises(ThermalFaultError, match="indeterminate") as exc_info:
-            monitor.set_setpoint(1, 250.0, timeout_s=0.08)
+            monitor.set_setpoint(1, 250.0, timeout_s=0.5)
         assert getattr(exc_info.value, "write_indeterminate", False) is True
         assert monitor.has_indeterminate_writes is True
         assert write_entered.is_set()

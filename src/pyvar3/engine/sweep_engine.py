@@ -368,17 +368,59 @@ def _evaluate_thermal_window(
     drift_reason: str | None = None
 
     prev_s: ThermalSnapshot | None = pre_snap
+    prev_ch_ts: dict[str, float] = {}
+    if pre_snap is not None and pre_snap.comm_ok:
+        for ch in th.monitor_channels:
+            pre_r = pre_snap.readings.get(ch)
+            if pre_r is not None and pre_r.is_valid and pre_r.raw_status_code == 0:
+                prev_ch_ts[ch] = pre_r.monotonic_s
+
     for idx, snap in enumerate(snaps):
-        if prev_s is not None and snap.sequence_id != prev_s.sequence_id:
-            gap_s = snap.captured_monotonic_s - prev_s.captured_monotonic_s
-            if gap_s > th.max_chunk_sample_age_s:
-                any_invalid = True
-                if invalid_reason is None:
-                    invalid_reason = (
-                        f"Thermal sampling gap {gap_s:.2f}s exceeds max_chunk_sample_age_s "
-                        f"({th.max_chunk_sample_age_s:.2f}s)"
-                    )
-                    invalid_is_stale = True
+        if prev_s is None or snap.sequence_id != prev_s.sequence_id:
+            if snap.comm_ok:
+                for ch in th.monitor_channels:
+                    curr_r = snap.readings.get(ch)
+                    if curr_r is None or not curr_r.is_valid or curr_r.raw_status_code != 0:
+                        continue
+                    curr_ts = curr_r.monotonic_s
+                    if ch in prev_ch_ts:
+                        ch_gap_s = curr_ts - prev_ch_ts[ch]
+                        if ch_gap_s < 0.0:
+                            any_invalid = True
+                            if invalid_reason is None:
+                                invalid_reason = (
+                                    f"Sensor {ch} timestamp moved backwards ({ch_gap_s:.2f}s)"
+                                )
+                                invalid_is_stale = False
+                        elif ch_gap_s > th.max_chunk_sample_age_s:
+                            any_invalid = True
+                            if invalid_reason is None:
+                                invalid_reason = (
+                                    f"Sensor {ch} sampling gap {ch_gap_s:.2f}s exceeds "
+                                    f"max_chunk_sample_age_s ({th.max_chunk_sample_age_s:.2f}s)"
+                                )
+                                invalid_is_stale = True
+                    prev_ch_ts[ch] = curr_ts
+            elif prev_s is not None:
+                gap_s = snap.captured_monotonic_s - prev_s.captured_monotonic_s
+                if gap_s > th.max_chunk_sample_age_s:
+                    any_invalid = True
+                    if invalid_reason is None:
+                        invalid_reason = (
+                            f"Thermal sampling gap {gap_s:.2f}s exceeds max_chunk_sample_age_s "
+                            f"({th.max_chunk_sample_age_s:.2f}s)"
+                        )
+                        invalid_is_stale = True
+            if prev_s is not None and not prev_s.comm_ok and snap.comm_ok:
+                gap_s = snap.captured_monotonic_s - prev_s.captured_monotonic_s
+                if gap_s > th.max_chunk_sample_age_s:
+                    any_invalid = True
+                    if invalid_reason is None:
+                        invalid_reason = (
+                            f"Thermal sampling gap {gap_s:.2f}s exceeds max_chunk_sample_age_s "
+                            f"({th.max_chunk_sample_age_s:.2f}s)"
+                        )
+                        invalid_is_stale = True
         eval_t = post_now_s if idx == len(snaps) - 1 else snap.captured_monotonic_s
         chk = _check_thermal_snapshot(snap, th, setpoint_k=setpoint_k, now_s=eval_t)
         if chk.heater_fault is not None:
@@ -580,6 +622,7 @@ class _SerialTaskRunner:
         token: CancellationToken,
         *,
         on_cancel: Callable[[], None],
+        extra_cancel: Callable[[], bool] | None = None,
     ) -> Any:
         """Run ``fn`` on worker while letting the calling VISA thread run ``on_cancel``."""
         self._ensure_started()
@@ -603,7 +646,10 @@ class _SerialTaskRunner:
         try:
             while True:
                 wake.clear()
-                if not cancel_handled and token.mode != CancelMode.NONE:
+                cancel_triggered = token.mode != CancelMode.NONE or (
+                    extra_cancel is not None and extra_cancel()
+                )
+                if not cancel_handled and cancel_triggered:
                     cancel_handled = True
                     on_cancel()
                     while not done.wait(timeout=0.025):
@@ -2186,6 +2232,9 @@ class SweepEngine:
                 *,
                 non_terminal: bool = False,
                 pre_observer: bool = False,
+                cancellable_runner: _SerialTaskRunner | None = None,
+                on_cancel: Callable[[], None] | None = None,
+                extra_cancel: Callable[[], bool] | None = None,
             ) -> None:
                 nonlocal primary_exc, provisional_checkpoint_failed, terminal_finalize_failed
                 nonlocal provisional_checkpoint, provisional_final_state
@@ -2214,24 +2263,36 @@ class SweepEngine:
                     return
                 try:
                     timing_dict = _build_timing_summary().to_dict()
-                    if non_terminal:
-                        provisional_final_state = store.checkpoint_shutdown(
-                            shutdown_report=shutdown_report,
-                            close_errors=ck_close_errors,
-                            timing_summary=timing_dict,
-                            thermal_shutdown_report=th_sd_dict,
-                            stabilization_reports=stab_list,
-                        )
-                    else:
-                        provisional_final_state = store.checkpoint_provisional_status(
+                    sd_snap = shutdown_report
+
+                    def _do_checkpoint() -> Any:
+                        if non_terminal:
+                            return store.checkpoint_shutdown(
+                                shutdown_report=sd_snap,
+                                close_errors=ck_close_errors,
+                                timing_summary=timing_dict,
+                                thermal_shutdown_report=th_sd_dict,
+                                stabilization_reports=stab_list,
+                            )
+                        return store.checkpoint_provisional_status(
                             ck_state,
-                            shutdown_report=shutdown_report,
+                            shutdown_report=sd_snap,
                             error=ck_err,
                             close_errors=ck_close_errors,
                             timing_summary=timing_dict,
                             thermal_shutdown_report=th_sd_dict,
                             stabilization_reports=stab_list,
                         )
+
+                    if cancellable_runner is not None and on_cancel is not None:
+                        provisional_final_state = cancellable_runner.run_cancellable(
+                            _do_checkpoint,
+                            run_token,
+                            on_cancel=on_cancel,
+                            extra_cancel=extra_cancel,
+                        )
+                    else:
+                        provisional_final_state = _do_checkpoint()
                     provisional_checkpoint = ck_key
                 except Exception as fin_exc:
                     deferred_logs.append(
@@ -2267,11 +2328,38 @@ class SweepEngine:
                     and callable(sig_state.prev_handler)
                 )
 
-            def _persist_pre_observer_checkpoint() -> None:
+            def _persist_pre_observer_checkpoint(
+                *,
+                on_cancel: Callable[[], None] | None = None,
+            ) -> None:
                 nonlocal teardown_sigint_state
                 if shutdown_report is None:
                     return
+                thermal_abort_pending = bool(
+                    th_cfg is not None
+                    and active_thermal_backend is not None
+                    and thermal_teardown_state == "not_started"
+                )
                 with _defer_sigint_during_shutdown() as ckpt_sigint:
+                    def _on_ckpt_cancel() -> None:
+                        if on_cancel is not None:
+                            on_cancel()
+                        if (
+                            ckpt_sigint.poll_received()
+                            and th_cfg is not None
+                            and active_thermal_backend is not None
+                            and thermal_teardown_state == "not_started"
+                        ):
+                            _run_thermal_teardown(
+                                is_abort_or_fail=True,
+                                stop_monitor=True,
+                            )
+
+                    ckpt_runner = store_runner if thermal_abort_pending else None
+                    ckpt_on_cancel = _on_ckpt_cancel if thermal_abort_pending else None
+                    ckpt_extra_cancel = (
+                        ckpt_sigint.poll_received if thermal_abort_pending else None
+                    )
                     interrupted_now = bool(
                         teardown_interrupt is not None
                         or teardown_sigint_state is not None
@@ -2283,6 +2371,9 @@ class SweepEngine:
                             str(primary_exc) or type(primary_exc).__name__,
                             (),
                             pre_observer=True,
+                            cancellable_runner=ckpt_runner,
+                            on_cancel=ckpt_on_cancel,
+                            extra_cancel=ckpt_extra_cancel,
                         )
                     elif aborted_flag:
                         _persist_checkpoint(
@@ -2290,6 +2381,9 @@ class SweepEngine:
                             f"Aborted ({abort_mode})",
                             (),
                             pre_observer=True,
+                            cancellable_runner=ckpt_runner,
+                            on_cancel=ckpt_on_cancel,
+                            extra_cancel=ckpt_extra_cancel,
                         )
                     elif not shutdown_report.confirmed_safe:
                         _persist_checkpoint(
@@ -2297,6 +2391,9 @@ class SweepEngine:
                             "; ".join(shutdown_report.errors) or shutdown_report.reason,
                             (),
                             pre_observer=True,
+                            cancellable_runner=ckpt_runner,
+                            on_cancel=ckpt_on_cancel,
+                            extra_cancel=ckpt_extra_cancel,
                         )
                     elif interrupted_now:
                         if _has_pending_custom_sigint(ckpt_sigint):
@@ -2306,6 +2403,9 @@ class SweepEngine:
                                 (),
                                 non_terminal=True,
                                 pre_observer=True,
+                                cancellable_runner=ckpt_runner,
+                                on_cancel=ckpt_on_cancel,
+                                extra_cancel=ckpt_extra_cancel,
                             )
                         else:
                             _persist_checkpoint(
@@ -2313,6 +2413,9 @@ class SweepEngine:
                                 "Interrupted during safe shutdown teardown",
                                 (),
                                 pre_observer=True,
+                                cancellable_runner=ckpt_runner,
+                                on_cancel=ckpt_on_cancel,
+                                extra_cancel=ckpt_extra_cancel,
                             )
                     else:
                         _persist_checkpoint(
@@ -2321,6 +2424,9 @@ class SweepEngine:
                             (),
                             non_terminal=True,
                             pre_observer=True,
+                            cancellable_runner=ckpt_runner,
+                            on_cancel=ckpt_on_cancel,
+                            extra_cancel=ckpt_extra_cancel,
                         )
                 if ckpt_sigint.received and teardown_sigint_state is None:
                     teardown_sigint_state = ckpt_sigint
@@ -2479,6 +2585,7 @@ class SweepEngine:
                                         thermal_monitor.set_setpoint(
                                             th_cfg.control_loop,
                                             sp_k,
+                                            expected_channel=th_cfg.control_channel,
                                             pre_exec_check=_make_energizing_guard(
                                                 "setting setpoint"
                                             ),
@@ -2516,6 +2623,7 @@ class SweepEngine:
                                         thermal_monitor.set_setpoint(
                                             th_cfg.control_loop,
                                             sp_k,
+                                            expected_channel=th_cfg.control_channel,
                                             pre_exec_check=_make_energizing_guard(
                                                 "setting setpoint"
                                             ),
@@ -3092,10 +3200,23 @@ class SweepEngine:
                                                 )
                                             elif thermal_abort_pending:
                                                 with _defer_sigint_during_shutdown() as commit_sig:
+                                                    def _on_terminal_commit_cancel() -> None:
+                                                        _handle_mid_step_cancel()
+                                                        if (
+                                                            commit_sig.poll_received()
+                                                            and thermal_teardown_state
+                                                            == "not_started"
+                                                        ):
+                                                            _run_thermal_teardown(
+                                                                is_abort_or_fail=True,
+                                                                stop_monitor=True,
+                                                            )
+
                                                     receipt = store_runner.run_cancellable(
                                                         lambda ch=chunk: store.commit_chunk(ch),
                                                         run_token,
-                                                        on_cancel=_handle_mid_step_cancel,
+                                                        on_cancel=_on_terminal_commit_cancel,
+                                                        extra_cancel=commit_sig.poll_received,
                                                     )
                                                 if commit_sig.received:
                                                     if teardown_sigint_state is None:
@@ -3217,7 +3338,13 @@ class SweepEngine:
                                     if acquisition_terminal and (
                                         on_chunk is not None or on_progress is not None
                                     ):
-                                        _persist_pre_observer_checkpoint()
+                                        _persist_pre_observer_checkpoint(
+                                            on_cancel=_handle_mid_step_cancel
+                                        )
+                                        _handle_mid_step_cancel()
+                                        th_f_post_ckpt = _get_in_flight_thermal_fault()
+                                        if th_f_post_ckpt is not None and primary_exc is None:
+                                            raise ThermalFaultError(th_f_post_ckpt)
 
                                     if on_chunk is not None:
                                         def _invoke_on_chunk(
@@ -3277,7 +3404,16 @@ class SweepEngine:
 
                                     if on_progress is not None:
                                         if acquisition_terminal:
-                                            _persist_pre_observer_checkpoint()
+                                            _persist_pre_observer_checkpoint(
+                                                on_cancel=_handle_mid_step_cancel
+                                            )
+                                            _handle_mid_step_cancel()
+                                            th_f_post_pg_ckpt = _get_in_flight_thermal_fault()
+                                            if (
+                                                th_f_post_pg_ckpt is not None
+                                                and primary_exc is None
+                                            ):
+                                                raise ThermalFaultError(th_f_post_pg_ckpt)
 
                                         def _invoke_on_progress(
                                             c_done: int = curve.curve_index + 1,

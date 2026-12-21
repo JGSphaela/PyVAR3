@@ -6,7 +6,7 @@ import json
 import math
 from collections.abc import Collection, Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import FrozenInstanceError, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -637,13 +637,12 @@ class ProtectionPolicy:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class AcquisitionSettings:
     """Explicit ADC, preset, per-ADC integration, timing, wait, auto-abort, and format settings."""
 
     adc_mode: int = _UNSET  # type: ignore[assignment]
     adc_n: int = _UNSET  # type: ignore[assignment]
-    auto_zero: bool = _UNSET  # type: ignore[assignment]
     hold_s: float = 0.0
     delay_s: float = 0.0
     step_delay_s: float = 0.0
@@ -662,51 +661,86 @@ class AcquisitionSettings:
     hradc_n: int | None = None
     _legacy_adc_mode_explicit: bool = field(default=False, repr=False, compare=False)
     _legacy_adc_n_explicit: bool = field(default=False, repr=False, compare=False)
-    _auto_zero_explicit: bool = field(default=False, repr=False, compare=False)
-    _auto_zero_implicit_val: Any = field(default=_UNSET, repr=False, compare=False)
+    _auto_zero_override: Any = field(default=_UNSET, repr=False, compare=False)
+    _auto_zero_resolved: bool = field(default=False, init=False, repr=False, compare=True)
 
-    def __post_init__(self) -> None:
-        raw_mode = self.adc_mode
-        raw_n = self.adc_n
-        raw_az = self.auto_zero
+    def __init__(
+        self,
+        adc_mode: int = _UNSET,  # type: ignore[assignment]
+        adc_n: int = _UNSET,  # type: ignore[assignment]
+        auto_zero: Any = _UNSET,
+        hold_s: float = 0.0,
+        delay_s: float = 0.0,
+        step_delay_s: float = 0.0,
+        wait_source_coeff: float = 1.0,
+        wait_source_offset_s: float = 0.0,
+        wait_meas_coeff: float = 1.0,
+        wait_meas_offset_s: float = 0.0,
+        auto_abort_on_compliance: bool = True,
+        post_sweep_state: int = 1,
+        timestamps_enabled: bool = False,
+        output_format: int | None = None,
+        preset: str | None = None,
+        hsadc_mode: int | None = None,
+        hsadc_n: int | None = None,
+        hradc_mode: int | None = None,
+        hradc_n: int | None = None,
+        _legacy_adc_mode_explicit: bool = False,
+        _legacy_adc_n_explicit: bool = False,
+        _auto_zero_override: Any = _UNSET,
+    ) -> None:
+        raw_mode = adc_mode
+        raw_n = adc_n
         mode_explicit = raw_mode is not _UNSET and not isinstance(raw_mode, _ImplicitInt)
         n_explicit = raw_n is not _UNSET and not isinstance(raw_n, _ImplicitInt)
-        if raw_az is _UNSET:
-            az_explicit = False
-        elif (
-            not self._auto_zero_explicit
-            and self._auto_zero_implicit_val is not _UNSET
-            and isinstance(raw_az, bool)
-            and raw_az is self._auto_zero_implicit_val
-        ):
-            # Carried preset/default auto_zero from dataclasses.replace(); re-resolve cleanly.
-            az_explicit = False
-        else:
-            az_explicit = True
+        az_override = auto_zero if auto_zero is not _UNSET else _auto_zero_override
 
         spec = None
-        if self.preset is not None:
+        norm_preset = preset
+        if preset is not None:
             try:
-                parsed_preset = parse_acquisition_preset(self.preset)
+                parsed_preset = parse_acquisition_preset(preset)
                 if parsed_preset is not None:
                     spec = ACQUISITION_PRESET_SPECS[parsed_preset]
-                    object.__setattr__(self, "preset", parsed_preset.value)
+                    norm_preset = parsed_preset.value
             except ValueError:
                 spec = None
 
-        eff_az = raw_az if az_explicit else (spec.auto_zero if spec is not None else False)
+        eff_az = (
+            az_override
+            if az_override is not _UNSET
+            else (spec.auto_zero if spec is not None else False)
+        )
         object.__setattr__(self, "adc_mode", raw_mode if mode_explicit else _ImplicitInt(0))
         object.__setattr__(self, "adc_n", raw_n if n_explicit else _ImplicitInt(1))
-        object.__setattr__(self, "auto_zero", eff_az)
+        object.__setattr__(self, "hold_s", hold_s)
+        object.__setattr__(self, "delay_s", delay_s)
+        object.__setattr__(self, "step_delay_s", step_delay_s)
+        object.__setattr__(self, "wait_source_coeff", wait_source_coeff)
+        object.__setattr__(self, "wait_source_offset_s", wait_source_offset_s)
+        object.__setattr__(self, "wait_meas_coeff", wait_meas_coeff)
+        object.__setattr__(self, "wait_meas_offset_s", wait_meas_offset_s)
+        object.__setattr__(self, "auto_abort_on_compliance", auto_abort_on_compliance)
+        object.__setattr__(self, "post_sweep_state", post_sweep_state)
+        object.__setattr__(self, "timestamps_enabled", timestamps_enabled)
+        object.__setattr__(self, "output_format", output_format)
+        object.__setattr__(self, "preset", norm_preset)
+        object.__setattr__(
+            self, "hsadc_mode", None if isinstance(hsadc_mode, _ImplicitInt) else hsadc_mode
+        )
+        object.__setattr__(
+            self, "hsadc_n", None if isinstance(hsadc_n, _ImplicitInt) else hsadc_n
+        )
+        object.__setattr__(
+            self, "hradc_mode", None if isinstance(hradc_mode, _ImplicitInt) else hradc_mode
+        )
+        object.__setattr__(
+            self, "hradc_n", None if isinstance(hradc_n, _ImplicitInt) else hradc_n
+        )
         object.__setattr__(self, "_legacy_adc_mode_explicit", mode_explicit)
         object.__setattr__(self, "_legacy_adc_n_explicit", n_explicit)
-        object.__setattr__(self, "_auto_zero_explicit", az_explicit)
-        object.__setattr__(self, "_auto_zero_implicit_val", _UNSET if az_explicit else eff_az)
-
-        # Reset carried implicit per-ADC values so replace() re-resolves preset/overrides cleanly.
-        for attr_name in ("hsadc_mode", "hsadc_n", "hradc_mode", "hradc_n"):
-            if isinstance(getattr(self, attr_name), _ImplicitInt):
-                object.__setattr__(self, attr_name, None)
+        object.__setattr__(self, "_auto_zero_override", az_override)
+        object.__setattr__(self, "_auto_zero_resolved", eff_az)
 
         # Populate per-ADC fields from preset unless legacy adc_mode/adc_n explicitly override.
         if spec is not None and not (mode_explicit or n_explicit):
@@ -719,13 +753,25 @@ class AcquisitionSettings:
             if self.hradc_n is None:
                 object.__setattr__(self, "hradc_n", _ImplicitInt(spec.hradc_n))
 
+    @property
+    def auto_zero(self) -> bool:
+        return self._auto_zero_resolved
+
+    @auto_zero.setter
+    def auto_zero(self, _value: Any) -> None:
+        raise FrozenInstanceError("cannot assign to field 'auto_zero'")
+
+    @property
+    def _auto_zero_explicit(self) -> bool:
+        return self._auto_zero_override is not _UNSET
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        if self.preset is None or self._legacy_adc_mode_explicit:
+        if self._legacy_adc_mode_explicit:
             out["adc_mode"] = int(self.adc_mode)
-        if self.preset is None or self._legacy_adc_n_explicit:
+        if self._legacy_adc_n_explicit:
             out["adc_n"] = int(self.adc_n)
-        if self.preset is None or self._auto_zero_explicit:
+        if self._auto_zero_explicit:
             out["auto_zero"] = self.auto_zero
         out.update(
             {

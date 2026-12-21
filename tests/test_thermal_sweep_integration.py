@@ -1245,3 +1245,354 @@ def test_rereview_pre_alarm_schema_v2_recovery_and_export(tmp_path: Path) -> Non
     )
     df_opt_in, _ = read_derivative_csv(csv_opt_in)
     assert len(df_opt_in) == len(rows) - 1
+
+
+def test_rereview_blocked_pre_observer_checkpoint_aborts_heater_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    for case in ("cancel", "alarm"):
+        plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+        _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+        m.loops[1].heater_range = 2
+        tok = CancellationToken()
+
+        ckpt_entered = threading.Event()
+        release_ckpt = threading.Event()
+        state: dict[str, object] = {"heater_off_while_blocked": False, "armed": True}
+        orig_ckpt = RunStore.checkpoint_shutdown
+
+        def _blocking_ckpt(
+            self_store,
+            *args,
+            _entered=ckpt_entered,
+            _release=release_ckpt,
+            _st=state,
+            **kwargs,
+        ):
+            if _st["armed"]:
+                _st["armed"] = False
+                _entered.set()
+                _release.wait(timeout=5.0)
+            return orig_ckpt(self_store, *args, **kwargs)
+
+        monkeypatch.setattr(RunStore, "checkpoint_shutdown", _blocking_ckpt)
+
+        def _trigger(
+            _case=case,
+            _m=m,
+            _tok=tok,
+            _entered=ckpt_entered,
+            _release=release_ckpt,
+            _st=state,
+        ):
+            if not _entered.wait(timeout=5.0):
+                return
+            try:
+                if _case == "cancel":
+                    _tok.request_active_abort()
+                else:
+                    _m.set_alarm_status("A", high=True, low=False)
+                deadline = time.monotonic() + 3.0
+                while _m.loops[1].heater_range != 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                _st["heater_off_while_blocked"] = _m.loops[1].heater_range == 0
+            finally:
+                _release.set()
+
+        trig_th = threading.Thread(target=_trigger, daemon=True)
+        trig_th.start()
+        try:
+            if case == "cancel":
+                with pytest.raises(MeasurementAbortedError):
+                    SweepEngine(sb, thermal_backend=mb).run(
+                        plan,
+                        tmp_path / f"ckpt_{case}",
+                        cancel_token=tok,
+                        on_chunk=lambda _c: None,
+                    )
+            else:
+                with pytest.raises(ThermalFaultError, match="alarm"):
+                    SweepEngine(sb, thermal_backend=mb).run(
+                        plan,
+                        tmp_path / f"ckpt_{case}",
+                        cancel_token=tok,
+                        on_chunk=lambda _c: None,
+                    )
+        finally:
+            release_ckpt.set()
+            trig_th.join(timeout=3.0)
+            monkeypatch.setattr(RunStore, "checkpoint_shutdown", orig_ckpt)
+
+        assert state["heater_off_while_blocked"] is True, f"Failed for case={case}"
+        assert m.loops[1].heater_range == 0
+
+
+def test_rereview_direct_api_sigint_during_blocked_terminal_commit_aborts_heater(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+    import sys
+    import time
+
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m.loops[1].heater_range = 2
+
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    state: dict[str, object] = {"heater_off_while_blocked": False, "saw_deferred": False}
+    orig_commit = RunStore.commit_chunk
+
+    def _blocking_commit(self_store, chunk):
+        commit_entered.set()
+        release_commit.wait(timeout=5.0)
+        return orig_commit(self_store, chunk)
+
+    monkeypatch.setattr(RunStore, "commit_chunk", _blocking_commit)
+    prev_sig = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def _send_sigint() -> None:
+        if not commit_entered.wait(timeout=5.0):
+            return
+        try:
+            deadline_h = time.monotonic() + 2.0
+            cur_h = signal.getsignal(signal.SIGINT)
+            while cur_h is signal.default_int_handler and time.monotonic() < deadline_h:
+                time.sleep(0.005)
+                cur_h = signal.getsignal(signal.SIGINT)
+            if cur_h is not signal.default_int_handler and callable(cur_h):
+                state["saw_deferred"] = True
+                if sys.platform == "win32":
+                    cur_h(signal.SIGINT, None)
+                else:
+                    signal.raise_signal(signal.SIGINT)
+            deadline = time.monotonic() + 3.0
+            while m.loops[1].heater_range != 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            state["heater_off_while_blocked"] = m.loops[1].heater_range == 0
+        finally:
+            release_commit.set()
+
+    sig_th = threading.Thread(target=_send_sigint, daemon=True)
+    sig_th.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / "sigint_terminal_commit")
+    finally:
+        release_commit.set()
+        sig_th.join(timeout=3.0)
+        signal.signal(signal.SIGINT, prev_sig)
+        monkeypatch.setattr(RunStore, "commit_chunk", orig_commit)
+
+    assert state["saw_deferred"] is True
+    assert state["heater_off_while_blocked"] is True
+    assert m.loops[1].heater_range == 0
+
+
+def test_rereview_per_channel_sensor_timestamp_continuity(tmp_path: Path) -> None:
+    import time
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.engine.sweep_engine import _evaluate_thermal_window
+    from pyvar3.exceptions import ThermalStaleReadingError
+    from pyvar3.instruments.model335 import ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    plan_fail = _thermal_plan(
+        setpoints_k=(300.0,),
+        max_chunk_sample_age_s=1.0,
+        missing_policy="fail",
+        abort_policy="disable_heater",
+    )
+    assert plan_fail.thermal is not None
+    th_cfg = plan_fail.thermal
+
+    def _mk_snap(seq: int, t_a: float, t_b: float, cap_t: float) -> ThermalSnapshot:
+        return ThermalSnapshot(
+            captured_utc="2026-12-21T00:00:00+00:00",
+            captured_monotonic_s=cap_t,
+            sequence_id=seq,
+            readings={
+                "A": ThermalReading(
+                    channel="A",
+                    sensor_label="sensor_A",
+                    temperature_k=300.0,
+                    raw_status_code=0,
+                    status_flags=ThermalReadingStatusFlag.NONE,
+                    is_valid=True,
+                    units="K",
+                    timestamp_utc="2026-12-21T00:00:00+00:00",
+                    monotonic_s=t_a,
+                    sequence_id=seq,
+                ),
+                "B": ThermalReading(
+                    channel="B",
+                    sensor_label="sensor_B",
+                    temperature_k=300.0,
+                    raw_status_code=0,
+                    status_flags=ThermalReadingStatusFlag.NONE,
+                    is_valid=True,
+                    units="K",
+                    timestamp_utc="2026-12-21T00:00:00+00:00",
+                    monotonic_s=t_b,
+                    sequence_id=seq,
+                ),
+            },
+            control_loop=1,
+            control_channel="A",
+            setpoint_value=300.0,
+            setpoint_units="K",
+            ramp_enabled=False,
+            ramp_rate_k_per_min=0.0,
+            is_ramping=False,
+            heater_range=1,
+            heater_output_pct=10.0,
+            heater_status=HeaterStatus.NO_ERROR,
+            comm_ok=True,
+            last_error=None,
+            consecutive_comm_errors=0,
+        )
+
+    # Poll completion gap is 0.45s (<= 1.0s), yet sensor A gap is 1.25s (> 1.0s).
+    res_a = _evaluate_thermal_window(
+        (_mk_snap(2, 1.25, 1.30, 1.35),),
+        pre_snap=_mk_snap(1, 0.0, 0.1, 0.9),
+        overflowed=False,
+        th=th_cfg,
+        setpoint_k=300.0,
+        post_now_s=1.40,
+    )
+    assert res_a.fresh_and_valid is False
+    assert res_a.is_stale is True
+    assert "Sensor A" in (res_a.reason or "")
+
+    # Gap strictly on non-control monitored channel B must also fail.
+    res_b = _evaluate_thermal_window(
+        (_mk_snap(2, 0.5, 1.25, 1.30),),
+        pre_snap=_mk_snap(1, 0.0, 0.0, 0.9),
+        overflowed=False,
+        th=th_cfg,
+        setpoint_k=300.0,
+        post_now_s=1.35,
+    )
+    assert res_b.fresh_and_valid is False
+    assert res_b.is_stale is True
+    assert "Sensor B" in (res_b.reason or "")
+
+    # Full SweepEngine regression with skewed pre-sweep reading timestamp vs captured time.
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    orig_poll = mb.poll_once
+    orig_cfg = sb.configure_sweep
+    orig_exec = sb.execute_inner_sweep
+    skew = {"skew_next": False, "shifted_once": False, "hold_next": False}
+    skew_done = threading.Event()
+    release_next_poll = threading.Event()
+    from pyvar3.engine import sweep_engine as se_mod
+
+    orig_wait_stab = se_mod.wait_for_stabilization
+    active_monitor_holder: list[object] = []
+
+    def _capture_monitor(monitor, *args, **kwargs):
+        active_monitor_holder.append(monitor)
+        return orig_wait_stab(monitor, *args, **kwargs)
+
+    def _skewed_poll(*args, **kwargs):
+        if skew["hold_next"]:
+            skew["hold_next"] = False
+            release_next_poll.wait(timeout=3.0)
+        snap = orig_poll(*args, **kwargs)
+        if skew["skew_next"] and not skew["shifted_once"]:
+            skew["shifted_once"] = True
+            skew["skew_next"] = False
+            skew["hold_next"] = True
+            shifted = dict(snap.readings)
+            shifted["A"] = dc_replace(
+                shifted["A"], monotonic_s=shifted["A"].monotonic_s - 0.75
+            )
+            skew_done.set()
+            return dc_replace(snap, readings=shifted)
+        return snap
+
+    def _cfg_then_skew(*args, **kwargs):
+        res = orig_cfg(*args, **kwargs)
+        skew["skew_next"] = True
+        assert skew_done.wait(timeout=3.0)
+        # Wait briefly so the shifted snapshot is published to the monitor cache.
+        if active_monitor_holder:
+            mon = active_monitor_holder[0]
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                latest = mon.get_latest_snapshot()  # type: ignore[attr-defined]
+                if (
+                    latest is not None
+                    and latest.readings.get("A") is not None
+                    and (latest.captured_monotonic_s - latest.readings["A"].monotonic_s) >= 0.65
+                ):
+                    break
+                time.sleep(0.005)
+        return res
+
+    def _exec_with_delay(schema, *, cancel_token=None, **kwargs):
+        pre_seq = 0
+        if active_monitor_holder:
+            latest = active_monitor_holder[0].get_latest_snapshot()  # type: ignore[attr-defined]
+            pre_seq = latest.sequence_id if latest is not None else 0
+        time.sleep(0.35)
+        release_next_poll.set()
+        if active_monitor_holder:
+            active_monitor_holder[0].wait_for_fresh_snapshot(  # type: ignore[attr-defined]
+                after_sequence_id=pre_seq, timeout_s=2.0
+            )
+        return orig_exec(schema, cancel_token=cancel_token, **kwargs)
+
+    mb.poll_once = _skewed_poll  # type: ignore[method-assign]
+    sb.configure_sweep = _cfg_then_skew  # type: ignore[method-assign]
+    sb.execute_inner_sweep = _exec_with_delay  # type: ignore[method-assign]
+    se_mod.wait_for_stabilization = _capture_monitor  # type: ignore[assignment]
+    try:
+        with pytest.raises(ThermalStaleReadingError, match="Sensor A sampling gap"):
+            SweepEngine(sb, thermal_backend=mb).run(plan_fail, tmp_path / "sensor_gap_fail")
+    finally:
+        release_next_poll.set()
+        se_mod.wait_for_stabilization = orig_wait_stab  # type: ignore[assignment]
+        mb.poll_once = orig_poll  # type: ignore[method-assign]
+        sb.configure_sweep = orig_cfg  # type: ignore[method-assign]
+        sb.execute_inner_sweep = orig_exec  # type: ignore[method-assign]
+    assert skew["shifted_once"] is True
+    assert m.loops[1].heater_range == 0
+
+
+@pytest.mark.parametrize("mutation", ("remap_input", "celsius_units", "lower_tlimit"))
+def test_rereview_live_revalidation_between_temperature_groups(
+    tmp_path: Path, mutation: str
+) -> None:
+    from pyvar3.instruments import model335_commands as mc
+
+    plan = _thermal_plan(setpoints_k=(300.0, 310.0), abort_policy="disable_heater")
+    _s, m, _st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    mutated = {"done": False}
+
+    def _mutate_between_groups(_chunk) -> None:
+        if mutated["done"]:
+            return
+        mutated["done"] = True
+        if mutation == "remap_input":
+            m.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        elif mutation == "celsius_units":
+            m.set_input_units("A", mc.InputUnits.CELSIUS)
+        elif mutation == "lower_tlimit":
+            m.inputs["A"].tlimit_k = 305.0
+
+    with pytest.raises(ThermalConfigurationError):
+        SweepEngine(sb, thermal_backend=mb).run(
+            plan,
+            tmp_path / f"live_reval_{mutation}",
+            on_chunk=_mutate_between_groups,
+        )
+    assert mutated["done"] is True
+    assert not any(c.strip().startswith("SETP 1,310") for op, c in mt.history if op == "WRITE")
+    assert m.loops[1].setpoint == pytest.approx(300.0)
+    assert m.loops[1].heater_range == 0

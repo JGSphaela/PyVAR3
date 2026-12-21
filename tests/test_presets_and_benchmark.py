@@ -649,3 +649,67 @@ def test_acquisition_replace_and_json_roundtrip_preserve_implicit_derived_fields
         )
         assert c_n.execution_config.hsadc_mode == 2, label
         assert c_n.execution_config.hsadc_n == 4, label
+
+
+def test_rereview_explicit_auto_zero_and_unnamed_roundtrip() -> None:
+    from dataclasses import FrozenInstanceError
+    from dataclasses import replace as dc_replace
+
+    inv = default_lab_e5270b_inventory()
+
+    # 1. Explicit auto_zero matching old preset default stays explicit in both directions.
+    fast_acq = AcquisitionSettings(preset="fast", output_format=21)
+    fast_to_prec_explicit_false = dc_replace(fast_acq, preset="precision", auto_zero=False)
+    assert fast_to_prec_explicit_false.auto_zero is False
+    assert fast_to_prec_explicit_false.to_dict()["auto_zero"] is False
+    c_f2p = PlanCompiler.compile(
+        _base_mosfet_plan(acquisition=fast_to_prec_explicit_false, outer_drain=(0.5,)), inv
+    )
+    assert c_f2p.execution_config.auto_zero is False
+
+    prec_acq = AcquisitionSettings(preset="precision", output_format=21)
+    prec_to_fast_explicit_true = dc_replace(prec_acq, preset="fast", auto_zero=True)
+    assert prec_to_fast_explicit_true.auto_zero is True
+    assert prec_to_fast_explicit_true.to_dict()["auto_zero"] is True
+    c_p2f = PlanCompiler.compile(
+        _base_mosfet_plan(acquisition=prec_to_fast_explicit_true, outer_drain=(0.5,)), inv
+    )
+    assert c_p2f.execution_config.auto_zero is True
+
+    chained = dc_replace(dc_replace(fast_acq, auto_zero=False), preset="precision")
+    assert chained.auto_zero is False
+    assert chained.to_dict()["auto_zero"] is False
+
+    with pytest.raises(FrozenInstanceError):
+        fast_acq.auto_zero = True  # type: ignore[misc]
+
+    # 2. Unnamed default AcquisitionSettings preserves implicit provenance across JSON round-trip.
+    unnamed = AcquisitionSettings(output_format=21)
+    unnamed_dict = unnamed.to_dict()
+    for omitted in ("adc_mode", "adc_n", "auto_zero"):
+        assert omitted not in unnamed_dict
+    unnamed_rt = AcquisitionSettings.from_dict(json.loads(json.dumps(unnamed_dict)))
+    for label, src in (("direct", unnamed), ("roundtrip", unnamed_rt)):
+        sw_prec = dc_replace(src, preset="precision")
+        assert sw_prec.auto_zero is True, label
+        c_prec = PlanCompiler.compile(
+            _base_mosfet_plan(acquisition=sw_prec, outer_drain=(0.5,)), inv
+        )
+        assert c_prec.execution_config.hradc_mode == 0, label
+        assert c_prec.execution_config.hradc_n == 6, label
+        assert c_prec.execution_config.auto_zero is True, label
+
+    # Explicit unnamed overrides DO serialize and survive round-trip + preset switch.
+    unnamed_exp = AcquisitionSettings(adc_mode=0, adc_n=1, auto_zero=False, output_format=21)
+    exp_dict = unnamed_exp.to_dict()
+    assert exp_dict["adc_mode"] == 0
+    assert exp_dict["adc_n"] == 1
+    assert exp_dict["auto_zero"] is False
+    unnamed_exp_rt = AcquisitionSettings.from_dict(json.loads(json.dumps(exp_dict)))
+    sw_exp = dc_replace(unnamed_exp_rt, preset="precision")
+    assert sw_exp.auto_zero is False
+    c_exp = PlanCompiler.compile(
+        _base_mosfet_plan(acquisition=sw_exp, outer_drain=(0.5,)), inv
+    )
+    assert c_exp.execution_config.hradc_n == 1
+    assert c_exp.execution_config.auto_zero is False

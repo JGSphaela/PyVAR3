@@ -760,3 +760,105 @@ def test_rereview_conservative_timestamp_and_atomic_start(monkeypatch) -> None:
     assert len(threads_seen) == 1
     assert active_polls["max"] == 1
     assert b2._active_monitor is None
+
+
+def test_rereview_set_setpoint_live_revalidation() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-live-setp", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=4.0, max_temp_k=350.0
+        )
+        tr.history.clear()
+
+        # 1. Front-panel remap A -> B without rediscovery.
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        with pytest.raises(ThermalConfigurationError, match="changed to B"):
+            backend.set_setpoint(1, 290.0)
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        # 2. Front-panel units switch KELVIN -> CELSIUS without rediscovery.
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+        emu.set_input_units("A", mc.InputUnits.CELSIUS)
+        with pytest.raises(ThermalConfigurationError, match="CELSIUS"):
+            backend.set_setpoint(1, 290.0)
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        # 3. Front-panel output mode switch CLOSED_LOOP_PID -> OPEN_LOOP without rediscovery.
+        emu.set_input_units("A", mc.InputUnits.KELVIN)
+        emu.set_outmode(1, mc.OutputControlMode.OPEN_LOOP, mc.ControlInputChannel.A)
+        with pytest.raises(ThermalConfigurationError, match="OPEN_LOOP"):
+            backend.set_setpoint(1, 290.0)
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        # 4. Front-panel TLIMIT lowered below target without rediscovery.
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+        emu.inputs["A"].tlimit_k = 280.0
+        with pytest.raises(ThermalConfigurationError, match="TLIMIT"):
+            backend.set_setpoint(1, 290.0)
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        # Valid target below lowered TLIMIT succeeds and writes SETP.
+        backend.set_setpoint(1, 270.0, expected_channel="A")
+        assert emu.loops[1].setpoint == pytest.approx(270.0)
+
+
+def test_rereview_concurrent_start_stop_race() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    backend = Model335Backend(
+        "sim://m335-start-stop-race",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+    orig_claim = backend._claim_monitor
+
+    with backend:
+        for _ in range(10):
+            claim_entered = threading.Event()
+            release_claim = threading.Event()
+            stop_started = threading.Event()
+            errors: list[BaseException] = []
+
+            def _blocking_claim(m, tok, _e=claim_entered, _r=release_claim):
+                res = orig_claim(m, tok)
+                _e.set()
+                _r.wait(timeout=2.0)
+                return res
+
+            backend._claim_monitor = _blocking_claim  # type: ignore[method-assign]
+
+            def _do_start() -> None:
+                try:
+                    mon.start()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _do_stop(_ss=stop_started) -> None:
+                try:
+                    _ss.set()
+                    mon.stop(timeout_s=2.0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t_start = threading.Thread(target=_do_start, daemon=True)
+            t_start.start()
+            assert claim_entered.wait(timeout=2.0)
+            t_stop = threading.Thread(target=_do_stop, daemon=True)
+            t_stop.start()
+            assert stop_started.wait(timeout=2.0)
+            time.sleep(0.02)
+            release_claim.set()
+            t_start.join(timeout=3.0)
+            t_stop.join(timeout=3.0)
+            backend._claim_monitor = orig_claim  # type: ignore[method-assign]
+
+            assert not errors, f"Unexpected start/stop errors: {errors}"
+            assert not t_start.is_alive()
+            assert not t_stop.is_alive()
+            assert mon.is_running is False
+            assert backend._active_monitor is None
+            assert not [
+                th for th in threading.enumerate() if th.name == "pyvar3-model335-poller"
+            ]

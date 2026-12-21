@@ -599,3 +599,53 @@ def test_acquisition_replace_strict_bool_hysteresis_and_abort_timing(
     rec_ab = RunStore.recover(ab_exc.value.run_dir)
     assert isinstance(rec_ab.status.get("timing_summary"), dict)
     assert "total_wall_s" in rec_ab.status["timing_summary"]
+
+
+def test_acquisition_replace_and_json_roundtrip_preserve_implicit_derived_fields() -> None:
+    from dataclasses import replace as dc_replace
+
+    inv = default_lab_e5270b_inventory()
+    fast_acq = AcquisitionSettings(preset="fast", output_format=21)
+    fast_dict = fast_acq.to_dict()
+    for omitted in (
+        "adc_mode",
+        "adc_n",
+        "auto_zero",
+        "hsadc_mode",
+        "hsadc_n",
+        "hradc_mode",
+        "hradc_n",
+    ):
+        assert omitted not in fast_dict
+
+    # Switching preset from fast -> precision adopts precision auto_zero=True.
+    assert dc_replace(fast_acq, preset="precision").auto_zero is True
+    # Explicit auto_zero=False stays preserved across preset switch.
+    explicit_az_acq = AcquisitionSettings(preset="fast", auto_zero=False, output_format=21)
+    assert explicit_az_acq.to_dict()["auto_zero"] is False
+    assert dc_replace(explicit_az_acq, preset="precision").auto_zero is False
+
+    # JSON round-trip preserves implicit status for both preset switch and adc_n override.
+    bal_acq = AcquisitionSettings(preset="balanced", output_format=21)
+    bal_rt = AcquisitionSettings.from_dict(json.loads(json.dumps(bal_acq.to_dict())))
+    assert bal_rt.to_dict() == bal_acq.to_dict()
+
+    for label, src in (("direct", bal_acq), ("roundtrip", bal_rt)):
+        sw_prec = dc_replace(src, preset="precision")
+        assert sw_prec.auto_zero is True, label
+        c_prec = PlanCompiler.compile(
+            _base_mosfet_plan(acquisition=sw_prec, outer_drain=(0.5,)), inv
+        )
+        assert c_prec.execution_config.hradc_mode == 0, label
+        assert c_prec.execution_config.hradc_n == 6, label
+        assert c_prec.execution_config.auto_zero is True, label
+
+        ov_n = dc_replace(src, adc_n=4)
+        c_n = PlanCompiler.compile(
+            _base_mosfet_plan(
+                acquisition=ov_n, gate_i_rng=-14, drain_i_rng=-18, outer_drain=(0.5,)
+            ),
+            inv,
+        )
+        assert c_n.execution_config.hsadc_mode == 2, label
+        assert c_n.execution_config.hsadc_n == 4, label

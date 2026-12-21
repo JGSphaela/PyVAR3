@@ -511,3 +511,252 @@ def test_model335_write_readback_alarm_output_mode_and_poller_retention() -> Non
         assert not old_thread.is_alive()
         mon.start()
         mon.stop(timeout_s=2.0)
+
+
+def test_rereview_ramp_zero_readback_and_live_standby_validation() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-rereview1", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory()
+        backend.validate_control_mapping(
+            1,
+            "A",
+            setpoints_k=(250.0, 300.0),
+            safe_standby_setpoint_k=280.0,
+            min_temp_k=2.0,
+            max_temp_k=400.0,
+        )
+        orig_query = tr.query
+        ramp_override: dict[str, str | None] = {"val": "1,0\r\n"}
+
+        def _fake_ramp_query(cmd: str) -> str:
+            if cmd.strip() == "RAMP? 1" and ramp_override["val"] is not None:
+                return ramp_override["val"]
+            return orig_query(cmd)
+
+        tr.query = _fake_ramp_query  # type: ignore[method-assign]
+        with pytest.raises(ThermalFaultError, match="ramp write was not confirmed"):
+            backend.configure_ramp(1, True, 0.1)
+        ramp_override["val"] = "1,0.2\r\n"
+        with pytest.raises(ThermalFaultError, match="ramp write was not confirmed"):
+            backend.configure_ramp(1, True, 0.1)
+        ramp_override["val"] = None
+        backend.configure_ramp(1, True, 0.1)
+        tr.query = orig_query  # type: ignore[method-assign]
+
+        # Live remapped control input, non-Kelvin units, and lowered TLIMIT block standby SETP.
+        tr.history.clear()
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        rep_remap = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=280.0
+        )
+        assert rep_remap.confirmed is False
+        assert rep_remap.action_taken == "rejected_remapped_control_input"
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+        unit_mode = {"intype": None, "tlimit": None}
+
+        def _fake_live_meta(cmd: str) -> str:
+            c = cmd.strip()
+            if c == "INTYPE? A" and unit_mode["intype"] is not None:
+                return unit_mode["intype"]
+            if c == "TLIMIT? A" and unit_mode["tlimit"] is not None:
+                return unit_mode["tlimit"]
+            return orig_query(cmd)
+
+        tr.query = _fake_live_meta  # type: ignore[method-assign]
+        unit_mode["intype"] = "1,0,0,0,2\r\n"  # Celsius
+        rep_units = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=280.0
+        )
+        assert rep_units.confirmed is False
+        assert rep_units.action_taken == "rejected_input_units"
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+
+        unit_mode["intype"] = None
+        unit_mode["tlimit"] = "250.0\r\n"
+        rep_lim = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=280.0
+        )
+        assert rep_lim.confirmed is False
+        assert rep_lim.action_taken == "rejected_temperature_limit"
+        assert not any(c.startswith("SETP ") for op, c in tr.history if op == "WRITE")
+        tr.query = orig_query  # type: ignore[method-assign]
+
+
+def test_rereview_disable_heater_lost_readback_and_queued_cancel() -> None:
+    from pyvar3.exceptions import MeasurementAbortedError
+
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-rereview2", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory()
+        # Unpreflighted loop must NOT send blind RANGE 0 if OUTMODE? fails.
+        orig_query = tr.query
+
+        def _fail_outmode(cmd: str) -> str:
+            if cmd.strip().startswith("OUTMODE? "):
+                raise TimeoutError("lost OUTMODE readback")
+            return orig_query(cmd)
+
+        tr.query = _fail_outmode  # type: ignore[method-assign]
+        rep_unverified = backend.apply_abort_policy("disable_heater", 1)
+        assert rep_unverified.confirmed is False
+        assert rep_unverified.action_taken == "failed"
+        assert not any(c.startswith("RANGE ") for op, c in tr.history if op == "WRITE")
+        tr.query = orig_query  # type: ignore[method-assign]
+
+        # Preflighted loop 1 attempts best-effort RANGE 1,0 when OUTMODE? times out.
+        backend.validate_control_mapping(
+            1, "A", require_closed_loop=True, require_heater_output=True
+        )
+        emu.loops[1].heater_range = 2
+        tr.history.clear()
+        tr.query = _fail_outmode  # type: ignore[method-assign]
+        rep_best_effort = backend.apply_abort_policy("disable_heater", 1)
+        assert rep_best_effort.confirmed is False
+        assert rep_best_effort.action_taken == "attempted_disable_heater_range_0_unconfirmed"
+        assert any(c.strip() == "RANGE 1,0" for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0
+        assert any("Pre-disable validation readback failed" in e for e in rep_best_effort.errors)
+        tr.query = orig_query  # type: ignore[method-assign]
+
+        # Known MONITOR_OUT remains explicitly rejected with no RANGE write.
+        tr.history.clear()
+        emu.set_outmode(2, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+        rep_mon = backend.apply_abort_policy("disable_heater", 2)
+        assert rep_mon.confirmed is False
+        assert rep_mon.action_taken == "rejected_output_mode"
+        assert not any(c.startswith("RANGE ") for op, c in tr.history if op == "WRITE")
+
+        # Queued energizing RANGE write is aborted at execution time when cancelled during poll.
+        tr.history.clear()
+        emu.loops[1].heater_range = 0
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.05)
+        entered = threading.Event()
+        release = threading.Event()
+        orig_poll = backend.poll_once
+        poll_count = {"n": 0}
+
+        def _block_first_poll(*args, **kwargs):
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                entered.set()
+                release.wait(timeout=3.0)
+            return orig_poll(*args, **kwargs)
+
+        backend.poll_once = _block_first_poll  # type: ignore[method-assign]
+        cancelled = {"flag": False}
+
+        def _guard() -> None:
+            if cancelled["flag"]:
+                raise MeasurementAbortedError("cancelled while queued", mode="ACTIVE_ABORT")
+
+        exc_holder: list[BaseException] = []
+
+        def _submit_range() -> None:
+            try:
+                mon.set_heater_range(1, 2, timeout_s=3.0, pre_exec_check=_guard)
+            except BaseException as exc:
+                exc_holder.append(exc)
+
+        mon.start()
+        try:
+            assert entered.wait(timeout=2.0)
+            th = threading.Thread(target=_submit_range, daemon=True)
+            th.start()
+            deadline = time.monotonic() + 2.0
+            while mon._cmd_queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            cancelled["flag"] = True
+            release.set()
+            th.join(timeout=3.0)
+        finally:
+            release.set()
+            mon.stop(timeout_s=2.0)
+            backend.poll_once = orig_poll  # type: ignore[method-assign]
+        assert len(exc_holder) == 1
+        assert isinstance(exc_holder[0], MeasurementAbortedError)
+        assert not any(c.startswith("RANGE ") for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0
+
+
+def test_rereview_conservative_timestamp_and_atomic_start(monkeypatch) -> None:
+    import pyvar3.instruments.model335 as m335_mod
+
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-rereview3", transport_factory=lambda _r, _t: tr)
+    fake_clock = {"t": 100.0}
+    orig_monotonic = m335_mod.time.monotonic
+    monkeypatch.setattr(m335_mod.time, "monotonic", lambda: fake_clock["t"])
+    orig_query = tr.query
+
+    def _slow_status_query(cmd: str) -> str:
+        c = cmd.strip()
+        if c == "KRDG? A":
+            fake_clock["t"] += 0.25
+        elif c in ("RDGST? A", "ALARMST? A"):
+            fake_clock["t"] += 10.0
+        return orig_query(cmd)
+
+    tr.query = _slow_status_query  # type: ignore[method-assign]
+    with backend:
+        snap = backend.poll_once(monitor_channels=("A",), control_loop=1)
+    assert snap.readings["A"].monotonic_s == pytest.approx(100.0)
+    assert snap.captured_monotonic_s >= 120.25
+    monkeypatch.setattr(m335_mod.time, "monotonic", orig_monotonic)
+    tr.query = orig_query  # type: ignore[method-assign]
+
+    # Barrier-synchronized concurrent start() must launch exactly one poller thread.
+    b2 = Model335Backend(
+        "sim://m335-atomic-start",
+        transport_factory=lambda _r, _t: MockVisaTransport(Model335Emulator(initial_temp_k=300.0)),
+    )
+    mon = ThermalMonitor(b2, monitor_channels=("A",), poll_interval_s=0.05)
+    active_polls = {"cur": 0, "max": 0}
+    lock = threading.Lock()
+    threads_seen: set[int] = set()
+    orig_poll2 = b2.poll_once
+
+    def _track_poll(*args, **kwargs):
+        tid = threading.get_ident()
+        with lock:
+            threads_seen.add(tid)
+            active_polls["cur"] += 1
+            active_polls["max"] = max(active_polls["max"], active_polls["cur"])
+        try:
+            time.sleep(0.01)
+            return orig_poll2(*args, **kwargs)
+        finally:
+            with lock:
+                active_polls["cur"] -= 1
+
+    b2.poll_once = _track_poll  # type: ignore[method-assign]
+    barrier = threading.Barrier(2)
+    start_errors: list[BaseException] = []
+
+    def _caller() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            mon.start()
+        except BaseException as exc:
+            start_errors.append(exc)
+
+    with b2:
+        t1 = threading.Thread(target=_caller, daemon=True)
+        t2 = threading.Thread(target=_caller, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
+        assert mon.is_running is True
+        mon.stop(timeout_s=2.0)
+    assert not start_errors
+    assert len(threads_seen) == 1
+    assert active_polls["max"] == 1
+    assert b2._active_monitor is None

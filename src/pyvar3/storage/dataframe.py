@@ -44,8 +44,10 @@ def _thermal_row_fields(
             st_raw = r.get("status_code")
             out[f"temp_{ch}_status"] = str(st_raw) if st_raw is not None else "MISSING"
             out[f"temp_{ch}_valid"] = bool(r.get("is_valid", False))
-            out[f"temp_{ch}_alarm_high"] = bool(r.get("alarm_high", False))
-            out[f"temp_{ch}_alarm_low"] = bool(r.get("alarm_low", False))
+            al_hi_raw = r.get("alarm_high")
+            al_lo_raw = r.get("alarm_low")
+            out[f"temp_{ch}_alarm_high"] = al_hi_raw if isinstance(al_hi_raw, bool) else pd.NA
+            out[f"temp_{ch}_alarm_low"] = al_lo_raw if isinstance(al_lo_raw, bool) else pd.NA
             age_raw = r.get("age_s")
             out[f"temp_{ch}_age_s"] = (
                 float(age_raw)
@@ -68,8 +70,8 @@ def _thermal_row_fields(
             out[f"meas_temp_{ch}_K"] = math.nan
             out[f"temp_{ch}_status"] = "MISSING"
             out[f"temp_{ch}_valid"] = False
-            out[f"temp_{ch}_alarm_high"] = False
-            out[f"temp_{ch}_alarm_low"] = False
+            out[f"temp_{ch}_alarm_high"] = pd.NA
+            out[f"temp_{ch}_alarm_low"] = pd.NA
             out[f"temp_{ch}_age_s"] = math.nan
             out[f"temp_{ch}_utc"] = ""
             out[f"temp_{ch}_monotonic_s"] = math.nan
@@ -204,9 +206,17 @@ def build_chunk_dataframe_from_spec(
             if timestamps_enabled:
                 cols.append(f"meas_{term.role}_t_s")
         cols.extend(_thermal_column_names(thermal_channels))
-        return pd.DataFrame(columns=cols)
+        empty_df = pd.DataFrame(columns=cols)
+        for col in cols:
+            if col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+                empty_df[col] = empty_df[col].astype("boolean")
+        return empty_df
 
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    for col in df.columns:
+        if col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+            df[col] = df[col].astype("boolean")
+    return df
 
 
 def build_chunk_dataframe(

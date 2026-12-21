@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -185,6 +185,7 @@ class ThermalSnapshot:
     comm_ok: bool = True
     last_error: str | None = None
     consecutive_comm_errors: int = 0
+    observed_alarms: dict[str, tuple[bool, bool]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -206,6 +207,10 @@ class ThermalSnapshot:
             "comm_ok": self.comm_ok,
             "last_error": self.last_error,
             "consecutive_comm_errors": self.consecutive_comm_errors,
+            "observed_alarms": {
+                ch: {"alarm_high": bool(hi), "alarm_low": bool(lo)}
+                for ch, (hi, lo) in sorted(self.observed_alarms.items())
+            },
         }
 
 
@@ -247,11 +252,18 @@ def _is_serial_pyvisa_device(raw_res: Any) -> bool:
 
 
 class _QueuedThermalCommand:
-    """Lifecycle-tracked command preventing execution after caller timeout."""
+    """Lifecycle-tracked command preventing execution after caller timeout or cancel."""
 
-    def __init__(self, name: str, fn: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        name: str,
+        fn: Callable[[], Any],
+        *,
+        pre_exec_check: Callable[[], None] | None = None,
+    ) -> None:
         self.name = name
         self.fn = fn
+        self.pre_exec_check = pre_exec_check
         self.lock = threading.Lock()
         self.state: str = "PENDING"
         self.done = threading.Event()
@@ -287,6 +299,7 @@ class Model335Backend:
         self._active_run_owner_tid: int | None = None
         self._authorized_monitor_tids: set[int] = set()
         self._active_monitor: ThermalMonitor | None = None
+        self._active_monitor_token: object | None = None
         self.session = VisaSessionOwner(
             resource,
             timeouts=self.timeouts,
@@ -305,6 +318,9 @@ class Model335Backend:
             2: mc.HeaterStatus.NO_ERROR,
         }
         self._verified_bounds: tuple[float, float] | None = None
+        self._verified_control_channel: dict[int, str] = {}
+        self._verified_heater_loops: set[int] = set()
+        self._last_poll_observed_alarms: dict[str, tuple[bool, bool]] = {}
 
     def _assert_run_lease_owner(self, op_name: str) -> None:
         tid = threading.get_ident()
@@ -335,18 +351,30 @@ class Model335Backend:
                 self._active_run = False
                 self._active_run_owner_tid = None
 
-    def _claim_monitor(self, monitor: ThermalMonitor) -> None:
+    def _claim_monitor(
+        self, monitor: ThermalMonitor, token: object | None = None
+    ) -> None:
         with self._active_run_lock:
-            if self._active_monitor is not None and self._active_monitor is not monitor:
+            if self._active_monitor is not None:
                 raise ResourceBusyError(
                     f"Model 335 backend for {self.resource!r} already has an active ThermalMonitor"
                 )
             self._active_monitor = monitor
+            self._active_monitor_token = token
 
-    def _release_monitor(self, monitor: ThermalMonitor) -> None:
+    def _release_monitor(
+        self, monitor: ThermalMonitor, token: object | None = None
+    ) -> None:
         with self._active_run_lock:
-            if self._active_monitor is monitor:
+            if self._active_monitor is monitor and self._active_monitor_token is token:
                 self._active_monitor = None
+                self._active_monitor_token = None
+
+    def _pop_last_poll_observed_alarms(self) -> dict[str, tuple[bool, bool]]:
+        with self._io_lock:
+            obs = dict(self._last_poll_observed_alarms)
+            self._last_poll_observed_alarms.clear()
+            return obs
 
     def _authorize_monitor_tid(self, tid: int) -> None:
         with self._active_run_lock:
@@ -691,6 +719,9 @@ class Model335Backend:
             _validate_target(safe_standby_setpoint_k, "safe_standby_setpoint_k")
         if check_channel_mapping:
             self._verified_bounds = (float(min_temp_k), float(max_temp_k))
+            self._verified_control_channel[lp] = ch
+        if require_heater_output:
+            self._verified_heater_loops.add(lp)
 
     def _control_channel_for_loop(self, loop: int) -> str | None:
         if self._inventory is None:
@@ -743,9 +774,14 @@ class Model335Backend:
         with self._io_lock:
             self._write(mc.cmd_set_ramp(lp, enabled, rate_k_per_min))
             actual_en, actual_rate = mc.parse_ramp(self._query(mc.cmd_query_ramp(lp)))
-            rate_ok = (not enabled) or math.isclose(
-                actual_rate, rate_k_per_min, rel_tol=1e-2, abs_tol=0.1
-            )
+            if enabled:
+                # Model 335 RAMP resolution is 0.1 K/min; rate 0 disables ramping (step jump).
+                rate_ok = (
+                    actual_rate >= 0.1 - 1e-6
+                    and abs(actual_rate - rate_k_per_min) <= 0.05 + 1e-6
+                )
+            else:
+                rate_ok = True
             if actual_en != enabled or not rate_ok:
                 raise ThermalFaultError(
                     f"Model 335 loop {lp} ramp write was not confirmed: "
@@ -779,17 +815,21 @@ class Model335Backend:
         with self._io_lock:
             self._sequence_id += 1
             seq = self._sequence_id
+            self._last_poll_observed_alarms = {}
             readings: dict[str, ThermalReading] = {}
 
             for raw_ch in monitor_channels:
                 ch = mc.normalize_channel(raw_ch)
+                # Timestamp conservatively before KRDG? so slow status queries never mask age.
+                mono_s = time.monotonic()
+                utc_s = datetime.now(timezone.utc).isoformat()
                 raw_k = self._query(mc.cmd_kelvin_reading(ch))
                 raw_st = self._query(mc.cmd_reading_status(ch))
                 raw_al = self._query(mc.cmd_query_alarm_status(ch))
-                mono_s = time.monotonic()
-                utc_s = datetime.now(timezone.utc).isoformat()
-                code, flags, st_ok = mc.parse_reading_status(raw_st)
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
+                if alarm_high or alarm_low:
+                    self._last_poll_observed_alarms[ch] = (alarm_high, alarm_low)
+                code, flags, st_ok = mc.parse_reading_status(raw_st)
                 temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
                 valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
                 readings[ch] = ThermalReading(
@@ -826,6 +866,9 @@ class Model335Backend:
             if self._inventory is not None and ctrl_ch is not None:
                 setp_units = self._inventory.inputs[ctrl_ch].units.name
 
+            observed_alarms = dict(self._last_poll_observed_alarms)
+            self._last_poll_observed_alarms.clear()
+
             return ThermalSnapshot(
                 captured_utc=datetime.now(timezone.utc).isoformat(),
                 captured_monotonic_s=time.monotonic(),
@@ -844,6 +887,7 @@ class Model335Backend:
                 comm_ok=True,
                 last_error=None,
                 consecutive_comm_errors=0,
+                observed_alarms=observed_alarms,
             )
 
     def apply_abort_policy(
@@ -852,6 +896,7 @@ class Model335Backend:
         loop: int,
         *,
         safe_standby_setpoint_k: float | None = None,
+        expected_channel: str | None = None,
     ) -> ThermalShutdownReport:
         """Apply explicit thermal abort policy independently of SMU electrical shutdown."""
         self._assert_run_lease_owner("apply_abort_policy")
@@ -883,104 +928,254 @@ class Model335Backend:
                     raise ThermalConfigurationError(
                         "safe_standby_setpoint_k required for restore_safe_setpoint"
                     )
-                with self._io_lock:
-                    mode, ctrl_in, _pu = mc.parse_outmode(
-                        self._query(mc.cmd_query_outmode(lp))
-                    )
-                    htr_type, _hr, _mc, _muc, _cp = mc.parse_heater_setup(
-                        self._query(mc.cmd_query_heater_setup(lp))
-                    )
-                if mode != mc.OutputControlMode.CLOSED_LOOP_PID:
-                    return ThermalShutdownReport(
-                        policy=policy,
-                        action_taken="rejected_output_mode",
-                        confirmed=False,
-                        errors=(
-                            f"Model 335 loop {lp} is in mode {mode.name}; cannot confirm "
-                            "safe setpoint control unless in CLOSED_LOOP_PID.",
-                        ),
-                    )
-                if ctrl_in == mc.ControlInputChannel.NONE:
-                    return ThermalShutdownReport(
-                        policy=policy,
-                        action_taken="rejected_unmapped_loop",
-                        confirmed=False,
-                        errors=(
-                            f"Model 335 loop {lp} has no mapped control input sensor.",
-                        ),
-                    )
-                if htr_type != mc.HeaterOutputType.CURRENT:
-                    return ThermalShutdownReport(
-                        policy=policy,
-                        action_taken="rejected_output_type",
-                        confirmed=False,
-                        errors=(
-                            f"Model 335 loop {lp} output type is {htr_type.name}; expected "
-                            "CURRENT heater output for safe setpoint control.",
-                        ),
-                    )
-                self.set_setpoint(lp, safe_standby_setpoint_k)
-                final_sp = mc.parse_float_reading(
-                    self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
-                )
-                return ThermalShutdownReport(
-                    policy=policy,
-                    action_taken=f"restored_setpoint_to_{safe_standby_setpoint_k:g}K",
-                    confirmed=math.isclose(
-                        final_sp, safe_standby_setpoint_k, rel_tol=1e-4, abs_tol=1e-3
-                    ),
-                    final_setpoint_k=final_sp,
-                    errors=(),
-                )
-            if policy == "disable_heater":
-                with self._io_lock:
-                    mode, _ctrl_in, _pu = mc.parse_outmode(
-                        self._query(mc.cmd_query_outmode(lp))
-                    )
-                    htr_type, _hr, _mc, _muc, _cp = mc.parse_heater_setup(
-                        self._query(mc.cmd_query_heater_setup(lp))
-                    )
-                if mode in (
-                    mc.OutputControlMode.MONITOR_OUT,
-                    mc.OutputControlMode.WARMUP_SUPPLY,
+                if (
+                    isinstance(safe_standby_setpoint_k, bool)
+                    or not isinstance(safe_standby_setpoint_k, (int, float))
+                    or not math.isfinite(float(safe_standby_setpoint_k))
+                    or float(safe_standby_setpoint_k) <= 0.0
                 ):
                     return ThermalShutdownReport(
                         policy=policy,
-                        action_taken="rejected_output_mode",
+                        action_taken="rejected_temperature_limit",
                         confirmed=False,
                         errors=(
-                            f"Model 335 loop {lp} is in mode {mode.name}; RANGE 0 does not "
-                            "confirm analog/monitor output is OFF.",
+                            "safe_standby_setpoint_k must be finite > 0, "
+                            f"got {safe_standby_setpoint_k!r}",
                         ),
                     )
-                if htr_type != mc.HeaterOutputType.CURRENT:
-                    return ThermalShutdownReport(
-                        policy=policy,
-                        action_taken="rejected_output_type",
-                        confirmed=False,
-                        errors=(
-                            f"Model 335 loop {lp} output type is {htr_type.name}; expected "
-                            "CURRENT heater output to confirm disable via RANGE 0.",
-                        ),
-                    )
+                target_k = float(safe_standby_setpoint_k)
+                req_ch = (
+                    mc.normalize_channel(expected_channel)
+                    if expected_channel is not None
+                    else self._verified_control_channel.get(lp)
+                )
                 with self._io_lock:
-                    self._write(mc.cmd_set_range(lp, 0))
-                    final_rng = mc.parse_heater_range(self._query(mc.cmd_query_range(lp)))
-                    htr_pct = mc.parse_float_reading(
-                        self._query(mc.cmd_query_heater_output(lp)), label=f"HTR? {lp}"
+                    mode, ctrl_in, powerup = mc.parse_outmode(
+                        self._query(mc.cmd_query_outmode(lp))
                     )
-                if final_rng != 0:
-                    errors.append(
-                        f"Model 335 loop {lp} RANGE? returned {final_rng}, expected 0"
+                    htr_type, _hr, _mc, _muc, _cp = mc.parse_heater_setup(
+                        self._query(mc.cmd_query_heater_setup(lp))
                     )
-                if htr_pct > 1e-3:
+                    if mode != mc.OutputControlMode.CLOSED_LOOP_PID:
+                        if mode in (
+                            mc.OutputControlMode.MONITOR_OUT,
+                            mc.OutputControlMode.WARMUP_SUPPLY,
+                        ):
+                            self._verified_heater_loops.discard(lp)
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_output_mode",
+                            confirmed=False,
+                            errors=(
+                                f"Model 335 loop {lp} is in mode {mode.name}; cannot confirm "
+                                "safe setpoint control unless in CLOSED_LOOP_PID.",
+                            ),
+                        )
+                    if ctrl_in == mc.ControlInputChannel.NONE:
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_unmapped_loop",
+                            confirmed=False,
+                            errors=(
+                                f"Model 335 loop {lp} has no mapped control input sensor.",
+                            ),
+                        )
+                    if htr_type != mc.HeaterOutputType.CURRENT:
+                        self._verified_heater_loops.discard(lp)
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_output_type",
+                            confirmed=False,
+                            errors=(
+                                f"Model 335 loop {lp} output type is {htr_type.name}; expected "
+                                "CURRENT heater output for safe setpoint control.",
+                            ),
+                        )
+                    live_ch = "A" if ctrl_in == mc.ControlInputChannel.A else "B"
+                    if req_ch is not None and live_ch != req_ch:
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_remapped_control_input",
+                            confirmed=False,
+                            errors=(
+                                f"Model 335 loop {lp} control input changed to {live_ch}, "
+                                f"expected {req_ch}; refusing standby SETP write.",
+                            ),
+                        )
+                    stype, autorange, rng_code, comp, live_units = mc.parse_intype(
+                        self._query(mc.cmd_query_intype(live_ch))
+                    )
+                    live_tlimit_k = mc.parse_tlimit(self._query(mc.cmd_query_tlimit(live_ch)))
+                    if self._inventory is not None:
+                        updated_inputs = dict(self._inventory.inputs)
+                        if live_ch in updated_inputs:
+                            updated_inputs[live_ch] = replace(
+                                updated_inputs[live_ch],
+                                sensor_type=stype,
+                                autorange=autorange,
+                                range_code=rng_code,
+                                compensation=comp,
+                                units=live_units,
+                                tlimit_k=live_tlimit_k,
+                            )
+                        updated_loops = dict(self._inventory.loops)
+                        if lp in updated_loops:
+                            updated_loops[lp] = replace(
+                                updated_loops[lp],
+                                mode=mode,
+                                control_input=ctrl_in,
+                                powerup_enable=powerup,
+                                heater_type=htr_type,
+                            )
+                        self._inventory = replace(
+                            self._inventory, inputs=updated_inputs, loops=updated_loops
+                        )
+                    if live_units != mc.InputUnits.KELVIN:
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_input_units",
+                            confirmed=False,
+                            errors=(
+                                f"Refusing standby Kelvin SETP to loop {lp}: live input "
+                                f"{live_ch} units are {live_units.name}, expected KELVIN.",
+                            ),
+                        )
+                    if self._verified_bounds is not None:
+                        lo, hi = self._verified_bounds
+                        if not (lo <= target_k <= hi):
+                            return ThermalShutdownReport(
+                                policy=policy,
+                                action_taken="rejected_temperature_limit",
+                                confirmed=False,
+                                errors=(
+                                    f"Standby setpoint {target_k} K outside verified bounds "
+                                    f"[{lo}, {hi}] K.",
+                                ),
+                            )
+                    if live_tlimit_k > 0.0 and target_k >= live_tlimit_k:
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_temperature_limit",
+                            confirmed=False,
+                            errors=(
+                                f"Standby setpoint {target_k} K meets/exceeds live hardware "
+                                f"TLIMIT {live_tlimit_k} K on sensor {live_ch}.",
+                            ),
+                        )
+                    self._write(mc.cmd_set_setpoint(lp, target_k))
+                    final_sp = mc.parse_float_reading(
+                        self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
+                    )
+                sp_ok = math.isclose(final_sp, target_k, rel_tol=1e-4, abs_tol=1e-3)
+                if not sp_ok:
                     errors.append(
-                        f"Model 335 loop {lp} HTR? returned {htr_pct:.3f}%, expected 0.0%"
+                        f"Model 335 loop {lp} standby setpoint read back {final_sp:g} K, "
+                        f"expected {target_k:g} K"
                     )
                 return ThermalShutdownReport(
                     policy=policy,
-                    action_taken="disabled_heater_range_0",
-                    confirmed=(len(errors) == 0),
+                    action_taken=f"restored_setpoint_to_{target_k:g}K",
+                    confirmed=sp_ok,
+                    final_setpoint_k=final_sp,
+                    errors=tuple(errors),
+                )
+            if policy == "disable_heater":
+                validation_ok = False
+                with self._io_lock:
+                    try:
+                        mode, _ctrl_in, _pu = mc.parse_outmode(
+                            self._query(mc.cmd_query_outmode(lp))
+                        )
+                        htr_type, _hr, _mc, _muc, _cp = mc.parse_heater_setup(
+                            self._query(mc.cmd_query_heater_setup(lp))
+                        )
+                        validation_ok = True
+                    except Exception as val_exc:
+                        errors.append(f"Pre-disable validation readback failed: {val_exc}")
+                        if lp not in self._verified_heater_loops:
+                            return ThermalShutdownReport(
+                                policy=policy,
+                                action_taken="failed",
+                                confirmed=False,
+                                errors=tuple(errors),
+                            )
+                        mode = None
+                        htr_type = None
+
+                    if validation_ok:
+                        if mode in (
+                            mc.OutputControlMode.MONITOR_OUT,
+                            mc.OutputControlMode.WARMUP_SUPPLY,
+                        ):
+                            self._verified_heater_loops.discard(lp)
+                            return ThermalShutdownReport(
+                                policy=policy,
+                                action_taken="rejected_output_mode",
+                                confirmed=False,
+                                errors=(
+                                    f"Model 335 loop {lp} is in mode {mode.name}; RANGE 0 does "
+                                    "not confirm analog/monitor output is OFF.",
+                                ),
+                            )
+                        if htr_type != mc.HeaterOutputType.CURRENT:
+                            self._verified_heater_loops.discard(lp)
+                            return ThermalShutdownReport(
+                                policy=policy,
+                                action_taken="rejected_output_type",
+                                confirmed=False,
+                                errors=(
+                                    f"Model 335 loop {lp} output type is {htr_type.name}; "
+                                    "expected CURRENT heater output to confirm disable via "
+                                    "RANGE 0.",
+                                ),
+                            )
+
+                    try:
+                        self._write(mc.cmd_set_range(lp, 0))
+                    except Exception as write_exc:
+                        errors.append(f"Failed writing RANGE {lp},0: {write_exc}")
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="failed",
+                            confirmed=False,
+                            errors=tuple(errors),
+                        )
+
+                    range_ok = False
+                    try:
+                        final_rng = mc.parse_heater_range(self._query(mc.cmd_query_range(lp)))
+                        if final_rng == 0:
+                            range_ok = True
+                        else:
+                            errors.append(
+                                f"Model 335 loop {lp} RANGE? returned {final_rng}, expected 0"
+                            )
+                    except Exception as rng_exc:
+                        errors.append(f"Failed verifying RANGE? {lp}: {rng_exc}")
+
+                    htr_ok = False
+                    try:
+                        htr_pct = mc.parse_float_reading(
+                            self._query(mc.cmd_query_heater_output(lp)), label=f"HTR? {lp}"
+                        )
+                        if htr_pct <= 1e-3:
+                            htr_ok = True
+                        else:
+                            errors.append(
+                                f"Model 335 loop {lp} HTR? returned {htr_pct:.3f}%, expected 0.0%"
+                            )
+                    except Exception as htr_exc:
+                        errors.append(f"Failed verifying HTR? {lp}: {htr_exc}")
+
+                confirmed = bool(validation_ok and range_ok and htr_ok and len(errors) == 0)
+                return ThermalShutdownReport(
+                    policy=policy,
+                    action_taken=(
+                        "disabled_heater_range_0"
+                        if confirmed
+                        else "attempted_disable_heater_range_0_unconfirmed"
+                    ),
+                    confirmed=confirmed,
                     final_heater_range=final_rng,
                     errors=tuple(errors),
                 )
@@ -1033,6 +1228,8 @@ class ThermalMonitor:
         self._on_snapshot = on_snapshot
 
         self._cond = threading.Condition()
+        self._lifecycle_lock = threading.Lock()
+        self._active_token: object | None = None
         self._latest: ThermalSnapshot | None = None
         self._history: deque[ThermalSnapshot] = deque(maxlen=max_history)
         self._history_evicted_before_seq = 0
@@ -1058,44 +1255,55 @@ class ThermalMonitor:
             return tuple(self._indeterminate_writes)
 
     def start(self) -> None:
-        existing = self._thread
-        if existing is not None:
-            if existing.is_alive():
-                if self._stop_event.is_set():
-                    raise ResourceBusyError(
-                        "Previous Model 335 poller thread is still exiting; "
-                        "cannot restart ThermalMonitor until it terminates"
-                    )
-                return
-            self._thread = None
-        self.backend._assert_run_lease_owner("ThermalMonitor.start")
-        self.backend._claim_monitor(self)
-        self._stop_event.clear()
-        thread = threading.Thread(
-            target=self._run_loop,
-            name="pyvar3-model335-poller",
-            daemon=True,
-        )
-        try:
-            self._thread = thread
-            thread.start()
-        except BaseException:
-            self._thread = None
-            self.backend._release_monitor(self)
-            raise
+        with self._lifecycle_lock:
+            existing = self._thread
+            if existing is not None:
+                if existing.is_alive():
+                    if self._stop_event.is_set():
+                        raise ResourceBusyError(
+                            "Previous Model 335 poller thread is still exiting; "
+                            "cannot restart ThermalMonitor until it terminates"
+                        )
+                    return
+                old_tok = self._active_token
+                self._thread = None
+                self._active_token = None
+                self.backend._release_monitor(self, old_tok)
+            self.backend._assert_run_lease_owner("ThermalMonitor.start")
+            run_tok = object()
+            self.backend._claim_monitor(self, run_tok)
+            self._stop_event.clear()
+            thread = threading.Thread(
+                target=self._run_loop,
+                args=(run_tok,),
+                name="pyvar3-model335-poller",
+                daemon=True,
+            )
+            try:
+                self._active_token = run_tok
+                self._thread = thread
+                thread.start()
+            except BaseException:
+                self._thread = None
+                self._active_token = None
+                self.backend._release_monitor(self, run_tok)
+                raise
 
     def stop(self, timeout_s: float = 5.0) -> None:
         self._stop_event.set()
         with self._cond:
             self._cond.notify_all()
-        th = self._thread
-        if th is not None and th.is_alive():
-            th.join(timeout=timeout_s)
-        if th is not None and th.is_alive():
-            logger.warning("Model 335 poller thread did not exit within %.2fs", timeout_s)
-            return
-        self._thread = None
-        self.backend._release_monitor(self)
+        with self._lifecycle_lock:
+            th = self._thread
+            tok = self._active_token
+            if th is not None and th.is_alive():
+                th.join(timeout=timeout_s)
+            if th is not None and th.is_alive():
+                logger.warning("Model 335 poller thread did not exit within %.2fs", timeout_s)
+                return
+            self._thread = None
+            self._active_token = None
+            self.backend._release_monitor(self, tok)
 
     def close(self) -> list[str]:
         self.stop()
@@ -1150,6 +1358,7 @@ class ThermalMonitor:
         fn: Callable[[], Any],
         *,
         timeout_s: float = 10.0,
+        pre_exec_check: Callable[[], None] | None = None,
     ) -> Any:
         self.backend._assert_run_lease_owner(f"ThermalMonitor.{name}")
         th = self._thread
@@ -1158,13 +1367,29 @@ class ThermalMonitor:
                 f"Model 335 poller thread is stopping; refusing command {name!r}"
             )
         if not self.is_running:
+            if pre_exec_check is not None:
+                pre_exec_check()
             return fn()
-        cmd = _QueuedThermalCommand(name, fn)
+        cmd = _QueuedThermalCommand(name, fn, pre_exec_check=pre_exec_check)
         self._cmd_queue.put(cmd)
         with self._cond:
             self._cond.notify_all()
+        deadline = time.monotonic() + timeout_s
         try:
-            cmd.done.wait(timeout=timeout_s)
+            while not cmd.done.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                if pre_exec_check is not None:
+                    try:
+                        pre_exec_check()
+                    except BaseException as guard_exc:
+                        with cmd.lock:
+                            if cmd.state == "PENDING":
+                                cmd.state = "CANCELLED"
+                                cmd.error = guard_exc
+                                raise
+                cmd.done.wait(timeout=min(0.05, rem))
         except BaseException as inter_exc:
             with cmd.lock:
                 if cmd.state == "PENDING":
@@ -1210,11 +1435,19 @@ class ThermalMonitor:
                 f"Model 335 control command {name!r} ended in unexpected state {cmd.state!r}"
             )
 
-    def set_setpoint(self, loop: int, temp_k: float, *, timeout_s: float = 10.0) -> None:
+    def set_setpoint(
+        self,
+        loop: int,
+        temp_k: float,
+        *,
+        timeout_s: float = 10.0,
+        pre_exec_check: Callable[[], None] | None = None,
+    ) -> None:
         self._run_command(
             f"SETP {loop},{temp_k:g}",
             lambda: self.backend.set_setpoint(loop, temp_k),
             timeout_s=timeout_s,
+            pre_exec_check=pre_exec_check,
         )
 
     def configure_ramp(
@@ -1224,20 +1457,28 @@ class ThermalMonitor:
         rate_k_per_min: float,
         *,
         timeout_s: float = 10.0,
+        pre_exec_check: Callable[[], None] | None = None,
     ) -> None:
         self._run_command(
             f"RAMP {loop},{int(enabled)},{rate_k_per_min:g}",
             lambda: self.backend.configure_ramp(loop, enabled, rate_k_per_min),
             timeout_s=timeout_s,
+            pre_exec_check=pre_exec_check,
         )
 
     def set_heater_range(
-        self, loop: int, heater_range: int, *, timeout_s: float = 10.0
+        self,
+        loop: int,
+        heater_range: int,
+        *,
+        timeout_s: float = 10.0,
+        pre_exec_check: Callable[[], None] | None = None,
     ) -> None:
         self._run_command(
             f"RANGE {loop},{heater_range}",
             lambda: self.backend.set_heater_range(loop, heater_range),
             timeout_s=timeout_s,
+            pre_exec_check=pre_exec_check,
         )
 
     def apply_abort_policy(
@@ -1246,12 +1487,16 @@ class ThermalMonitor:
         loop: int,
         *,
         safe_standby_setpoint_k: float | None = None,
+        expected_channel: str | None = None,
         timeout_s: float = 10.0,
     ) -> ThermalShutdownReport:
         return self._run_command(
             f"apply_abort_policy({policy})",
             lambda: self.backend.apply_abort_policy(
-                policy, loop, safe_standby_setpoint_k=safe_standby_setpoint_k
+                policy,
+                loop,
+                safe_standby_setpoint_k=safe_standby_setpoint_k,
+                expected_channel=expected_channel,
             ),
             timeout_s=timeout_s,
         )
@@ -1276,6 +1521,8 @@ class ThermalMonitor:
             res: Any = None
             err: BaseException | None = None
             try:
+                if cmd.pre_exec_check is not None:
+                    cmd.pre_exec_check()
                 res = cmd.fn()
             except BaseException as exc:
                 err = exc
@@ -1302,7 +1549,7 @@ class ThermalMonitor:
             except Exception:
                 logger.exception("ThermalMonitor on_snapshot callback failed")
 
-    def _run_loop(self) -> None:
+    def _run_loop(self, run_tok: object | None = None) -> None:
         tid = threading.get_ident()
         self.backend._authorize_monitor_tid(tid)
         try:
@@ -1329,6 +1576,7 @@ class ThermalMonitor:
                 except Exception as exc:
                     self._consecutive_comm_errors += 1
                     self._seq += 1
+                    obs_alarms = self.backend._pop_last_poll_observed_alarms()
                     prev_snap = self._latest
                     ctrl_ch = prev_snap.control_channel if prev_snap else None
                     err_snap = ThermalSnapshot(
@@ -1349,6 +1597,7 @@ class ThermalMonitor:
                         comm_ok=False,
                         last_error=str(exc),
                         consecutive_comm_errors=self._consecutive_comm_errors,
+                        observed_alarms=obs_alarms,
                     )
                     self._publish_snapshot(err_snap)
 
@@ -1366,4 +1615,4 @@ class ThermalMonitor:
         finally:
             self._drain_commands(cancel_pending=True)
             self.backend._revoke_monitor_tid(tid)
-            self.backend._release_monitor(self)
+            self.backend._release_monitor(self, run_tok)

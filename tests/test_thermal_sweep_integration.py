@@ -946,3 +946,302 @@ def test_alarm_policy_thermal_before_blocked_store_and_interrupt_retry(
             tmp_path / "bad_bool",
             allow_mixed_sim_live="false",  # type: ignore[arg-type]
         )
+
+
+def test_rereview_unusable_startup_feedback_and_zero_ramp_block_heat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pyvar3.instruments.model335 import ThermalMonitor
+
+    plan = ExperimentPlan.from_dict(
+        {
+            **_thermal_plan(setpoints_k=(250.0,), abort_policy="hold_current").to_dict(),
+            "thermal": {
+                **_thermal_plan(setpoints_k=(250.0,), abort_policy="hold_current").to_dict()[
+                    "thermal"
+                ],
+                "ramp_rate_k_per_min": 0.1,
+                "heater_range": 2,
+            },
+        }
+    )
+
+    # 1a. Invalid sensor status (no alarm) blocks SETP/RAMP/nonzero RANGE.
+    _s1, m1, _st1, mt1, sb1, mb1 = _coupled_backends(initial_temp_k=300.0)
+    m1.loops[1].heater_range = 0
+    m1.inputs["A"].rdgst = 1
+    with pytest.raises(ThermalFaultError, match="invalid"):
+        SweepEngine(sb1, thermal_backend=mb1).run(plan, tmp_path / "invalid_startup")
+    assert not any(
+        c.startswith(("RAMP ", "SETP ", "RANGE ")) for op, c in mt1.history if op == "WRITE"
+    )
+    assert m1.loops[1].heater_range == 0
+
+    # 1b. Startup snapshot timeout blocks energizing writes.
+    _s2, m2, _st2, mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+    m2.loops[1].heater_range = 0
+    orig_wait = ThermalMonitor.wait_for_fresh_snapshot
+    monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", lambda *a, **kw: None)
+    with pytest.raises(ThermalFaultError, match="No fresh Model 335 snapshot"):
+        SweepEngine(sb2, thermal_backend=mb2).run(plan, tmp_path / "timeout_startup")
+    monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", orig_wait)
+    assert not any(
+        c.startswith(("RAMP ", "SETP ", "RANGE ")) for op, c in mt2.history if op == "WRITE"
+    )
+
+    # 1c. monitor_only with missing_data_policy="mark_invalid" still runs cleanly on invalid sensor.
+    p_mon = _thermal_plan(
+        mode="monitor_only", missing_policy="mark_invalid", drift_policy="mark_invalid"
+    )
+    _sm, mm, _stm, _mtm, sbm, mbm = _coupled_backends(initial_temp_k=300.0)
+    mm.inputs["A"].rdgst = 1
+    res_mon = SweepEngine(sbm, thermal_backend=mbm).run(p_mon, tmp_path / "mon_flag_inv")
+    assert res_mon.final_state == "COMPLETED"
+
+    # 3. RAMP? returning 1,0 for 0.1 K/min fails before SETP or nonzero RANGE.
+    _s3, m3, _st3, mt3, sb3, mb3 = _coupled_backends(initial_temp_k=300.0)
+    m3.loops[1].heater_range = 0
+    orig_mq = mt3.query
+
+    def _zero_ramp_q(cmd: str) -> str:
+        if cmd.strip() == "RAMP? 1":
+            return "1,0\r\n"
+        return orig_mq(cmd)
+
+    mt3.query = _zero_ramp_q  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="ramp write was not confirmed"):
+        SweepEngine(sb3, thermal_backend=mb3).run(plan, tmp_path / "zero_ramp_e2e")
+    assert not any(
+        c.startswith(("SETP ", "RANGE ")) for op, c in mt3.history if op == "WRITE"
+    )
+    assert m3.loops[1].heater_range == 0
+
+
+def test_rereview_final_curve_commit_and_observer_abort_responsiveness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    from pyvar3.instruments.model335 import ThermalMonitor
+
+    plan = _thermal_plan(setpoints_k=(120.0,), abort_policy="disable_heater")
+
+    # 2a. Normal final curve: block RunStore.commit_chunk, then request abort.
+    _s1, m1, _st1, _mt1, sb1, mb1 = _coupled_backends(initial_temp_k=120.0)
+    tok1 = CancellationToken()
+    entered1 = threading.Event()
+    release1 = threading.Event()
+    off_before_release1 = {"ok": False}
+    orig_commit = RunStore.commit_chunk
+
+    def _blk_commit(self, chunk):
+        entered1.set()
+        release1.wait(timeout=4.0)
+        return orig_commit(self, chunk)
+
+    def _abort_and_wait1() -> None:
+        if not entered1.wait(timeout=4.0):
+            return
+        tok1.request_active_abort("abort during final commit")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if m1.loops[1].heater_range == 0:
+                off_before_release1["ok"] = True
+                break
+            time.sleep(0.01)
+        release1.set()
+
+    monkeypatch.setattr(RunStore, "commit_chunk", _blk_commit)
+    t1 = threading.Thread(target=_abort_and_wait1, daemon=True)
+    t1.start()
+    try:
+        with pytest.raises(MeasurementAbortedError):
+            SweepEngine(sb1, thermal_backend=mb1).run(
+                plan, tmp_path / "final_commit_blk", cancel_token=tok1
+            )
+    finally:
+        release1.set()
+        t1.join(timeout=5.0)
+        monkeypatch.setattr(RunStore, "commit_chunk", orig_commit)
+    assert off_before_release1["ok"] is True
+    assert m1.loops[1].heater_range == 0
+
+    # 2b. Normal final curve: block on_chunk callback, then request abort.
+    _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends(initial_temp_k=120.0)
+    tok2 = CancellationToken()
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    off_before_release2 = {"ok": False}
+
+    def _blk_chunk(_chunk) -> None:
+        entered2.set()
+        release2.wait(timeout=4.0)
+
+    def _abort_and_wait2() -> None:
+        if not entered2.wait(timeout=4.0):
+            return
+        tok2.request_active_abort("abort during final on_chunk")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if m2.loops[1].heater_range == 0:
+                off_before_release2["ok"] = True
+                break
+            time.sleep(0.01)
+        release2.set()
+
+    t2 = threading.Thread(target=_abort_and_wait2, daemon=True)
+    t2.start()
+    try:
+        with pytest.raises(MeasurementAbortedError):
+            SweepEngine(sb2, thermal_backend=mb2).run(
+                plan,
+                tmp_path / "final_observer_blk",
+                cancel_token=tok2,
+                on_chunk=_blk_chunk,
+            )
+    finally:
+        release2.set()
+        t2.join(timeout=5.0)
+    assert off_before_release2["ok"] is True
+    assert m2.loops[1].heater_range == 0
+
+    # 2c. Fault arriving just before monitor stop in finally still triggers abort policy.
+    _s3, m3, _st3, _mt3, sb3, mb3 = _coupled_backends(initial_temp_k=120.0)
+    orig_stop = ThermalMonitor.stop
+    injected = {"done": False}
+
+    def _stop_with_late_fault(self, timeout_s: float = 5.0) -> None:
+        if not injected["done"]:
+            injected["done"] = True
+            m3.set_alarm_status("A", high=True, low=False)
+            if self._on_snapshot is not None:
+                snap = self.backend.poll_once(
+                    monitor_channels=self.monitor_channels,
+                    control_loop=self.control_loop,
+                    sensor_labels=self.sensor_labels,
+                )
+                self._on_snapshot(snap)
+        orig_stop(self, timeout_s=timeout_s)
+
+    monkeypatch.setattr(ThermalMonitor, "stop", _stop_with_late_fault)
+    try:
+        with pytest.raises(ThermalFaultError, match="alarm"):
+            SweepEngine(sb3, thermal_backend=mb3).run(plan, tmp_path / "late_fault_finally")
+    finally:
+        monkeypatch.setattr(ThermalMonitor, "stop", orig_stop)
+    assert m3.loops[1].heater_range == 0
+
+
+def test_rereview_partial_poll_alarm_aborts_blocked_sweep(tmp_path: Path) -> None:
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, m, _st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0, smu_step_delay_s=0.1)
+    orig_mq = mt.query
+    fail_b = {"active": False}
+
+    def _alarm_then_timeout(cmd: str) -> str:
+        if fail_b["active"] and cmd.strip() == "KRDG? B":
+            raise TimeoutError("mocked timeout after ALARMST? A")
+        return orig_mq(cmd)
+
+    mt.query = _alarm_then_timeout  # type: ignore[method-assign]
+    orig_exec = sb.execute_inner_sweep
+    saw_abort = {"ok": False}
+
+    def _inject_partial_poll_alarm(schema, *, cancel_token=None, **kwargs):
+        assert cancel_token is not None
+        m.set_alarm_status("A", high=True, low=False)
+        fail_b["active"] = True
+        assert cancel_token.wait(timeout_s=3.0)
+        saw_abort["ok"] = True
+        return orig_exec(schema, cancel_token=cancel_token, **kwargs)
+
+    sb.execute_inner_sweep = _inject_partial_poll_alarm  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="alarm"):
+        SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / "partial_poll_alarm")
+    assert saw_abort["ok"] is True
+    assert m.loops[1].heater_range == 0
+
+
+def test_rereview_pre_alarm_schema_v2_recovery_and_export(tmp_path: Path) -> None:
+    import csv
+    import hashlib
+    import io
+
+    import pandas as pd
+
+    from pyvar3.storage.dataframe import _thermal_row_fields
+
+    # Missing/comm-error rows yield pd.NA (unknown), never fabricated False.
+    miss_fields = _thermal_row_fields(("A",), None)
+    assert pd.isna(miss_fields["temp_A_alarm_high"])
+    assert pd.isna(miss_fields["temp_A_alarm_low"])
+
+    # Build a valid monitor_only thermal run, then convert it into an intact pre-alarm archive.
+    p_mon = _thermal_plan(
+        mode="monitor_only", missing_policy="mark_invalid", drift_policy="mark_invalid"
+    )
+    _sm, _mm, _stm, _mtm, sbm, mbm = _coupled_backends(initial_temp_k=300.0)
+    res = SweepEngine(sbm, thermal_backend=mbm).run(p_mon, tmp_path / "pre_alarm_run")
+    run_dir = res.run_dir
+
+    data_csv = run_dir / "data.csv"
+    with data_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert len(rows) >= 2
+    header = rows[0]
+    keep_idx = [
+        idx for idx, col in enumerate(header) if not col.endswith(("_alarm_high", "_alarm_low"))
+    ]
+    assert len(keep_idx) < len(header)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for row in rows:
+        writer.writerow([row[idx] for idx in keep_idx])
+    new_csv_bytes = buf.getvalue().encode("utf-8")
+    data_csv.write_bytes(new_csv_bytes)
+
+    # Chunk 0's csv_sha256 covers the full serialized chunk text (including header).
+    chunks_path = run_dir / "chunks.jsonl"
+    recs = [json.loads(line) for line in chunks_path.read_text(encoding="utf-8").splitlines()]
+    assert len(recs) == 1
+    recs[0]["csv_sha256"] = hashlib.sha256(new_csv_bytes).hexdigest()
+    for ch_rec in recs[0]["thermal"]["readings"].values():
+        ch_rec.pop("alarm_high", None)
+        ch_rec.pop("alarm_low", None)
+        ch_rec.pop("alarm_active", None)
+    chunks_path.write_text(
+        "\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8"
+    )
+
+    rec = RunStore.recover(run_dir)
+    assert rec.is_clean is True, f"Unexpected errors: {rec.integrity_errors}"
+    assert "temp_A_alarm_high" not in rec.dataframe.columns
+
+    # Rebuilding from raw emits pd.NA (unknown) with nullable boolean dtype, never False.
+    from pyvar3.storage.run_store import _build_recovery_spec, _rebuild_single_chunk_from_raw
+
+    spec = _build_recovery_spec(rec.manifest)
+    assert spec is not None
+    rebuilt_df, r_errs = _rebuild_single_chunk_from_raw(
+        recs[0], run_dir / recs[0]["raw_file"], spec
+    )
+    assert not r_errs and rebuilt_df is not None
+    assert str(rebuilt_df["temp_A_alarm_high"].dtype) == "boolean"
+    assert bool(rebuilt_df["temp_A_alarm_high"].isna().all()) is True
+    assert bool(rebuilt_df["temp_A_alarm_low"].isna().all()) is True
+
+    # Valid-only export fails closed on missing alarm validity by default, passes with opt-in.
+    csv_closed = export_derivative_csv(
+        run_dir, tmp_path / "legacy_closed.csv", include_invalid=False
+    )
+    df_closed, _ = read_derivative_csv(csv_closed)
+    assert len(df_closed) == 0
+
+    csv_opt_in = export_derivative_csv(
+        run_dir,
+        tmp_path / "legacy_opt_in.csv",
+        include_invalid=False,
+        allow_unverified_legacy_validity=True,
+    )
+    df_opt_in, _ = read_derivative_csv(csv_opt_in)
+    assert len(df_opt_in) == len(rows) - 1

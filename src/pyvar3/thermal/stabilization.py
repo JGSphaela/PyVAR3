@@ -148,7 +148,16 @@ class ThermalStabilizer:
             )
 
         if not snapshot.comm_ok:
-            self._reset_dwell("comm_error", clear_window=True)
+            obs_alarm = snapshot.observed_alarms.get(self.control_channel)
+            if obs_alarm is not None and (obs_alarm[0] or obs_alarm[1]):
+                alarm_reason = (
+                    f"temperature_alarm:high={int(obs_alarm[0])},"
+                    f"low={int(obs_alarm[1])}"
+                )
+                self._reset_dwell(alarm_reason, clear_window=True)
+            else:
+                alarm_reason = None
+                self._reset_dwell("comm_error", clear_window=True)
             self._last_sample_s = None
             if snapshot.consecutive_comm_errors >= self.policy.max_consecutive_comm_errors:
                 raise ThermalFaultError(
@@ -157,7 +166,7 @@ class ThermalStabilizer:
                 )
             return StabilizationStepResult(
                 stabilized=False,
-                reason=f"comm_error:{snapshot.last_error}",
+                reason=alarm_reason or f"comm_error:{snapshot.last_error}",
                 error_k=None,
                 slope_k_per_min=None,
                 dwell_elapsed_s=0.0,

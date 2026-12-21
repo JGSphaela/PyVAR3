@@ -163,13 +163,17 @@ def _validate_forensic_only_record(rec: dict[str, Any]) -> str | None:
 
 
 def _csv_col_dtypes(cols: Sequence[str]) -> dict[str, Any]:
-    return {
-        col: str
-        for col in cols
-        if col.startswith("status_")
-        or col == "timestamp_utc"
-        or (col.startswith("temp_") and (col.endswith("_status") or col.endswith("_utc")))
-    }
+    dtypes: dict[str, Any] = {}
+    for col in cols:
+        if (
+            col.startswith("status_")
+            or col == "timestamp_utc"
+            or (col.startswith("temp_") and (col.endswith("_status") or col.endswith("_utc")))
+        ):
+            dtypes[col] = str
+        elif col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+            dtypes[col] = "boolean"
+    return dtypes
 
 
 def _validate_status_metadata(
@@ -2013,18 +2017,29 @@ def _candidate_column_lists(rec: dict[str, Any], spec: RecoverySpec | None) -> l
     cols = _expected_chunk_columns(rec, spec)
     if cols is None:
         return []
-    candidates: list[list[str]] = [cols]
     rep_col = f"reported_{spec[0]}_V"
-    no_pt = [c for c in cols if c != "is_point_valid"]
-    if no_pt != cols and no_pt not in candidates:
-        candidates.append(no_pt)
-    if rep_col in cols:
-        no_rep = [c for c in cols if c != rep_col]
-        if no_rep not in candidates:
-            candidates.append(no_rep)
-        no_both = [c for c in no_rep if c != "is_point_valid"]
-        if no_both not in candidates:
-            candidates.append(no_both)
+    alarm_cols = {
+        c for c in cols if c.startswith("temp_") and c.endswith(("_alarm_high", "_alarm_low"))
+    }
+    base_variants: list[list[str]] = [cols]
+    if alarm_cols:
+        no_alarm = [c for c in cols if c not in alarm_cols]
+        if no_alarm not in base_variants:
+            base_variants.append(no_alarm)
+    candidates: list[list[str]] = []
+    for base in base_variants:
+        if base not in candidates:
+            candidates.append(base)
+        no_pt = [c for c in base if c != "is_point_valid"]
+        if no_pt != base and no_pt not in candidates:
+            candidates.append(no_pt)
+        if rep_col in base:
+            no_rep = [c for c in base if c != rep_col]
+            if no_rep not in candidates:
+                candidates.append(no_rep)
+            no_both = [c for c in no_rep if c != "is_point_valid"]
+            if no_both not in candidates:
+                candidates.append(no_both)
     return candidates
 
 
@@ -2336,6 +2351,14 @@ def _strict_bool_match(actual: Any, expected: Any) -> bool:
     return bool(actual) is bool(expected)
 
 
+def _strict_nullable_bool_match(actual: Any, expected: Any) -> bool:
+    act_na = bool(pd.isna(actual))
+    exp_na = bool(pd.isna(expected))
+    if act_na or exp_na:
+        return act_na and exp_na
+    return _strict_bool_match(actual, expected)
+
+
 def _strict_int_match(actual: Any, expected: Any) -> bool:
     if isinstance(actual, (bool, np.bool_)) or not isinstance(actual, (int, np.integer)):
         return False
@@ -2516,14 +2539,27 @@ def _compare_csv_chunk_with_rebuilt_raw(
         ) or col.startswith(("meas_temp_", "temp_"))
         if not is_th_col:
             continue
+        is_alarm_col = col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low"))
         if col not in csv_df.columns:
+            if (
+                allow_missing_reported
+                and is_alarm_col
+                and bool(rebuilt_df[col].isna().all())
+            ):
+                continue
             errors.append(f"CSV missing {col} column for chunk {cid}")
             continue
         actual_vals = csv_df[col].tolist()
         exp_vals = rebuilt_df[col].tolist()
-        if col in ("thermal_stabilized", "thermal_drift_ok") or col.endswith(
-            ("_valid", "_alarm_high", "_alarm_low")
-        ):
+        if is_alarm_col:
+            for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+                if not _strict_nullable_bool_match(act, exp):
+                    errors.append(
+                        f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with "
+                        f"journal thermal record ({exp!r})"
+                    )
+                    break
+        elif col in ("thermal_stabilized", "thermal_drift_ok") or col.endswith("_valid"):
             for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
                 if not _strict_bool_match(act, exp):
                     errors.append(

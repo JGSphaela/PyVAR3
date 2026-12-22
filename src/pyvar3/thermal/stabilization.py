@@ -17,7 +17,7 @@ from pyvar3.exceptions import (
 )
 from pyvar3.experiment.plan import ThermalStabilizationPolicy
 from pyvar3.instruments.model335 import ThermalMonitor, ThermalSnapshot
-from pyvar3.instruments.model335_commands import HeaterStatus
+from pyvar3.instruments.model335_commands import HeaterStatus, OutputControlMode
 from pyvar3.instruments.safety import CancellationToken
 
 
@@ -171,6 +171,30 @@ class ThermalStabilizer:
                 slope_k_per_min=None,
                 dwell_elapsed_s=0.0,
                 dwell_resets=self._dwell_resets,
+            )
+
+        if snapshot.control_channel != self.control_channel:
+            ch_reason = (
+                f"control_channel_mismatch:live={snapshot.control_channel or 'NONE'},"
+                f"expected={self.control_channel}"
+            )
+            self._reset_dwell(ch_reason, clear_window=True)
+            self._last_sample_s = None
+            raise ThermalFaultError(
+                f"Model 335 loop {snapshot.control_loop} control input changed to "
+                f"{snapshot.control_channel or 'NONE'}, expected {self.control_channel}"
+            )
+
+        if (
+            snapshot.control_mode is not None
+            and snapshot.control_mode != OutputControlMode.CLOSED_LOOP_PID
+        ):
+            mode_reason = f"control_mode_mismatch:{snapshot.control_mode.name}"
+            self._reset_dwell(mode_reason, clear_window=True)
+            self._last_sample_s = None
+            raise ThermalFaultError(
+                f"Model 335 loop {snapshot.control_loop} control mode changed to "
+                f"{snapshot.control_mode.name}, expected CLOSED_LOOP_PID"
             )
 
         reading = snapshot.readings.get(self.control_channel)
@@ -466,6 +490,25 @@ def wait_for_stabilization(
                     )
 
             if final_step is not None and final_step.stabilized and final_snap is not None:
+                if hasattr(monitor, "verify_live_control_mapping"):
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        raise MeasurementAbortedError(
+                            f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                            f"({cancel_token.mode.value})",
+                            mode=cancel_token.mode.value,
+                        )
+                    monitor.verify_live_control_mapping(
+                        monitor.control_loop,
+                        norm_ch,
+                        require_closed_loop=True,
+                        timeout_s=min(max(0.5, deadline - time.monotonic()), 10.0),
+                    )
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        raise MeasurementAbortedError(
+                            f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                            f"({cancel_token.mode.value})",
+                            mode=cancel_token.mode.value,
+                        )
                 reading = final_snap.readings[norm_ch]
                 return stabilizer.build_report(
                     elapsed_s=max(0.0, time.monotonic() - t0),

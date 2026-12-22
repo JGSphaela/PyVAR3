@@ -43,7 +43,7 @@ from pyvar3.instruments.model335 import (
     ThermalShutdownReport,
     ThermalSnapshot,
 )
-from pyvar3.instruments.model335_commands import HeaterStatus
+from pyvar3.instruments.model335_commands import HeaterStatus, OutputControlMode
 from pyvar3.instruments.resource_id import is_sim_resource
 from pyvar3.instruments.safety import (
     CancellationToken,
@@ -213,6 +213,7 @@ class _ThermalCheckResult:
     reason: str | None
     is_stale: bool
     alarm_fault: str | None = None
+    control_fault: str | None = None
 
 
 def _check_thermal_snapshot(
@@ -261,6 +262,36 @@ def _check_thermal_snapshot(
             is_stale=False,
             alarm_fault=obs_alarm_msg,
         )
+    if th.mode == "controlled_sweep":
+        if snap.control_channel != th.control_channel:
+            ctrl_msg = (
+                f"Model 335 loop {snap.control_loop} control input changed to "
+                f"{snap.control_channel or 'NONE'}, expected {th.control_channel}"
+            )
+            return _ThermalCheckResult(
+                heater_fault=None,
+                fresh_and_valid=False,
+                drift_ok=False,
+                reason=ctrl_msg,
+                is_stale=False,
+                control_fault=ctrl_msg,
+            )
+        if (
+            snap.control_mode is not None
+            and snap.control_mode != OutputControlMode.CLOSED_LOOP_PID
+        ):
+            ctrl_msg = (
+                f"Model 335 loop {snap.control_loop} control mode changed to "
+                f"{snap.control_mode.name}, expected CLOSED_LOOP_PID"
+            )
+            return _ThermalCheckResult(
+                heater_fault=None,
+                fresh_and_valid=False,
+                drift_ok=False,
+                reason=ctrl_msg,
+                is_stale=False,
+                control_fault=ctrl_msg,
+            )
     alarm_msg: str | None = None
     for ch in th.monitor_channels:
         r = snap.readings.get(ch)
@@ -423,7 +454,7 @@ def _evaluate_thermal_window(
                         invalid_is_stale = True
         eval_t = post_now_s if idx == len(snaps) - 1 else snap.captured_monotonic_s
         chk = _check_thermal_snapshot(snap, th, setpoint_k=setpoint_k, now_s=eval_t)
-        if chk.heater_fault is not None:
+        if chk.heater_fault is not None or chk.control_fault is not None:
             return chk
         if not chk.fresh_and_valid:
             any_invalid = True
@@ -1582,6 +1613,27 @@ class SweepEngine:
                         or _cfg.missing_data_policy == "fail"
                         or _cfg.drift_during_sweep_policy == "fail"
                     ):
+                        if _cfg.mode == "controlled_sweep" and snap.comm_ok:
+                            if snap.control_channel != _cfg.control_channel:
+                                fault_msg = (
+                                    f"Model 335 loop {snap.control_loop} control input changed "
+                                    f"to {snap.control_channel or 'NONE'}, "
+                                    f"expected {_cfg.control_channel}"
+                                )
+                                _record_in_flight_thermal_fault(fault_msg)
+                                run_token.request_active_abort(f"Thermal fault: {fault_msg}")
+                                return
+                            if (
+                                snap.control_mode is not None
+                                and snap.control_mode != OutputControlMode.CLOSED_LOOP_PID
+                            ):
+                                fault_msg = (
+                                    f"Model 335 loop {snap.control_loop} control mode changed "
+                                    f"to {snap.control_mode.name}, expected CLOSED_LOOP_PID"
+                                )
+                                _record_in_flight_thermal_fault(fault_msg)
+                                run_token.request_active_abort(f"Thermal fault: {fault_msg}")
+                                return
                         for mon_ch in _cfg.monitor_channels:
                             r = snap.readings.get(mon_ch)
                             if r is not None and r.alarm_active:
@@ -1640,6 +1692,21 @@ class SweepEngine:
                         raise ThermalFaultError(
                             f"Model 335 communication error before {action_label}: "
                             f"{snap.last_error}"
+                        )
+                    if snap.control_channel != _cfg.control_channel:
+                        raise ThermalFaultError(
+                            f"Model 335 loop {snap.control_loop} control input changed to "
+                            f"{snap.control_channel or 'NONE'}, expected {_cfg.control_channel} "
+                            f"before {action_label}"
+                        )
+                    if (
+                        snap.control_mode is not None
+                        and snap.control_mode != OutputControlMode.CLOSED_LOOP_PID
+                    ):
+                        raise ThermalFaultError(
+                            f"Model 335 loop {snap.control_loop} control mode changed to "
+                            f"{snap.control_mode.name}, expected CLOSED_LOOP_PID "
+                            f"before {action_label}"
                         )
                     ctrl_r = snap.readings.get(_cfg.control_channel)
                     if ctrl_r is None:
@@ -2726,6 +2793,8 @@ class SweepEngine:
                                         )
                                         if pre_chk.heater_fault is not None:
                                             raise ThermalFaultError(pre_chk.heater_fault)
+                                        if pre_chk.control_fault is not None:
+                                            raise ThermalFaultError(pre_chk.control_fault)
                                         if not pre_chk.fresh_and_valid:
                                             if th_cfg.missing_data_policy == "fail":
                                                 if pre_chk.is_stale:
@@ -2875,6 +2944,11 @@ class SweepEngine:
                                             if post_chk.heater_fault is not None:
                                                 post_th_exc = ThermalFaultError(
                                                     post_chk.heater_fault
+                                                )
+                                                chunk_drift_ok = False
+                                            elif post_chk.control_fault is not None:
+                                                post_th_exc = ThermalFaultError(
+                                                    post_chk.control_fault
                                                 )
                                                 chunk_drift_ok = False
                                             elif not post_chk.fresh_and_valid:

@@ -1878,3 +1878,130 @@ def test_rereview_stale_negative_validation_does_not_erase_newer_safe_off_eviden
         assert rep.confirmed is False
         assert any(c.strip() == "RANGE 1,0" for op, c in tr.history if op == "WRITE")
         assert emu.loops[1].heater_range == 0
+
+
+def test_rereview_set_setpoint_blocks_sensor_alarm_invalid_reading_and_heater_faults() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 2
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    overrides: dict[str, str] = {}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if c in overrides:
+            return overrides[c]
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-setp-faults", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0, 310.0), min_temp_k=2.0, max_temp_k=350.0
+        )
+
+        # Active temperature alarm blocks SETP write.
+        emu.set_alarm_status("A", high=True, low=False)
+        with pytest.raises(ThermalFaultError, match="active temperature alarm"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+        emu.set_alarm_status("A", high=False, low=False)
+
+        # Invalid sensor reading status (INVALID_READING and TEMP_OVERRANGE).
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        with pytest.raises(ThermalFaultError, match="sensor reading is invalid"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.TEMP_OVERRANGE))
+        with pytest.raises(ThermalFaultError, match="TEMP_OVERRANGE"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+        emu.set_rdgst("A", 0)
+
+        # Non-positive KRDG? reading blocks SETP write.
+        overrides["KRDG? A"] = "+000.000"
+        with pytest.raises(ThermalFaultError, match="sensor reading is invalid"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+        overrides.clear()
+
+        # Live HTRST? SHORT fault blocks SETP write and latches in software.
+        emu.set_heater_status(1, mc.HeaterStatus.SHORT)
+        with pytest.raises(ThermalFaultError, match="active heater fault: SHORT"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+        assert emu.loops[1].heater_status == mc.HeaterStatus.NO_ERROR
+        assert backend._latched_heater_status[1] == mc.HeaterStatus.SHORT
+        with pytest.raises(ThermalFaultError, match="latched heater fault: SHORT"):
+            backend.set_setpoint(1, 310.0, expected_channel="A")
+
+        assert not any(c.strip().startswith("SETP 1,310") for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].setpoint == pytest.approx(300.0)
+
+        # Zero-range shutdown paths remain available despite sensor & latched heater faults.
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        backend.set_heater_range(1, 0)
+        assert emu.loops[1].heater_range == 0
+        emu.loops[1].heater_range = 2
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.confirmed is True
+        assert emu.loops[1].heater_range == 0
+
+
+def test_rereview_verified_bounds_are_scoped_per_loop() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0, tlimit_a_k=400.0, tlimit_b_k=400.0)
+    emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+    emu.set_outmode(2, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+    emu.set_heater_type(1, mc.HeaterOutputType.CURRENT)
+    emu.set_heater_type(2, mc.HeaterOutputType.CURRENT)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-per-loop-bounds", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=310.0
+        )
+        with pytest.raises(ThermalConfigurationError, match="loop 1"):
+            backend.set_setpoint(1, 330.0, expected_channel="A")
+
+        # Preflighting loop 2 with a higher cap must NOT overwrite loop 1's verified cap.
+        backend.validate_control_mapping(
+            2, "B", setpoints_k=(330.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        backend.set_setpoint(2, 330.0, expected_channel="B")
+        assert emu.loops[2].setpoint == pytest.approx(330.0)
+
+        with pytest.raises(ThermalConfigurationError, match=r"\[2\.0, 310\.0\].*loop 1"):
+            backend.set_setpoint(1, 330.0, expected_channel="A")
+        assert emu.loops[1].setpoint == pytest.approx(300.0)
+
+        backend.set_setpoint(1, 305.0, expected_channel="A")
+        assert emu.loops[1].setpoint == pytest.approx(305.0)
+
+
+def test_rereview_poll_once_tracks_live_outmode_and_invalidates_monitor_out() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend("sim://m335-poll-outmode", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in backend._verified_heater_loops
+
+        snap_a = backend.poll_once(monitor_channels=("A", "B"), control_loop=1)
+        assert snap_a.control_channel == "A"
+        assert snap_a.control_mode == mc.OutputControlMode.CLOSED_LOOP_PID
+
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        snap_b = backend.poll_once(monitor_channels=("A", "B"), control_loop=1)
+        assert snap_b.control_channel == "B"
+        assert snap_b.control_mode == mc.OutputControlMode.CLOSED_LOOP_PID
+
+        emu.set_outmode(1, mc.OutputControlMode.OPEN_LOOP, mc.ControlInputChannel.B)
+        snap_ol = backend.poll_once(monitor_channels=("A", "B"), control_loop=1)
+        assert snap_ol.control_channel == "B"
+        assert snap_ol.control_mode == mc.OutputControlMode.OPEN_LOOP
+        assert 1 in backend._verified_heater_loops
+
+        emu.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.B)
+        snap_mon = backend.poll_once(monitor_channels=("A", "B"), control_loop=1)
+        assert snap_mon.control_mode == mc.OutputControlMode.MONITOR_OUT
+        assert 1 not in backend._verified_heater_loops

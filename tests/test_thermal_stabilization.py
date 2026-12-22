@@ -19,7 +19,11 @@ from pyvar3.instruments.model335 import (
     ThermalReading,
     ThermalSnapshot,
 )
-from pyvar3.instruments.model335_commands import HeaterStatus, ThermalReadingStatusFlag
+from pyvar3.instruments.model335_commands import (
+    HeaterStatus,
+    OutputControlMode,
+    ThermalReadingStatusFlag,
+)
 from pyvar3.instruments.safety import CancellationToken
 from pyvar3.sim.model335_emulator import Model335Emulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
@@ -38,6 +42,8 @@ def _snap(
     heater_status: HeaterStatus = HeaterStatus.NO_ERROR,
     comm_ok: bool = True,
     consec_errs: int = 0,
+    control_channel: str | None = "A",
+    control_mode: OutputControlMode | None = OutputControlMode.CLOSED_LOOP_PID,
 ) -> ThermalSnapshot:
     now_utc = datetime.now(timezone.utc).isoformat()
     valid = comm_ok and rdgst == 0
@@ -62,7 +68,7 @@ def _snap(
             )
         },
         control_loop=1,
-        control_channel="A",
+        control_channel=control_channel,
         setpoint_value=100.0,
         setpoint_units="KELVIN",
         ramp_enabled=is_ramping,
@@ -73,6 +79,7 @@ def _snap(
         heater_status=heater_status,
         comm_ok=comm_ok,
         consecutive_comm_errors=consec_errs,
+        control_mode=control_mode,
     )
 
 
@@ -356,3 +363,38 @@ def test_wait_for_stabilization_drains_history_and_catches_excursion_gap_and_ala
             pol,
             control_channel="A",
         )
+
+
+def test_rereview_stabilizer_fails_on_remapped_control_channel_or_non_pid_mode() -> None:
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.2,
+        max_slope_k_per_min=5.0,
+        slope_window_s=3.0,
+        min_slope_samples=2,
+        min_slope_span_s=0.1,
+        dwell_s=2.0,
+        timeout_s=10.0,
+        max_sample_age_s=2.0,
+        require_ramp_complete=False,
+    )
+    for bad_ch in ("B", None):
+        stab = ThermalStabilizer(100.0, pol, control_channel="A")
+        stab.evaluate(_snap(1, 0.0, 100.0), now_s=0.0)
+        d0 = stab.evaluate(_snap(2, 0.5, 100.0), now_s=0.5)
+        assert d0.reason == "dwelling"
+        with pytest.raises(ThermalFaultError, match="control input changed"):
+            stab.evaluate(_snap(3, 1.0, 100.0, control_channel=bad_ch), now_s=1.0)
+        assert stab.dwell_resets == 1
+        assert stab._dwell_start_s is None
+        assert len(stab._window) == 0
+
+    stab_mode = ThermalStabilizer(100.0, pol, control_channel="A")
+    stab_mode.evaluate(_snap(1, 0.0, 100.0), now_s=0.0)
+    assert stab_mode.evaluate(_snap(2, 0.5, 100.0), now_s=0.5).reason == "dwelling"
+    with pytest.raises(ThermalFaultError, match="control mode changed to OPEN_LOOP"):
+        stab_mode.evaluate(
+            _snap(3, 1.0, 100.0, control_mode=OutputControlMode.OPEN_LOOP), now_s=1.0
+        )
+    assert stab_mode.dwell_resets == 1
+    assert stab_mode._dwell_start_s is None
+    assert len(stab_mode._window) == 0

@@ -3845,11 +3845,7 @@ class SweepEngine:
                                     thermal_monitor.stop()
                                 except Exception:
                                     pass
-                            if (
-                            thermal_monitor is not None
-                            and thermal_monitor.is_running
-                            and not thermal_monitor.is_stopping
-                        ):
+                            if thermal_monitor is not None and thermal_monitor.is_running:
                                 if primary_exc is None:
                                     primary_exc = ThermalFaultError(
                                         "Model 335 poller thread failed to stop before "

@@ -1708,3 +1708,60 @@ def test_rereview_cancel_during_live_setpoint_validation_blocks_setp_dispatch(
     assert cancelled_in_val["done"] is True
     assert not any(c.strip().startswith("SETP 1,310") for op, c in mt.history if op == "WRITE")
     assert m.loops[1].setpoint == pytest.approx(300.0)
+
+
+def test_rereview_hung_poller_fails_normal_completion_and_applies_abort_policy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pyvar3.instruments.model335 import ThermalMonitor
+
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+
+    orig_stop = ThermalMonitor.stop
+    orig_poll = mb.poll_once
+    block_armed = {"on": False}
+    poll_held = threading.Event()
+    release_poll = threading.Event()
+    active_monitors: list[ThermalMonitor] = []
+
+    def _fast_stop(self: ThermalMonitor, timeout_s: float = 5.0) -> None:
+        active_monitors.append(self)
+        return orig_stop(self, timeout_s=min(timeout_s, 0.15))
+
+    def _poll_wrapper(*args, **kwargs):
+        # Hold OUTSIDE mb._io_lock so apply_abort_policy can safely disable the heater
+        # while the poller thread remains alive and marked stopping.
+        if block_armed["on"] and not release_poll.is_set():
+            poll_held.set()
+            release_poll.wait(timeout=5.0)
+        return orig_poll(*args, **kwargs)
+
+    def _on_chunk(_chunk) -> None:
+        block_armed["on"] = True
+        assert poll_held.wait(timeout=3.0)
+
+    monkeypatch.setattr(ThermalMonitor, "stop", _fast_stop)
+    mb.poll_once = _poll_wrapper  # type: ignore[method-assign]
+    out_dir = tmp_path / "hung_poller_completion"
+    try:
+        with pytest.raises(ThermalFaultError, match="failed to stop") as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(plan, out_dir, on_chunk=_on_chunk)
+    finally:
+        release_poll.set()
+        mb.poll_once = orig_poll  # type: ignore[method-assign]
+        for mon in active_monitors:
+            orig_stop(mon, timeout_s=2.0)
+
+    assert poll_held.is_set() is True
+    assert m.loops[1].heater_range == 0
+    th_rep = getattr(exc_info.value, "thermal_shutdown_report", None)
+    assert th_rep is not None
+    assert th_rep.action_taken == "disabled_heater_range_0"
+    assert th_rep.confirmed is True
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "FAILED"
+    assert status["thermal_shutdown_report"]["action_taken"] == "disabled_heater_range_0"
+    assert status["thermal_shutdown_report"]["confirmed"] is True

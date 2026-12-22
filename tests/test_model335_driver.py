@@ -1035,50 +1035,78 @@ def test_rereview_poller_generation_binds_queued_commands() -> None:
         assert gen1_tok is not None
         assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
 
-        # Hold a caller inside gen1_q.put while stop() attempts to stop gen1:
-        # stop() cannot complete admission/clear before enqueue finishes atomically.
-        orig_put = gen1_q.put
-        put_entered = threading.Event()
-        release_put = threading.Event()
-        stop_finished = threading.Event()
-        gen1_cmd_ran = {"count": 0}
-        caller_err: list[BaseException] = []
+        # Deterministically hold the gen-1 poller inside poll_once so it cannot drain
+        # gen1_q before stop() acquires _lifecycle_lock and sets stop_ev.
+        orig_poll = backend.poll_once
+        gate_poll = {"on": False}
+        poll_held = threading.Event()
+        release_poll = threading.Event()
 
-        def _paused_put(item, *args, **kwargs):
-            put_entered.set()
-            assert release_put.wait(timeout=3.0)
-            return orig_put(item, *args, **kwargs)
+        def _gated_poll(*args, **kwargs):
+            if gate_poll["on"] and not release_poll.is_set():
+                poll_held.set()
+                release_poll.wait(timeout=5.0)
+            return orig_poll(*args, **kwargs)
 
-        gen1_q.put = _paused_put  # type: ignore[method-assign]
+        backend.poll_once = _gated_poll  # type: ignore[method-assign]
+        try:
+            gate_poll["on"] = True
+            assert poll_held.wait(timeout=2.0)
 
-        def _submit_gen1() -> None:
-            try:
-                mon._run_command(
-                    "GEN1_CMD",
-                    lambda: gen1_cmd_ran.__setitem__("count", gen1_cmd_ran["count"] + 1),
-                    timeout_s=2.0,
-                )
-            except BaseException as exc:
-                caller_err.append(exc)
+            # Hold a caller inside gen1_q.put while stop() attempts to stop gen1:
+            # stop() cannot complete admission/clear before enqueue finishes atomically.
+            orig_put = gen1_q.put
+            put_entered = threading.Event()
+            release_put = threading.Event()
+            stop_finished = threading.Event()
+            gen1_cmd_ran = {"count": 0}
+            caller_err: list[BaseException] = []
 
-        def _do_stop() -> None:
-            mon.stop(timeout_s=3.0)
-            stop_finished.set()
+            def _paused_put(item, *args, **kwargs):
+                put_entered.set()
+                assert release_put.wait(timeout=3.0)
+                return orig_put(item, *args, **kwargs)
 
-        t_caller = threading.Thread(target=_submit_gen1, daemon=True)
-        t_caller.start()
-        assert put_entered.wait(timeout=2.0)
-        t_stop = threading.Thread(target=_do_stop, daemon=True)
-        t_stop.start()
-        # stop() must remain serialized behind the in-progress atomic enqueue.
-        assert not stop_finished.wait(timeout=0.08)
-        release_put.set()
-        t_stop.join(timeout=3.0)
-        t_caller.join(timeout=3.0)
-        assert stop_finished.is_set()
-        assert mon.is_running is False
-        assert gen1_cmd_ran["count"] == 0
-        assert len(caller_err) == 1 and isinstance(caller_err[0], ThermalFaultError)
+            gen1_q.put = _paused_put  # type: ignore[method-assign]
+
+            def _submit_gen1() -> None:
+                try:
+                    mon._run_command(
+                        "GEN1_CMD",
+                        lambda: gen1_cmd_ran.__setitem__("count", gen1_cmd_ran["count"] + 1),
+                        timeout_s=2.0,
+                    )
+                except BaseException as exc:
+                    caller_err.append(exc)
+
+            def _do_stop() -> None:
+                mon.stop(timeout_s=3.0)
+                stop_finished.set()
+
+            t_caller = threading.Thread(target=_submit_gen1, daemon=True)
+            t_caller.start()
+            assert put_entered.wait(timeout=2.0)
+            t_stop = threading.Thread(target=_do_stop, daemon=True)
+            t_stop.start()
+            # stop() must remain serialized behind the in-progress atomic enqueue.
+            assert not stop_finished.wait(timeout=0.08)
+            release_put.set()
+            # Wait until stop() has acquired _lifecycle_lock and marked gen-1 stopping
+            # before releasing the held poller thread.
+            deadline = time.monotonic() + 2.0
+            while not mon.is_stopping and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert mon.is_stopping is True
+            release_poll.set()
+            t_stop.join(timeout=3.0)
+            t_caller.join(timeout=3.0)
+            assert stop_finished.is_set()
+            assert mon.is_running is False
+            assert gen1_cmd_ran["count"] == 0
+            assert len(caller_err) == 1 and isinstance(caller_err[0], ThermalFaultError)
+        finally:
+            release_poll.set()
+            backend.poll_once = orig_poll  # type: ignore[method-assign]
 
         # Start generation 2: gets a distinct queue & token, and rejects stale-token commands.
         mon.start()
@@ -1102,3 +1130,198 @@ def test_rereview_poller_generation_binds_queued_commands() -> None:
             assert "previous poller generation" in str(stale_cmd.error)
         finally:
             mon.stop(timeout_s=3.0)
+
+
+def test_rereview_cancel_in_timeout_setter_blocks_setp_and_range_write() -> None:
+    from pyvar3.exceptions import MeasurementAbortedError
+
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].setpoint = 300.0
+    emu.loops[1].heater_range = 0
+    base_tr = MockVisaTransport(emu)
+    state = {"arm": False, "cancelled": False}
+
+    class _CancelInTimeoutTransport(MockVisaTransport):
+        def __init__(self) -> None:
+            super().__init__(emu)
+
+        @property
+        def timeout_ms(self) -> float:
+            return base_tr.timeout_ms
+
+        @timeout_ms.setter
+        def timeout_ms(self, value: float) -> None:
+            base_tr.timeout_ms = value
+            if state["arm"]:
+                state["cancelled"] = True
+
+    tr = _CancelInTimeoutTransport()
+    backend = Model335Backend("sim://m335-timeout-cancel", transport_factory=lambda _r, _t: tr)
+
+    def _guard() -> None:
+        if state["cancelled"]:
+            raise MeasurementAbortedError("cancelled in timeout setter")
+
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0, 310.0), min_temp_k=2.0, max_temp_k=350.0
+        )
+
+        # SETP 1,310 must NOT be dispatched if cancellation flips inside set_deadline_s().
+        state["arm"] = True
+        state["cancelled"] = False
+        with pytest.raises(MeasurementAbortedError, match="cancelled in timeout setter"):
+            backend.set_setpoint(1, 310.0, expected_channel="A", pre_write_check=_guard)
+        assert not any(c.strip().startswith("SETP 1,310") for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].setpoint == pytest.approx(300.0)
+
+        # RANGE 1,2 must NOT be dispatched if cancellation flips inside set_deadline_s().
+        state["arm"] = True
+        state["cancelled"] = False
+        with pytest.raises(MeasurementAbortedError, match="cancelled in timeout setter"):
+            backend.set_heater_range(1, 2, pre_write_check=_guard)
+        assert not any(c.strip().startswith("RANGE 1,2") for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0
+
+
+def test_rereview_verified_heater_cache_scoped_to_session_and_rediscovery() -> None:
+    # Case A: close/reconnect (via backend.close/connect AND session.close/open) clears cache.
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 2
+    fail_reads = {"on": False}
+    transports: list[MockVisaTransport] = []
+
+    def _factory(_r, _t):
+        t = MockVisaTransport(emu)
+        orig_q = t.query
+
+        def _q(cmd: str) -> str:
+            if fail_reads["on"] and cmd.strip() in ("OUTMODE? 1", "HTRSET? 1"):
+                raise TimeoutError(f"simulated readback failure for {cmd}")
+            return orig_q(cmd)
+
+        t.query = _q  # type: ignore[method-assign]
+        transports.append(t)
+        return t
+
+    backend = Model335Backend("sim://m335-session-scope", transport_factory=_factory)
+
+    # Subcase A1: backend.close() / backend.connect()
+    backend.connect()
+    try:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in backend._verified_heater_loops
+    finally:
+        backend.close()
+    assert 1 not in backend._verified_heater_loops
+
+    backend.connect()
+    try:
+        fail_reads["on"] = True
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.action_taken == "failed"
+        assert rep.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in transports[-1].history if op == "WRITE")
+    finally:
+        fail_reads["on"] = False
+        backend.close()
+
+    # Subcase A2: direct session.close() / session.open()
+    backend.connect()
+    try:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in backend._verified_heater_loops
+        backend.session.close()
+        assert 1 not in backend._verified_heater_loops
+        backend.session.open()
+        fail_reads["on"] = True
+        rep2 = backend.apply_abort_policy("disable_heater", 1)
+        assert rep2.action_taken == "failed"
+        assert rep2.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in transports[-1].history if op == "WRITE")
+    finally:
+        fail_reads["on"] = False
+        backend.close()
+
+    # Case B: contradictory rediscovery within the same session invalidates cached loop 1.
+    for contradiction in ("monitor_out", "voltage_type"):
+        emu_b = Model335Emulator(initial_temp_k=300.0)
+        emu_b.loops[1].heater_range = 2
+        tr_b = MockVisaTransport(emu_b)
+        orig_qb = tr_b.query
+        state_b = {"fail": False, "voltage": False}
+
+        def _qb(cmd: str, _orig=orig_qb, _st=state_b) -> str:
+            c = cmd.strip()
+            if _st["fail"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+                raise TimeoutError(f"simulated failure for {c}")
+            if _st["voltage"] and c == "HTRSET? 1":
+                return "1,1,1,0.0,1"
+            return _orig(cmd)
+
+        tr_b.query = _qb  # type: ignore[method-assign]
+        b_b = Model335Backend(
+            "sim://m335-rediscover",
+            transport_factory=lambda _r, _t, _t0=tr_b: _t0,
+        )
+        with b_b:
+            b_b.discover_inventory(query_heater_status=True)
+            b_b.validate_control_mapping(
+                1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+            )
+            assert 1 in b_b._verified_heater_loops
+            if contradiction == "monitor_out":
+                emu_b.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+            else:
+                state_b["voltage"] = True
+            b_b.discover_inventory(query_heater_status=False)
+            assert 1 not in b_b._verified_heater_loops
+            state_b["fail"] = True
+            rep_b = b_b.apply_abort_policy("disable_heater", 1)
+            assert rep_b.action_taken == "failed"
+            assert rep_b.confirmed is False
+            assert not any(c.startswith("RANGE ") for op, c in tr_b.history if op == "WRITE")
+
+
+@pytest.mark.parametrize(
+    ("htr_resp", "expect_confirmed"),
+    [
+        ("+000.0005", True),
+        ("-0.0", True),
+        ("-5.0", False),
+    ],
+)
+def test_rereview_disable_heater_rejects_negative_htr_readback(
+    htr_resp: str, expect_confirmed: bool
+) -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 2
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+
+    def _query_override(cmd: str) -> str:
+        if cmd.strip() == "HTR? 1":
+            return htr_resp
+        return orig_q(cmd)
+
+    tr.query = _query_override  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-neg-htr", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.confirmed is expect_confirmed
+        if expect_confirmed:
+            assert rep.action_taken == "disabled_heater_range_0"
+        else:
+            assert rep.action_taken == "attempted_disable_heater_range_0_unconfirmed"
+            assert any("-5.000%" in e for e in rep.errors)

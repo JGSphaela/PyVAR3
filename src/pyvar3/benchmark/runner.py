@@ -36,6 +36,7 @@ from pyvar3.experiment.plan import (
 from pyvar3.instruments.b1500 import B1500Backend
 from pyvar3.instruments.capabilities import ADCType, InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
+from pyvar3.instruments.flex_parser import StatusFlag, decode_status_code
 from pyvar3.instruments.resource_id import is_sim_resource
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, OpenCircuitDUT, ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
@@ -64,6 +65,25 @@ BENCHMARK_FIXTURES: dict[str, tuple[str, ...]] = {
 WORKLOAD_TO_FIXTURE: dict[str, str] = {
     wl: fix for fix, wls in BENCHMARK_FIXTURES.items() for wl in wls
 }
+
+_INVALID_STATUS_MASK = (
+    StatusFlag.INVALID_DATA
+    | StatusFlag.ADC_OVERFLOW
+    | StatusFlag.OSCILLATION_OR_FORCE_SATURATION
+    | StatusFlag.FORCE_SATURATION
+    | StatusFlag.SEARCH_NOT_FOUND
+    | StatusFlag.SEARCH_AUTO_STOPPED
+)
+_COMP_STATUS_MASK = StatusFlag.THIS_COMPLIANCE | StatusFlag.OTHER_COMPLIANCE
+
+
+def _parse_status_flags(val: Any) -> StatusFlag | None:
+    if not isinstance(val, str):
+        return None
+    try:
+        return decode_status_code(val)
+    except ValueError:
+        return None
 
 
 def _slots_for_family(
@@ -582,6 +602,29 @@ def run_speed_benchmark(
                 source_slot=source_slot,
                 bulk_slot=bulk_slot,
             )
+            target_ch_key = f"{target_role}_{target_suffix}"
+            plan_measured_bias: list[str] = []
+            plan_meas_col_by_key: dict[str, str] = {}
+            unmeasured_bias_terminals: list[str] = []
+            for term in plan.terminals:
+                if term.measure_current:
+                    key = f"{term.role}_I"
+                    if key != target_ch_key and key not in plan_meas_col_by_key:
+                        plan_measured_bias.append(key)
+                        plan_meas_col_by_key[key] = f"meas_{term.role}_I_A"
+                if term.measure_voltage:
+                    key = f"{term.role}_V"
+                    if key != target_ch_key and key not in plan_meas_col_by_key:
+                        plan_measured_bias.append(key)
+                        plan_meas_col_by_key[key] = f"meas_{term.role}_V_V"
+                if (
+                    term.role != target_role
+                    and not term.measure_current
+                    and not term.measure_voltage
+                    and term.role not in unmeasured_bias_terminals
+                ):
+                    unmeasured_bias_terminals.append(term.role)
+
             repeat_timings: list[dict[str, Any]] = []
             repeat_outer_wall_s: list[float] = []
             repeat_records: list[dict[str, Any]] = []
@@ -590,9 +633,11 @@ def run_speed_benchmark(
             raw_run_dirs: list[str] = []
             usable_counts: list[int] = []
             invalid_total = 0
+            bias_invalid_total = 0
             comp_total = 0
             target_comp_total = 0
             bias_comp_total = 0
+            observed_measured_bias_channels: list[str] = list(plan_measured_bias)
             sim_eligible: bool | None = None
             total_points = 0
             dv_elided_last = 0
@@ -648,38 +693,128 @@ def run_speed_benchmark(
                 total_points = len(df)
                 usable_cnt = 0
                 inv_cnt = 0
+                bias_inv_cnt = 0
                 comp_hit_cnt = 0
                 target_comp_hit_cnt = 0
                 bias_comp_hit_cnt = 0
+                rep_bias_channels = list(plan_measured_bias)
                 hyst_val: float | None = None
                 if target_col in df.columns and len(df) > 0:
-                    vals = df[target_col].to_numpy(dtype=float)
+                    n_rows = len(df)
+                    vals = df[target_col].to_numpy(dtype=float, na_value=np.nan)
                     finite_mask = np.isfinite(vals)
                     pt_valid = (
                         df["is_point_valid"].fillna(False).to_numpy(dtype=bool)
                         if "is_point_valid" in df.columns
-                        else np.ones(len(df), dtype=bool)
+                        else np.ones(n_rows, dtype=bool)
                     )
-                    valid_col = f"valid_{target_role}_{target_suffix}"
+                    valid_col = f"valid_{target_ch_key}"
                     ch_valid = (
                         df[valid_col].fillna(False).to_numpy(dtype=bool)
                         if valid_col in df.columns
-                        else np.ones(len(df), dtype=bool)
+                        else np.ones(n_rows, dtype=bool)
                     )
-                    comp_col = f"comp_{target_role}_{target_suffix}"
-                    target_comp_hits = (
+                    target_status_col = f"status_{target_ch_key}"
+                    target_flags = (
+                        [_parse_status_flags(v) for v in df[target_status_col].tolist()]
+                        if target_status_col in df.columns
+                        else None
+                    )
+                    comp_col = f"comp_{target_ch_key}"
+                    raw_target_comp = (
                         df[comp_col].fillna(False).to_numpy(dtype=bool)
                         if comp_col in df.columns
-                        else np.zeros(len(df), dtype=bool)
+                        else np.zeros(n_rows, dtype=bool)
                     )
-                    bias_comp_hits = np.zeros(len(df), dtype=bool)
-                    for other_comp_col in df.columns:
-                        if other_comp_col.startswith("comp_") and other_comp_col != comp_col:
-                            bias_comp_hits |= df[other_comp_col].fillna(False).to_numpy(dtype=bool)
-                    comp_hits = target_comp_hits | bias_comp_hits
-                    valid_reading_mask = finite_mask & pt_valid & ch_valid
+                    target_comp_hits = np.zeros(n_rows, dtype=bool)
+                    bias_comp_hits = np.zeros(n_rows, dtype=bool)
+                    other_obs_comp_hits = np.zeros(n_rows, dtype=bool)
+                    target_status_valid = np.ones(n_rows, dtype=bool)
+                    for row_i in range(n_rows):
+                        if target_flags is not None:
+                            t_flag = target_flags[row_i]
+                            if t_flag is None or bool(t_flag & _INVALID_STATUS_MASK):
+                                target_status_valid[row_i] = False
+                            if t_flag is not None and bool(t_flag & _COMP_STATUS_MASK):
+                                target_comp_hits[row_i] = bool(
+                                    t_flag & StatusFlag.THIS_COMPLIANCE
+                                )
+                                if t_flag & StatusFlag.OTHER_COMPLIANCE:
+                                    bias_comp_hits[row_i] = True
+                            else:
+                                target_comp_hits[row_i] = bool(raw_target_comp[row_i])
+                        else:
+                            target_comp_hits[row_i] = bool(raw_target_comp[row_i])
+
+                    for col_name in df.columns:
+                        bkey: str | None = None
+                        for prefix in ("valid_", "status_", "comp_"):
+                            if col_name.startswith(prefix):
+                                bkey = col_name[len(prefix) :]
+                                break
+                        if bkey and bkey != target_ch_key and bkey not in rep_bias_channels:
+                            rep_bias_channels.append(bkey)
+                    for bkey in rep_bias_channels:
+                        if bkey not in observed_measured_bias_channels:
+                            observed_measured_bias_channels.append(bkey)
+
+                    bias_valid_mask = np.ones(n_rows, dtype=bool)
+                    for bkey in rep_bias_channels:
+                        b_valid_col = f"valid_{bkey}"
+                        b_status_col = f"status_{bkey}"
+                        b_comp_col = f"comp_{bkey}"
+                        b_meas_col = plan_meas_col_by_key.get(bkey)
+                        if b_meas_col is None:
+                            if bkey.endswith("_I"):
+                                b_meas_col = f"meas_{bkey}_A"
+                            elif bkey.endswith("_V"):
+                                b_meas_col = f"meas_{bkey}_V"
+                        if bkey in plan_meas_col_by_key and b_valid_col not in df.columns:
+                            bias_valid_mask[:] = False
+                        elif b_valid_col in df.columns:
+                            bias_valid_mask &= df[b_valid_col].fillna(False).to_numpy(dtype=bool)
+                        b_flags = (
+                            [_parse_status_flags(v) for v in df[b_status_col].tolist()]
+                            if b_status_col in df.columns
+                            else None
+                        )
+                        if b_flags is not None:
+                            for row_i in range(n_rows):
+                                bf = b_flags[row_i]
+                                if bf is None or bool(bf & _INVALID_STATUS_MASK):
+                                    bias_valid_mask[row_i] = False
+                        if b_meas_col is not None and b_meas_col in df.columns:
+                            b_vals = df[b_meas_col].to_numpy(dtype=float, na_value=np.nan)
+                            bias_valid_mask &= np.isfinite(b_vals)
+
+                        raw_b_comp = (
+                            df[b_comp_col].fillna(False).to_numpy(dtype=bool)
+                            if b_comp_col in df.columns
+                            else np.zeros(n_rows, dtype=bool)
+                        )
+                        for row_i in range(n_rows):
+                            if b_flags is not None:
+                                bf = b_flags[row_i]
+                                if bf is not None and bool(bf & _COMP_STATUS_MASK):
+                                    if bf & StatusFlag.THIS_COMPLIANCE:
+                                        bias_comp_hits[row_i] = True
+                                    if bf & StatusFlag.OTHER_COMPLIANCE:
+                                        other_obs_comp_hits[row_i] = True
+                                        if not target_comp_hits[row_i]:
+                                            bias_comp_hits[row_i] = True
+                                elif raw_b_comp[row_i]:
+                                    bias_comp_hits[row_i] = True
+                            elif raw_b_comp[row_i]:
+                                bias_comp_hits[row_i] = True
+
+                    comp_hits = target_comp_hits | bias_comp_hits | other_obs_comp_hits
+                    bias_invalid_mask = ~bias_valid_mask
+                    valid_reading_mask = (
+                        finite_mask & pt_valid & ch_valid & target_status_valid & bias_valid_mask
+                    )
                     usable_mask = valid_reading_mask & (~comp_hits)
                     inv_cnt = int(np.sum(~valid_reading_mask))
+                    bias_inv_cnt = int(np.sum(bias_invalid_mask))
                     target_comp_hit_cnt = int(np.sum(target_comp_hits))
                     bias_comp_hit_cnt = int(np.sum(bias_comp_hits))
                     comp_hit_cnt = int(np.sum(comp_hits))
@@ -698,6 +833,7 @@ def run_speed_benchmark(
 
                 usable_counts.append(usable_cnt)
                 invalid_total += inv_cnt
+                bias_invalid_total += bias_inv_cnt
                 comp_total += comp_hit_cnt
                 target_comp_total += target_comp_hit_cnt
                 bias_comp_total += bias_comp_hit_cnt
@@ -717,6 +853,9 @@ def run_speed_benchmark(
                         "total_points": total_points,
                         "usable_points": usable_cnt,
                         "invalid_points": inv_cnt,
+                        "bias_invalid_points": bias_inv_cnt,
+                        "measured_bias_channels": list(rep_bias_channels),
+                        "unmeasured_bias_terminals": list(unmeasured_bias_terminals),
                         "compliance_hit_points": comp_hit_cnt,
                         "target_compliance_hit_points": target_comp_hit_cnt,
                         "bias_compliance_hit_points": bias_comp_hit_cnt,
@@ -780,6 +919,9 @@ def run_speed_benchmark(
                 "total_points": total_points,
                 "usable_points_mean": float(np.mean(usable_counts)) if usable_counts else 0.0,
                 "invalid_points_total": invalid_total,
+                "bias_invalid_points_total": bias_invalid_total,
+                "measured_bias_channels": list(observed_measured_bias_channels),
+                "unmeasured_bias_terminals": list(unmeasured_bias_terminals),
                 "compliance_limited_points_total": comp_total,
                 "target_compliance_limited_points_total": target_comp_total,
                 "bias_compliance_limited_points_total": bias_comp_total,
@@ -815,6 +957,8 @@ def run_speed_benchmark(
 
             csv_row = dict(summary_row)
             csv_row["raw_run_dirs"] = ";".join(raw_run_dirs)
+            csv_row["measured_bias_channels"] = ";".join(observed_measured_bias_channels)
+            csv_row["unmeasured_bias_terminals"] = ";".join(unmeasured_bias_terminals)
             csv_rows.append(csv_row)
 
     report = {

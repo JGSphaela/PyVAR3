@@ -797,3 +797,124 @@ def test_rereview_deepcopy_pickle_invalid_adc_and_mosfet_gate_compliance(
     assert row["max_hysteresis_delta_a"] < 0.05
     assert row["median_repeat_std_a"] is not None
     assert row["median_repeat_std_a"] < 0.05
+
+
+def test_rereview_benchmark_flex_compliance_attribution_and_bias_validity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import weakref
+
+    from pyvar3.instruments.flex_parser import StatusFlag
+    from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
+
+    orig_encode = FlexInstrumentEmulator._encode_meas_token
+
+    def _run_scenario(name: str, profile: str, transform_fn):
+        counts: weakref.WeakKeyDictionary[
+            FlexInstrumentEmulator, dict[int, int]
+        ] = weakref.WeakKeyDictionary()
+
+        def _hook(
+            self: FlexInstrumentEmulator,
+            slot: int,
+            dtype: str,
+            value: float,
+            flags: StatusFlag,
+            *,
+            is_sentinel: bool = False,
+        ) -> str:
+            per_slot = counts.setdefault(self, {})
+            step_idx = per_slot.get(slot, 0)
+            per_slot[slot] = step_idx + 1
+            new_val, new_flags = transform_fn(step_idx, slot, value, flags)
+            return orig_encode(
+                self, slot, dtype, new_val, new_flags, is_sentinel=is_sentinel
+            )
+
+        monkeypatch.setattr(FlexInstrumentEmulator, "_encode_meas_token", _hook)
+        try:
+            rep = run_speed_benchmark(
+                "sim://e5270b",
+                family=InstrumentFamily.E5270B,
+                out_dir=tmp_path / name,
+                presets=(profile,),
+                workloads=("mosfet_double_sweep",),
+                repeats=2,
+                timing_scale=0.002,
+            )
+            return rep["results"][0]
+        finally:
+            monkeypatch.setattr(FlexInstrumentEmulator, "_encode_meas_token", orig_encode)
+
+    # Scenario A: Gate-only compliance with Gate measured (legacy_v1).
+    # Gate gets THIS_COMPLIANCE (008), Drain gets OTHER_COMPLIANCE (004) + huge outlier.
+    def _gate_only_measured(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1):
+            if slot == 4:  # Gate
+                return value, StatusFlag.THIS_COMPLIANCE
+            if slot == 1:  # Drain
+                return (0.999 if step_idx == 0 else -0.999), StatusFlag.OTHER_COMPLIANCE
+            return value, StatusFlag.NONE
+        return value, StatusFlag.NONE
+
+    row_a = _run_scenario("scen_a", "legacy_v1", _gate_only_measured)
+    assert row_a["target_compliance_limited_points_total"] == 0
+    assert row_a["bias_compliance_limited_points_total"] == 4
+    assert row_a["compliance_limited_points_total"] == 4
+    assert row_a["bias_invalid_points_total"] == 0
+    assert row_a["usable_points_mean"] == row_a["total_points"] - 2
+    assert row_a["max_hysteresis_delta_a"] is not None and row_a["max_hysteresis_delta_a"] < 0.05
+    assert row_a["median_repeat_std_a"] is not None and row_a["median_repeat_std_a"] < 0.05
+
+    # Scenario B: Gate-only compliance with Gate unmeasured (fast).
+    # Only Drain is measured and sees OTHER_COMPLIANCE (004).
+    def _gate_only_unmeasured(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1) and slot == 1:
+            return (0.999 if step_idx == 0 else -0.999), StatusFlag.OTHER_COMPLIANCE
+        return value, StatusFlag.NONE
+
+    row_b = _run_scenario("scen_b", "fast", _gate_only_unmeasured)
+    assert row_b["target_compliance_limited_points_total"] == 0
+    assert row_b["bias_compliance_limited_points_total"] == 4
+    assert row_b["compliance_limited_points_total"] == 4
+    assert row_b["bias_invalid_points_total"] == 0
+    assert row_b["measured_bias_channels"] == []
+    assert row_b["unmeasured_bias_terminals"] == ["Gate", "Source", "Bulk"]
+    assert row_b["usable_points_mean"] == row_b["total_points"] - 2
+    assert row_b["max_hysteresis_delta_a"] is not None and row_b["max_hysteresis_delta_a"] < 0.05
+
+    # Scenario C: Drain-only compliance with Gate measured (legacy_v1).
+    # Drain gets THIS_COMPLIANCE (008); Gate/Source/Bulk echo OTHER_COMPLIANCE (004).
+    def _drain_only_measured(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1):
+            if slot == 1:
+                return value, StatusFlag.THIS_COMPLIANCE
+            return value, StatusFlag.OTHER_COMPLIANCE
+        return value, StatusFlag.NONE
+
+    row_c = _run_scenario("scen_c", "legacy_v1", _drain_only_measured)
+    assert row_c["target_compliance_limited_points_total"] == 4
+    assert row_c["bias_compliance_limited_points_total"] == 0
+    assert row_c["compliance_limited_points_total"] == 4
+    assert row_c["bias_invalid_points_total"] == 0
+    assert row_c["usable_points_mean"] == row_c["total_points"] - 2
+
+    # Scenario D: Force-saturated/oscillating measured Gate (002), Drain normal (000),
+    # zero compliance flags — must still invalidate and exclude Drain outliers.
+    def _gate_force_sat(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1):
+            if slot == 4:
+                return value, StatusFlag.FORCE_SATURATION
+            if slot == 1:
+                return (0.999 if step_idx == 0 else -0.999), StatusFlag.NONE
+        return value, StatusFlag.NONE
+
+    row_d = _run_scenario("scen_d", "legacy_v1", _gate_force_sat)
+    assert row_d["compliance_limited_points_total"] == 0
+    assert row_d["target_compliance_limited_points_total"] == 0
+    assert row_d["bias_compliance_limited_points_total"] == 0
+    assert row_d["bias_invalid_points_total"] == 4
+    assert row_d["invalid_points_total"] == 4
+    assert row_d["usable_points_mean"] == row_d["total_points"] - 2
+    assert row_d["max_hysteresis_delta_a"] is not None and row_d["max_hysteresis_delta_a"] < 0.05
+    assert row_d["median_repeat_std_a"] is not None and row_d["median_repeat_std_a"] < 0.05

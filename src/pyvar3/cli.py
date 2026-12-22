@@ -204,6 +204,28 @@ def _format_preserved_evidence_notice(exc: BaseException) -> str | None:
     return f"Preserved raw RunStore evidence at: {preserved}"
 
 
+def _format_benchmark_report_warning(exc: BaseException) -> str | None:
+    """Return disclosure when benchmark report artifact replacement partially or fully failed."""
+    rep_errs = getattr(exc, "benchmark_report_errors", None)
+    if not isinstance(rep_errs, dict) or not rep_errs:
+        return None
+    inv_id = getattr(exc, "benchmark_invocation_id", None)
+    json_p = getattr(exc, "benchmark_json_path", None)
+    csv_p = getattr(exc, "benchmark_csv_path", None)
+    updated = [str(p) for p in (json_p, csv_p) if p]
+    failed_desc = "; ".join(f"{k}: {v}" for k, v in rep_errs.items())
+    parts = [f"Benchmark report replacement failed ({failed_desc})"]
+    if inv_id:
+        parts.append(f"invocation_id={inv_id}")
+    if updated:
+        parts.append(f"updated={updated}")
+    return (
+        "Warning: "
+        + "; ".join(parts)
+        + ". Unreplaced benchmark report files on disk may reflect an earlier invocation."
+    )
+
+
 def _format_unconfirmed_thermal_shutdown_warning(obj: object) -> str | None:
     """Return CRITICAL disclosure when thermal abort/teardown was not confirmed."""
     th_sd = getattr(obj, "thermal_shutdown_report", None)
@@ -389,19 +411,27 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         bulk_slot=args.bulk_slot,
         expected_ohms=args.expected_ohms,
     )
+    status = str(report.get("status", "unknown"))
+    integrity_errors = list(report.get("integrity_errors", ()) or ())
+    results = list(report.get("results", ()) or ())
+    invalid_rows = sum(1 for r in results if r.get("status") != "completed")
     print(
         json.dumps(
             {
+                "invocation_id": report.get("invocation_id"),
+                "status": status,
                 "is_simulated": report["environment"]["is_simulated"],
                 "json_path": report["json_path"],
                 "csv_path": report["csv_path"],
-                "rows": len(report["results"]),
+                "rows": len(results),
+                "invalid_rows": invalid_rows,
+                "integrity_errors": integrity_errors,
             },
             indent=2,
             ensure_ascii=False,
         )
     )
-    return 0
+    return 0 if status == "completed" else 2
 
 
 def _cmd_hil_resistor(args: argparse.Namespace) -> int:
@@ -693,6 +723,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         preserved_notice = _format_preserved_evidence_notice(exc)
         if preserved_notice is not None:
             print(preserved_notice, file=sys.stderr)
+        bench_warn = _format_benchmark_report_warning(exc)
+        if bench_warn is not None:
+            print(bench_warn, file=sys.stderr)
         return 2
     except KeyboardInterrupt as exc:
         print(f"Interrupted: {exc}", file=sys.stderr)
@@ -708,7 +741,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         preserved_notice = _format_preserved_evidence_notice(exc)
         if preserved_notice is not None:
             print(preserved_notice, file=sys.stderr)
-        return 2 if (off_warn is not None or th_warn is not None) else 130
+        bench_warn = _format_benchmark_report_warning(exc)
+        if bench_warn is not None:
+            print(bench_warn, file=sys.stderr)
+        return (
+            2
+            if (off_warn is not None or th_warn is not None or bench_warn is not None)
+            else 130
+        )
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
         off_warn = _format_unconfirmed_shutdown_warning(exc)
@@ -723,7 +763,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         preserved_notice = _format_preserved_evidence_notice(exc)
         if preserved_notice is not None:
             print(preserved_notice, file=sys.stderr)
-        return 2 if (off_warn is not None or th_warn is not None) else 1
+        bench_warn = _format_benchmark_report_warning(exc)
+        if bench_warn is not None:
+            print(bench_warn, file=sys.stderr)
+        return (
+            2
+            if (off_warn is not None or th_warn is not None or bench_warn is not None)
+            else 1
+        )
 
 
 if __name__ == "__main__":

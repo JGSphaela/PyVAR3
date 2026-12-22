@@ -1978,3 +1978,61 @@ def test_rereview_deferred_close_releases_resource_after_hung_poller_exits(
     with fresh:
         assert fresh.session.is_open is True
     assert fresh.session.is_open is False
+
+
+def test_rereview_controlled_sweep_blocks_nonzero_range_on_heater_short_or_invalid_sensor(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.instruments import model335_commands as mc
+
+    for case in ("heater_short", "invalid_sensor"):
+        base_plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="hold_current")
+        assert base_plan.thermal is not None
+        plan = dc_replace(base_plan, thermal=dc_replace(base_plan.thermal, heater_range=2))
+        _s, m, _st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+        m.loops[1].heater_range = 0
+        orig_mq = mt.query
+        orig_mw = mt.write
+        setp_written = {"ok": False}
+        injected = {"done": False}
+
+        def _write_hook(cmd: str, _orig=orig_mw, _sw=setp_written) -> None:
+            if cmd.strip().startswith("SETP 1,300"):
+                _sw["ok"] = True
+            return _orig(cmd)
+
+        def _query_hook(
+            cmd: str,
+            _orig=orig_mq,
+            _m=m,
+            _sw=setp_written,
+            _inj=injected,
+            _case=case,
+        ) -> str:
+            resp = _orig(cmd)
+            # TLIMIT? A after SETP 1,300 runs strictly inside set_heater_range() (not the poller).
+            if _sw["ok"] and not _inj["done"] and cmd.strip() == "TLIMIT? A":
+                _inj["done"] = True
+                if _case == "heater_short":
+                    _m.set_heater_status(1, mc.HeaterStatus.SHORT)
+                else:
+                    _m.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+            return resp
+
+        mt.write = _write_hook  # type: ignore[method-assign]
+        mt.query = _query_hook  # type: ignore[method-assign]
+        expected_msg = (
+            "active heater fault: SHORT" if case == "heater_short" else "sensor reading is invalid"
+        )
+        with pytest.raises(ThermalFaultError, match=expected_msg) as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / f"block_range_{case}")
+
+        assert injected["done"] is True
+        assert not any(c.strip() == "RANGE 1,2" for op, c in mt.history if op == "WRITE")
+        assert m.loops[1].heater_range == 0
+        run_dir = getattr(exc_info.value, "run_dir", None)
+        assert run_dir is not None
+        status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == "FAILED"

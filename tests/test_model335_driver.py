@@ -1736,3 +1736,145 @@ def test_rereview_set_setpoint_pins_validation_write_and_readback_to_session() -
         assert transports2[1].history == []
     finally:
         backend2.close()
+
+
+def test_rereview_positive_heater_range_blocks_invalid_sensor_and_heater_faults() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 0
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    overrides: dict[str, str] = {}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if c in overrides:
+            return overrides[c]
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-pos-range-faults", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+
+        # Invalid sensor status (RDGST? != 0).
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        with pytest.raises(ThermalFaultError, match="sensor reading is invalid"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        emu.set_rdgst("A", 0)
+
+        # Overrange sensor status (RDGST? = 32).
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.TEMP_OVERRANGE))
+        with pytest.raises(ThermalFaultError, match="TEMP_OVERRANGE"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        emu.set_rdgst("A", 0)
+
+        # Non-positive KRDG? reading.
+        overrides["KRDG? A"] = "+000.000"
+        with pytest.raises(ThermalFaultError, match="sensor reading is invalid"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        overrides.clear()
+
+        # Live HTRST? SHORT fault rejects nonzero write and latches in software.
+        emu.set_heater_status(1, mc.HeaterStatus.SHORT)
+        with pytest.raises(ThermalFaultError, match="active heater fault: SHORT"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        # Emulator cleared HTRST? on read; software latch must still block nonzero range.
+        assert emu.loops[1].heater_status == mc.HeaterStatus.NO_ERROR
+        assert backend._latched_heater_status[1] == mc.HeaterStatus.SHORT
+        with pytest.raises(ThermalFaultError, match="latched heater fault: SHORT"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+
+        assert not any(c.strip() == "RANGE 1,2" for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0
+
+        # Zero-range shutdown (RANGE 0) remains available despite invalid sensor & latched fault.
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        emu.loops[1].heater_range = 2
+        backend.set_heater_range(1, 0)
+        assert emu.loops[1].heater_range == 0
+
+
+@pytest.mark.parametrize("bad_case", ("monitor_out", "voltage_type"))
+def test_rereview_stale_negative_validation_does_not_erase_newer_safe_off_evidence(
+    bad_case: str,
+) -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 2
+    if bad_case == "monitor_out":
+        emu.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+    else:
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+        emu.set_heater_type(1, mc.HeaterOutputType.VOLTAGE)
+
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    fail_val = {"on": False}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if fail_val["on"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated readback failure on {c}")
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend(
+        f"sim://m335-stale-neg-{bad_case}", transport_factory=lambda _r, _t: tr
+    )
+    orig_inval = backend._invalidate_loop_evidence_if_current
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _paused_inval(lp: int, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_inval(lp, **kwargs)
+
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend._invalidate_loop_evidence_if_current = _paused_inval  # type: ignore[method-assign]
+        err_holder: list[BaseException] = []
+
+        def _old_validator() -> None:
+            try:
+                backend.validate_control_mapping(
+                    1,
+                    "A",
+                    setpoints_k=(300.0,),
+                    min_temp_k=2.0,
+                    max_temp_k=350.0,
+                    require_closed_loop=(bad_case != "monitor_out"),
+                    require_heater_output=True,
+                )
+            except BaseException as exc:
+                err_holder.append(exc)
+
+        th = threading.Thread(target=_old_validator, daemon=True)
+        th.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            # Newer valid rediscovery + preflight establishes positive safe-off evidence.
+            emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+            emu.set_heater_type(1, mc.HeaterOutputType.CURRENT)
+            backend.discover_inventory(query_heater_status=True)
+            backend.validate_control_mapping(
+                1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+            )
+            assert 1 in backend._verified_heater_loops
+        finally:
+            release.set()
+            th.join(timeout=5.0)
+
+        assert len(err_holder) == 1
+        assert isinstance(err_holder[0], ThermalConfigurationError)
+        # Older negative observation must NOT have erased the newer positive safe-off evidence.
+        assert 1 in backend._verified_heater_loops
+
+        fail_val["on"] = True
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.action_taken == "attempted_disable_heater_range_0_unconfirmed"
+        assert rep.confirmed is False
+        assert any(c.strip() == "RANGE 1,0" for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0

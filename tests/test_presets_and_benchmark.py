@@ -1212,3 +1212,192 @@ def test_rereview_benchmark_records_sim_resistance_and_noise_seed(tmp_path: Path
         assert float(csv_rows[0]["expected_ohms"]) == pytest.approx(exp_ohms)
         assert int(csv_rows[0]["noise_seed"]) == base_seed
         assert csv_rows[0]["invocation_id"] == rep["invocation_id"]
+
+
+def test_rereview_benchmark_recovery_exception_publishes_failure_report(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pyvar3.benchmark.runner as bench_runner
+    from pyvar3.exceptions import StorageError
+
+    out = tmp_path / "recover_exc_bench"
+    ok_rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out,
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=1,
+        expected_ohms=1000.0,
+        timing_scale=0.002,
+    )
+    ok_inv_id = ok_rep["invocation_id"]
+    orig_recover = RunStore.recover
+
+    def _corrupt_manifest_then_recover(run_dir: Path):
+        (Path(run_dir) / "manifest.json").write_text("{corrupt", encoding="utf-8")
+        return orig_recover(run_dir)
+
+    monkeypatch.setattr(RunStore, "recover", _corrupt_manifest_then_recover)
+    with pytest.raises(StorageError, match="Corrupt manifest\\.json") as exc_info:
+        run_speed_benchmark(
+            "sim://e5270b",
+            family=InstrumentFamily.E5270B,
+            out_dir=out,
+            workloads=("resistor_1k",),
+            presets=("fast",),
+            repeats=1,
+            expected_ohms=1000.0,
+            timing_scale=0.002,
+        )
+
+    json_payload = json.loads((out / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert json_payload["status"] == "failed"
+    assert json_payload["invocation_id"] != ok_inv_id
+    assert json_payload["invocation_id"] == getattr(exc_info.value, "benchmark_invocation_id")
+    assert json_payload["abort"]["status"] == "failed"
+    assert json_payload["abort"]["run_dir"]
+    assert json_payload["abort"]["completed_raw_run_dirs_in_current_series"] == []
+
+    with (out / "benchmark_summary.csv").open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["status"] == "failed"
+    assert csv_rows[0]["invocation_id"] == json_payload["invocation_id"]
+    assert csv_rows[0]["aborted_run_dir"] == json_payload["abort"]["run_dir"]
+
+    # Partial failure while publishing recovery exception reports surfaces per-artifact error.
+    orig_write = bench_runner._atomic_write_text
+
+    def _fail_csv_write(path: Path, text: str) -> None:
+        if Path(path).name == "benchmark_summary.csv":
+            raise PermissionError("csv locked during recovery failure")
+        return orig_write(path, text)
+
+    monkeypatch.setattr(bench_runner, "_atomic_write_text", _fail_csv_write)
+    with pytest.raises(StorageError, match="Corrupt manifest\\.json") as exc_partial:
+        run_speed_benchmark(
+            "sim://e5270b",
+            family=InstrumentFamily.E5270B,
+            out_dir=out,
+            workloads=("resistor_1k",),
+            presets=("fast",),
+            repeats=1,
+            expected_ohms=1000.0,
+            timing_scale=0.002,
+        )
+    assert "benchmark_summary.csv" in getattr(exc_partial.value, "benchmark_report_errors", {})
+    assert any("benchmark_summary.csv" in n for n in getattr(exc_partial.value, "__notes__", ()))
+    partial_json = json.loads((out / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert partial_json["status"] == "failed"
+    assert "benchmark_summary.csv" in partial_json["abort"]["report_write_errors"]
+
+
+def test_rereview_cli_benchmark_invalid_exit_code_and_report_write_failure_stderr(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import pyvar3.benchmark.runner as bench_runner
+
+    # Subcase 1: invalid raw evidence yields nonzero exit code + JSON diagnostics.
+    orig_recover = RunStore.recover
+
+    def _corrupt_chunk_then_recover(run_dir: Path):
+        chunk_file = Path(run_dir) / "raw" / "chunk_000000.txt"
+        with chunk_file.open("ab") as fh:
+            fh.write(b"\n")
+        return orig_recover(run_dir)
+
+    monkeypatch.setattr(RunStore, "recover", _corrupt_chunk_then_recover)
+    out_inv = tmp_path / "cli_invalid_bench"
+    rc_inv = cli_main(
+        [
+            "benchmark",
+            "--resource",
+            "sim://e5270b",
+            "--backend",
+            "e5270b",
+            "--workload",
+            "resistor_1k",
+            "--out-dir",
+            str(out_inv),
+            "--repeats",
+            "1",
+        ]
+    )
+    assert rc_inv == 2
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "invalid"
+    assert cli_out["invocation_id"]
+    assert cli_out["invalid_rows"] == cli_out["rows"] >= 1
+    assert cli_out["integrity_errors"]
+
+    # Subcase 2: partial abort-report write failure surfaces details on stderr.
+    monkeypatch.setattr(RunStore, "recover", orig_recover)
+    orig_write = bench_runner._atomic_write_text
+
+    def _fail_csv_write(path: Path, text: str) -> None:
+        if Path(path).name == "benchmark_summary.csv":
+            raise PermissionError("locked by spreadsheet")
+        return orig_write(path, text)
+
+    monkeypatch.setattr(bench_runner, "_atomic_write_text", _fail_csv_write)
+    out_abort = tmp_path / "cli_abort_write_err"
+    rc_ab = cli_main(
+        [
+            "benchmark",
+            "--resource",
+            "sim://e5270b",
+            "--backend",
+            "e5270b",
+            "--workload",
+            "resistor_1k",
+            "--expected-ohms",
+            "1.0",
+            "--out-dir",
+            str(out_abort),
+            "--repeats",
+            "1",
+        ]
+    )
+    assert rc_ab == 2
+    err_txt = capsys.readouterr().err
+    abort_json = json.loads((out_abort / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert "benchmark_summary.csv" in err_txt
+    assert "locked by spreadsheet" in err_txt
+    assert abort_json["invocation_id"] in err_txt
+    assert "earlier invocation" in err_txt
+
+
+def test_rereview_benchmark_rejects_empty_presets_without_touching_reports(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "empty_presets_bench"
+    run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out,
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=1,
+        expected_ohms=1000.0,
+        timing_scale=0.002,
+    )
+    json_path = out / "benchmark_report.json"
+    csv_path = out / "benchmark_summary.csv"
+    orig_json_bytes = json_path.read_bytes()
+    orig_csv_bytes = csv_path.read_bytes()
+
+    for bad_presets in ((), "fast", ("unknown_preset",)):
+        with pytest.raises(ValueError):
+            run_speed_benchmark(
+                "sim://e5270b",
+                family=InstrumentFamily.E5270B,
+                out_dir=out,
+                workloads=("resistor_1k",),
+                presets=bad_presets,  # type: ignore[arg-type]
+                repeats=1,
+                expected_ohms=1000.0,
+                timing_scale=0.002,
+            )
+    assert json_path.read_bytes() == orig_json_bytes
+    assert csv_path.read_bytes() == orig_csv_bytes

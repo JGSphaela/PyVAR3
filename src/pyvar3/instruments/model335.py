@@ -328,6 +328,7 @@ class Model335Backend:
         self._verified_heater_loops: set[int] = set()
         self._verified_heater_session_gen: int | None = None
         self._heater_evidence_epoch: int = 0
+        self._inventory_epoch: int = 0
         self._last_poll_observed_alarms: dict[str, tuple[bool, bool]] = {}
 
     def _clear_verified_heater_cache(self, *, clear_inventory: bool = False) -> None:
@@ -336,19 +337,55 @@ class Model335Backend:
             self._verified_heater_session_gen = None
             self._inventory_session_gen = None
             self._heater_evidence_epoch += 1
+            self._inventory_epoch += 1
             if clear_inventory:
                 self._inventory = None
                 self._verified_bounds = None
                 self._verified_control_channel.clear()
 
     def _invalidate_loop_evidence_locked(
-        self, lp: int, *, invalidate_inventory: bool = True
-    ) -> None:
+        self,
+        lp: int,
+        *,
+        invalidate_inventory: bool = True,
+        expected_gen: int | None = None,
+    ) -> bool:
+        if expected_gen is not None:
+            cur_open = self.session.is_open
+            cur_gen = self.session.session_generation if cur_open else None
+            if not cur_open or cur_gen != expected_gen:
+                return False
         with self._verified_cache_lock:
             self._verified_heater_loops.discard(lp)
             self._heater_evidence_epoch += 1
             if invalidate_inventory:
                 self._inventory_session_gen = None
+            return True
+
+    def _invalidate_loop_evidence_if_current(
+        self,
+        lp: int,
+        *,
+        observed_gen: int | None,
+        observed_inv_epoch: int,
+        observed_epoch: int,
+    ) -> bool:
+        with self._io_lock:
+            cur_open = self.session.is_open
+            cur_gen = self.session.session_generation if cur_open else None
+            if not cur_open or observed_gen is None or cur_gen != observed_gen:
+                return False
+            with self._verified_cache_lock:
+                if (
+                    self._inventory_session_gen != observed_gen
+                    or self._inventory_epoch != observed_inv_epoch
+                    or self._heater_evidence_epoch != observed_epoch
+                ):
+                    return False
+                self._verified_heater_loops.discard(lp)
+                self._heater_evidence_epoch += 1
+                self._inventory_session_gen = None
+                return True
 
     def _sync_verified_heater_session_locked(self) -> None:
         is_open = self.session.is_open
@@ -664,6 +701,7 @@ class Model335Backend:
             pinned = self.session.transport
             with self._verified_cache_lock:
                 self._inventory_session_gen = None
+                self._inventory_epoch += 1
             raw_idn = self._query(mc.cmd_idn(), transport=pinned)
             manufacturer, model, serial, firmware = mc.parse_idn(raw_idn)
             if "335" not in model.upper():
@@ -703,7 +741,7 @@ class Model335Backend:
                     mc.OutputControlMode.MONITOR_OUT,
                     mc.OutputControlMode.WARMUP_SUPPLY,
                 ):
-                    self._invalidate_loop_evidence_locked(lp)
+                    self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
                 setp = mc.parse_float_reading(
                     self._query(mc.cmd_query_setpoint(lp), transport=pinned), label=f"SETP? {lp}"
                 )
@@ -717,7 +755,7 @@ class Model335Backend:
                     self._query(mc.cmd_query_heater_setup(lp), transport=pinned)
                 )
                 if htr_type != mc.HeaterOutputType.CURRENT:
-                    self._invalidate_loop_evidence_locked(lp)
+                    self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
                 eff_st: mc.HeaterStatus | None
                 if query_heater_status:
                     h_st = mc.parse_heater_status(
@@ -759,6 +797,7 @@ class Model335Backend:
             with self._verified_cache_lock:
                 self._inventory = inv
                 self._inventory_session_gen = observed_gen
+                self._inventory_epoch += 1
             return inv
 
     def validate_control_mapping(
@@ -787,15 +826,18 @@ class Model335Backend:
             with self._verified_cache_lock:
                 cached_inv = self._inventory
                 cached_gen = self._inventory_session_gen
+                cached_inv_epoch = self._inventory_epoch
                 cached_epoch = self._heater_evidence_epoch
             if cached_inv is not None and cached_gen == cur_gen:
                 inv = cached_inv
                 observed_gen = cached_gen
+                observed_inv_epoch = cached_inv_epoch
                 observed_epoch = cached_epoch
             else:
                 inv = self.discover_inventory(query_heater_status=True)
                 with self._verified_cache_lock:
                     observed_gen = self._inventory_session_gen
+                    observed_inv_epoch = self._inventory_epoch
                     observed_epoch = self._heater_evidence_epoch
         loop_cfg = inv.loops[lp]
         in_cfg = inv.inputs[ch]
@@ -823,14 +865,24 @@ class Model335Backend:
                 mc.OutputControlMode.MONITOR_OUT,
                 mc.OutputControlMode.WARMUP_SUPPLY,
             ):
-                self._invalidate_loop_evidence_locked(lp)
+                self._invalidate_loop_evidence_if_current(
+                    lp,
+                    observed_gen=observed_gen,
+                    observed_inv_epoch=observed_inv_epoch,
+                    observed_epoch=observed_epoch,
+                )
                 raise ThermalConfigurationError(
                     f"Model 335 loop {lp} is in mode {loop_cfg.mode.name}; "
                     "analog/monitor outputs stay active independently of RANGE 0 and cannot "
                     "be used as a controllable heater output."
                 )
             if loop_cfg.heater_type != mc.HeaterOutputType.CURRENT:
-                self._invalidate_loop_evidence_locked(lp)
+                self._invalidate_loop_evidence_if_current(
+                    lp,
+                    observed_gen=observed_gen,
+                    observed_inv_epoch=observed_inv_epoch,
+                    observed_epoch=observed_epoch,
+                )
                 raise ThermalConfigurationError(
                     f"Model 335 loop {lp} hardware output type is {loop_cfg.heater_type.name}; "
                     "expected CURRENT heater output for safe power control/disable verification."
@@ -890,7 +942,11 @@ class Model335Backend:
                     f"(inspected={observed_gen}, current={cur_gen})"
                 )
             with self._verified_cache_lock:
-                if self._heater_evidence_epoch != observed_epoch:
+                if (
+                    self._heater_evidence_epoch != observed_epoch
+                    or self._inventory_epoch != observed_inv_epoch
+                    or self._inventory_session_gen != observed_gen
+                ):
                     raise ThermalFaultError(
                         "Model 335 control configuration evidence was invalidated during "
                         "validate_control_mapping; refusing to commit stale validation"
@@ -922,6 +978,7 @@ class Model335Backend:
         expected_channel: str | None = None,
         target_label: str = "Setpoint",
         transport: VisaTransport | None = None,
+        expected_gen: int | None = None,
         pre_query_check: Callable[[], None] | None = None,
     ) -> tuple[str | None, str | None, str | None]:
         """Re-query live OUTMODE/HTRSET/INTYPE/TLIMIT under ``_io_lock`` before writes."""
@@ -954,7 +1011,7 @@ class Model335Backend:
                 mc.OutputControlMode.MONITOR_OUT,
                 mc.OutputControlMode.WARMUP_SUPPLY,
             ):
-                self._invalidate_loop_evidence_locked(lp)
+                self._invalidate_loop_evidence_locked(lp, expected_gen=expected_gen)
             return (
                 None,
                 "rejected_output_mode",
@@ -977,7 +1034,7 @@ class Model335Backend:
             )
         )
         if htr_type != mc.HeaterOutputType.CURRENT:
-            self._invalidate_loop_evidence_locked(lp)
+            self._invalidate_loop_evidence_locked(lp, expected_gen=expected_gen)
             return (
                 None,
                 "rejected_output_type",
@@ -1010,30 +1067,32 @@ class Model335Backend:
                 pre_query_check=pre_query_check,
             )
         )
-        if self._inventory is not None:
-            updated_inputs = dict(self._inventory.inputs)
-            if live_ch in updated_inputs:
-                updated_inputs[live_ch] = replace(
-                    updated_inputs[live_ch],
-                    sensor_type=stype,
-                    autorange=autorange,
-                    range_code=rng_code,
-                    compensation=comp,
-                    units=live_units,
-                    tlimit_k=live_tlimit_k,
+        with self._verified_cache_lock:
+            if self._inventory is not None:
+                updated_inputs = dict(self._inventory.inputs)
+                if live_ch in updated_inputs:
+                    updated_inputs[live_ch] = replace(
+                        updated_inputs[live_ch],
+                        sensor_type=stype,
+                        autorange=autorange,
+                        range_code=rng_code,
+                        compensation=comp,
+                        units=live_units,
+                        tlimit_k=live_tlimit_k,
+                    )
+                updated_loops = dict(self._inventory.loops)
+                if lp in updated_loops:
+                    updated_loops[lp] = replace(
+                        updated_loops[lp],
+                        mode=mode,
+                        control_input=ctrl_in,
+                        powerup_enable=powerup,
+                        heater_type=htr_type,
+                    )
+                self._inventory = replace(
+                    self._inventory, inputs=updated_inputs, loops=updated_loops
                 )
-            updated_loops = dict(self._inventory.loops)
-            if lp in updated_loops:
-                updated_loops[lp] = replace(
-                    updated_loops[lp],
-                    mode=mode,
-                    control_input=ctrl_in,
-                    powerup_enable=powerup,
-                    heater_type=htr_type,
-                )
-            self._inventory = replace(
-                self._inventory, inputs=updated_inputs, loops=updated_loops
-            )
+                self._inventory_epoch += 1
         if live_units != mc.InputUnits.KELVIN:
             return (
                 None,
@@ -1074,6 +1133,7 @@ class Model335Backend:
         self._assert_run_lease_owner("set_setpoint")
         lp = mc.require_loop(loop)
         with self._io_lock:
+            observed_gen = self.session.session_generation if self.session.is_open else None
             pinned = self.session.transport
             _live_ch, reject_action, reject_err = self._revalidate_live_control_config_locked(
                 lp,
@@ -1081,6 +1141,7 @@ class Model335Backend:
                 expected_channel=expected_channel,
                 target_label="Setpoint",
                 transport=pinned,
+                expected_gen=observed_gen,
                 pre_query_check=pre_write_check,
             )
             if reject_action is not None:
@@ -1150,6 +1211,7 @@ class Model335Backend:
         lp = mc.require_loop(loop)
         cmd = mc.cmd_set_range(lp, heater_range)
         with self._io_lock:
+            observed_gen = self.session.session_generation if self.session.is_open else None
             pinned = self.session.transport
             if heater_range > 0:
                 live_sp = mc.parse_float_reading(
@@ -1182,6 +1244,7 @@ class Model335Backend:
                     expected_channel=expected_channel,
                     target_label="Active setpoint",
                     transport=pinned,
+                    expected_gen=observed_gen,
                     pre_query_check=pre_write_check,
                 )
                 if reject_action is not None or live_ch is None:
@@ -1201,6 +1264,58 @@ class Model335Backend:
                         f"Model 335 input {live_ch} reports active temperature alarm "
                         f"(high={int(alarm_high)}, low={int(alarm_low)}) before enabling "
                         f"heater range {heater_range}"
+                    )
+                raw_k = self._query(
+                    mc.cmd_kelvin_reading(live_ch),
+                    transport=pinned,
+                    pre_query_check=pre_write_check,
+                )
+                raw_st = self._query(
+                    mc.cmd_reading_status(live_ch),
+                    transport=pinned,
+                    pre_query_check=pre_write_check,
+                )
+                code, flags, st_ok = mc.parse_reading_status(raw_st)
+                temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {live_ch}")
+                if not (st_ok and math.isfinite(temp_val) and temp_val > 0.0):
+                    flag_names = [f.name for f in flags if f.name]
+                    flag_desc = (
+                        ", ".join(flag_names)
+                        if flag_names
+                        else (
+                            f"unknown RDGST bits 0x{code:02X}"
+                            if not st_ok
+                            else f"non-positive/non-finite reading {temp_val!r}"
+                        )
+                    )
+                    raise ThermalFaultError(
+                        f"Model 335 input {live_ch} sensor reading is invalid "
+                        f"(KRDG?={temp_val!r}, RDGST?={code}: {flag_desc}) before enabling "
+                        f"heater range {heater_range}"
+                    )
+                if self._latched_heater_status[lp] != mc.HeaterStatus.NO_ERROR:
+                    raise ThermalFaultError(
+                        f"Model 335 loop {lp} reports latched heater fault: "
+                        f"{self._latched_heater_status[lp].name} before enabling "
+                        f"heater range {heater_range}"
+                    )
+                h_st = mc.parse_heater_status(
+                    self._query(
+                        mc.cmd_query_heater_status(lp),
+                        transport=pinned,
+                        pre_query_check=pre_write_check,
+                    )
+                )
+                if h_st != mc.HeaterStatus.NO_ERROR:
+                    self._latched_heater_status[lp] = h_st
+                    with self._verified_cache_lock:
+                        if self._inventory is not None and lp in self._inventory.loops:
+                            updated_loops = dict(self._inventory.loops)
+                            updated_loops[lp] = replace(updated_loops[lp], heater_status=h_st)
+                            self._inventory = replace(self._inventory, loops=updated_loops)
+                    raise ThermalFaultError(
+                        f"Model 335 loop {lp} reports active heater fault: "
+                        f"{h_st.name} before enabling heater range {heater_range}"
                     )
             self._write(cmd, transport=pinned, pre_write_check=pre_write_check)
             actual_rng = mc.parse_heater_range(
@@ -1393,6 +1508,9 @@ class Model335Backend:
                         ),
                     )
                 try:
+                    observed_gen = (
+                        self.session.session_generation if self.session.is_open else None
+                    )
                     pinned = self.session.transport
                     _live_ch, reject_action, reject_err = (
                         self._revalidate_live_control_config_locked(
@@ -1401,6 +1519,7 @@ class Model335Backend:
                             expected_channel=expected_channel,
                             target_label="Standby setpoint",
                             transport=pinned,
+                            expected_gen=observed_gen,
                         )
                     )
                     if reject_action is not None:
@@ -1449,6 +1568,9 @@ class Model335Backend:
                     )
                 try:
                     self._sync_verified_heater_session_locked()
+                    observed_gen = (
+                        self.session.session_generation if self.session.is_open else None
+                    )
                     pinned = self.session.transport
                     try:
                         mode, _ctrl_in, _pu = mc.parse_outmode(
@@ -1464,7 +1586,7 @@ class Model335Backend:
                         mc.OutputControlMode.MONITOR_OUT,
                         mc.OutputControlMode.WARMUP_SUPPLY,
                     ):
-                        self._invalidate_loop_evidence_locked(lp)
+                        self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
                         return ThermalShutdownReport(
                             policy=policy,
                             action_taken="rejected_output_mode",
@@ -1486,7 +1608,7 @@ class Model335Backend:
                         )
                         htr_type = None
                     if htrset_ok and htr_type != mc.HeaterOutputType.CURRENT:
-                        self._invalidate_loop_evidence_locked(lp)
+                        self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
                         return ThermalShutdownReport(
                             policy=policy,
                             action_taken="rejected_output_type",

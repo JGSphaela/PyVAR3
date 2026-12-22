@@ -1765,3 +1765,96 @@ def test_rereview_hung_poller_fails_normal_completion_and_applies_abort_policy(
     assert status["state"] == "FAILED"
     assert status["thermal_shutdown_report"]["action_taken"] == "disabled_heater_range_0"
     assert status["thermal_shutdown_report"]["confirmed"] is True
+
+
+def test_rereview_hung_poller_holding_io_lock_bounds_teardown_and_persists_unconfirmed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import time
+
+    from pyvar3.instruments.model335 import ThermalMonitor
+    from pyvar3.instruments.session import TimeoutPolicy
+
+    plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _s, _m, _st, mt, sb, _mb_unused = _coupled_backends(initial_temp_k=300.0)
+    mb = Model335Backend(
+        "sim://model335-coupled-locked",
+        timeouts=TimeoutPolicy(connect_s=2.0, command_s=0.25),
+        transport_factory=lambda _r, _t: mt,
+    )
+
+    orig_stop = ThermalMonitor.stop
+    orig_mq = mt.query
+    orig_mw = mt.write
+    block_armed = {"on": False}
+    poll_held = threading.Event()
+    release_poll = threading.Event()
+    blocked_tid: dict[str, int | None] = {"tid": None}
+    competing_io: list[str] = []
+    active_monitors: list[ThermalMonitor] = []
+
+    def _fast_stop(self: ThermalMonitor, timeout_s: float = 5.0) -> None:
+        active_monitors.append(self)
+        return orig_stop(self, timeout_s=min(timeout_s, 0.15))
+
+    def _query_hook(cmd: str) -> str:
+        c = cmd.strip()
+        if poll_held.is_set() and threading.get_ident() != blocked_tid["tid"]:
+            competing_io.append(f"QUERY:{c}")
+        if (
+            block_armed["on"]
+            and not release_poll.is_set()
+            and not poll_held.is_set()
+            and c == "KRDG? A"
+        ):
+            # Inside mb._io_lock because Model335Backend.poll_once holds _io_lock across _query.
+            blocked_tid["tid"] = threading.get_ident()
+            poll_held.set()
+            release_poll.wait(timeout=5.0)
+        return orig_mq(cmd)
+
+    def _write_hook(cmd: str) -> None:
+        if poll_held.is_set() and threading.get_ident() != blocked_tid["tid"]:
+            competing_io.append(f"WRITE:{cmd.strip()}")
+        return orig_mw(cmd)
+
+    def _on_chunk(_chunk) -> None:
+        block_armed["on"] = True
+        assert poll_held.wait(timeout=3.0)
+
+    monkeypatch.setattr(ThermalMonitor, "stop", _fast_stop)
+    mt.query = _query_hook  # type: ignore[method-assign]
+    mt.write = _write_hook  # type: ignore[method-assign]
+    out_dir = tmp_path / "hung_poller_io_lock"
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(ThermalFaultError, match="failed to stop") as exc_info:
+            SweepEngine(sb, thermal_backend=mb).run(plan, out_dir, on_chunk=_on_chunk)
+        elapsed = time.monotonic() - t0
+        close_errs = mb.close(lock_timeout_s=0.1)
+    finally:
+        release_poll.set()
+        mt.query = orig_mq  # type: ignore[method-assign]
+        mt.write = orig_mw  # type: ignore[method-assign]
+        for mon in active_monitors:
+            orig_stop(mon, timeout_s=2.0)
+        if mb.session.is_open:
+            mb.close()
+
+    assert poll_held.is_set() is True
+    assert elapsed < 4.0
+    assert competing_io == []
+    assert any("I/O lock" in e for e in close_errs)
+
+    th_rep = getattr(exc_info.value, "thermal_shutdown_report", None)
+    assert th_rep is not None
+    assert th_rep.action_taken == "failed"
+    assert th_rep.confirmed is False
+    assert any("I/O lock" in e for e in th_rep.errors)
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "FAILED"
+    assert status["thermal_shutdown_report"]["action_taken"] == "failed"
+    assert status["thermal_shutdown_report"]["confirmed"] is False
+    assert any("I/O lock" in e for e in status["thermal_shutdown_report"]["errors"])

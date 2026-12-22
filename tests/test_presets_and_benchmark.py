@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 from pyvar3.benchmark.runner import run_speed_benchmark
 from pyvar3.cli import main as cli_main
 from pyvar3.engine.sweep_engine import SweepEngine
-from pyvar3.exceptions import PlanValidationError, SafetyViolationError
+from pyvar3.exceptions import MeasurementAbortedError, PlanValidationError, SafetyViolationError
 from pyvar3.experiment.compiler import PlanCompiler
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -542,6 +543,31 @@ def test_acquisition_replace_strict_bool_hysteresis_and_abort_timing(
     assert c_pn.execution_config.hsadc_mode == 2
     assert c_pn.execution_config.hsadc_n == 4
 
+    # 1b. Equality and hash distinguish implicit preset mode/N from explicit legacy overrides.
+    explicit_zero_ctor = AcquisitionSettings(
+        preset="balanced", adc_n=4, adc_mode=0, output_format=21
+    )
+    assert base_acq != explicit_zero
+    assert base_acq != explicit_zero_ctor
+    assert explicit_zero == explicit_zero_ctor
+    assert len({base_acq, explicit_zero, explicit_zero_ctor}) == 2
+    assert base_acq == preset_then_n
+    assert hash(base_acq) == hash(preset_then_n)
+    base_rt = AcquisitionSettings.from_dict(json.loads(json.dumps(base_acq.to_dict())))
+    zero_rt = AcquisitionSettings.from_dict(json.loads(json.dumps(explicit_zero_ctor.to_dict())))
+    assert base_rt == base_acq
+    assert zero_rt == explicit_zero_ctor
+    assert base_rt != zero_rt
+
+    prec_imp_n = AcquisitionSettings(preset="precision", adc_mode=2, output_format=21)
+    prec_exp_n = AcquisitionSettings(preset="precision", adc_mode=2, adc_n=1, output_format=21)
+    assert prec_imp_n != prec_exp_n
+    assert len({prec_imp_n, prec_exp_n}) == 2
+    c_prec_imp = PlanCompiler.compile(_base_mosfet_plan(acquisition=prec_imp_n), inv)
+    c_prec_exp = PlanCompiler.compile(_base_mosfet_plan(acquisition=prec_exp_n), inv)
+    assert c_prec_imp.execution_config.hradc_n == 6
+    assert c_prec_exp.execution_config.hradc_n == 1
+
     # 2. Non-bool confirm_sacrificial_load must be rejected before opening resources.
     with pytest.raises(ValueError, match="bool"):
         run_speed_benchmark(
@@ -809,7 +835,13 @@ def test_rereview_benchmark_flex_compliance_attribution_and_bias_validity(
 
     orig_encode = FlexInstrumentEmulator._encode_meas_token
 
-    def _run_scenario(name: str, profile: str, transform_fn):
+    def _run_scenario(
+        name: str,
+        profile: str,
+        transform_fn,
+        *,
+        workload: str = "mosfet_double_sweep",
+    ):
         counts: weakref.WeakKeyDictionary[
             FlexInstrumentEmulator, dict[int, int]
         ] = weakref.WeakKeyDictionary()
@@ -838,7 +870,7 @@ def test_rereview_benchmark_flex_compliance_attribution_and_bias_validity(
                 family=InstrumentFamily.E5270B,
                 out_dir=tmp_path / name,
                 presets=(profile,),
-                workloads=("mosfet_double_sweep",),
+                workloads=(workload,),
                 repeats=2,
                 timing_scale=0.002,
             )
@@ -918,3 +950,99 @@ def test_rereview_benchmark_flex_compliance_attribution_and_bias_validity(
     assert row_d["usable_points_mean"] == row_d["total_points"] - 2
     assert row_d["max_hysteresis_delta_a"] is not None and row_d["max_hysteresis_delta_a"] < 0.05
     assert row_d["median_repeat_std_a"] is not None and row_d["median_repeat_std_a"] < 0.05
+
+    # Scenario E: 2-terminal resistor_1k (legacy_v1, Force=slot 4, Return=slot 5).
+    # Force reports 000 with huge outlier, Return reports OTHER_COMPLIANCE (004) only.
+    def _resistor_bias_other_only(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1):
+            if slot == 4:  # Force (target)
+                return (0.999 if step_idx == 0 else -0.999), StatusFlag.NONE
+            if slot == 5:  # Return (only other active terminal)
+                return value, StatusFlag.OTHER_COMPLIANCE
+        return value, StatusFlag.NONE
+
+    row_e = _run_scenario(
+        "scen_e", "legacy_v1", _resistor_bias_other_only, workload="resistor_1k"
+    )
+    assert row_e["target_compliance_limited_points_total"] == 4
+    assert row_e["bias_compliance_limited_points_total"] == 0
+    assert row_e["unattributed_compliance_limited_points_total"] == 0
+    assert row_e["compliance_limited_points_total"] == 4
+    assert row_e["usable_points_mean"] == row_e["total_points"] - 2
+    assert row_e["median_repeat_std_a"] is not None and row_e["median_repeat_std_a"] < 0.05
+
+    # Scenario F: 4-terminal MOSFET (legacy_v1). Only Source (slot 2) reports OTHER (004);
+    # Drain/Gate/Bulk report 000 with Drain outliers -> unattributed, still excluded.
+    def _mosfet_isolated_bias_other(step_idx: int, slot: int, value: float, flags: StatusFlag):
+        if step_idx in (0, 1):
+            if slot == 2:  # Source
+                return value, StatusFlag.OTHER_COMPLIANCE
+            if slot == 1:  # Drain
+                return (0.999 if step_idx == 0 else -0.999), StatusFlag.NONE
+            return value, StatusFlag.NONE
+        return value, StatusFlag.NONE
+
+    row_f = _run_scenario("scen_f", "legacy_v1", _mosfet_isolated_bias_other)
+    assert row_f["target_compliance_limited_points_total"] == 0
+    assert row_f["bias_compliance_limited_points_total"] == 0
+    assert row_f["unattributed_compliance_limited_points_total"] == 4
+    assert row_f["compliance_limited_points_total"] == 4
+    assert row_f["usable_points_mean"] == row_f["total_points"] - 2
+    assert row_f["max_hysteresis_delta_a"] is not None and row_f["max_hysteresis_delta_a"] < 0.05
+    assert row_f["median_repeat_std_a"] is not None and row_f["median_repeat_std_a"] < 0.05
+
+
+def test_rereview_benchmark_compliance_abort_overwrites_stale_reports(tmp_path: Path) -> None:
+    out = tmp_path / "reused_bench"
+    ok_rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out,
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=2,
+        expected_ohms=1000.0,
+        timing_scale=0.002,
+    )
+    assert ok_rep["status"] == "completed"
+    assert ok_rep["abort"] is None
+    rep1_dir = out / "raw_runs" / "resistor_1k_fast_rep01"
+    rep1_existing = {p.name for p in rep1_dir.iterdir()}
+
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        run_speed_benchmark(
+            "sim://e5270b",
+            family=InstrumentFamily.E5270B,
+            out_dir=out,
+            workloads=("resistor_1k",),
+            presets=("fast",),
+            repeats=2,
+            expected_ohms=1.0,
+            timing_scale=0.002,
+        )
+    assert exc_info.value.auto_aborted_by_instrument is True
+    assert {p.name for p in rep1_dir.iterdir()} == rep1_existing
+
+    json_payload = json.loads((out / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert json_payload["status"] == "aborted"
+    assert json_payload["results"] == []
+    abort = json_payload["abort"]
+    assert abort is not None
+    assert abort["workload"] == "resistor_1k"
+    assert abort["profile"] == "fast"
+    assert abort["repeat_index"] == 0
+    assert abort["auto_aborted_by_instrument"] is True
+    aborted_rel = abort["run_dir"]
+    assert aborted_rel
+    aborted_dir = out / aborted_rel
+    assert aborted_dir.is_dir()
+    aborted_status = json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))
+    assert aborted_status["state"] == "ABORTED"
+
+    with (out / "benchmark_summary.csv").open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["status"] == "aborted"
+    assert csv_rows[0]["aborted_run_dir"] == aborted_rel
+    assert csv_rows[0]["workload"] == "resistor_1k"
+    assert csv_rows[0]["profile"] == "fast"

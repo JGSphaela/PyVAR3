@@ -316,6 +316,7 @@ class Model335Backend:
         self._io_lock = threading.RLock()
         self._verified_cache_lock = threading.Lock()
         self._inventory: Model335Inventory | None = None
+        self._inventory_session_gen: int | None = None
         self._sequence_id = 0
         # HTRST? clears the hardware indicator on read, so latch any observed fault immediately.
         self._latched_heater_status: dict[int, mc.HeaterStatus] = {
@@ -332,6 +333,7 @@ class Model335Backend:
         with self._verified_cache_lock:
             self._verified_heater_loops.clear()
             self._verified_heater_session_gen = None
+            self._inventory_session_gen = None
             if clear_inventory:
                 self._inventory = None
                 self._verified_bounds = None
@@ -345,11 +347,15 @@ class Model335Backend:
                 self._verified_heater_loops.clear()
                 self._verified_heater_session_gen = sess_gen
 
+    def _acquire_io_lock_bounded(self, timeout_s: float) -> bool:
+        return self._io_lock.acquire(timeout=timeout_s)
+
     def _on_session_before_close(self, _expected_generation: int | None) -> list[str]:
         self._clear_verified_heater_cache(clear_inventory=False)
         return []
 
     def _on_session_after_open(self) -> None:
+        self._next_serial_tx_monotonic = 0.0
         self._clear_verified_heater_cache(clear_inventory=True)
 
     def _assert_run_lease_owner(self, op_name: str) -> None:
@@ -486,14 +492,35 @@ class Model335Backend:
                 "CRLF termination, and 50 ms post-transaction pacing."
             )
         with self._io_lock:
-            self._next_serial_tx_monotonic = 0.0
-            self._clear_verified_heater_cache(clear_inventory=True)
             self.session.open()
+            self._next_serial_tx_monotonic = 0.0
             if is_asrl:
                 self._is_serial_transport = True
 
-    def close(self) -> list[str]:
+    def close(self, *, lock_timeout_s: float | None = None) -> list[str]:
         self._assert_run_lease_owner("close")
+        if lock_timeout_s is not None:
+            if (
+                isinstance(lock_timeout_s, bool)
+                or not isinstance(lock_timeout_s, (int, float))
+                or not math.isfinite(float(lock_timeout_s))
+                or float(lock_timeout_s) <= 0.0
+            ):
+                raise ValueError(
+                    f"lock_timeout_s must be finite > 0, got {lock_timeout_s!r}"
+                )
+            eff_to = float(lock_timeout_s)
+            if not self._acquire_io_lock_bounded(eff_to):
+                return [
+                    f"Timed out after {eff_to:.2f}s waiting for Model 335 I/O lock during "
+                    "close; session close skipped while in-flight I/O is blocked"
+                ]
+            try:
+                self._next_serial_tx_monotonic = 0.0
+                self._clear_verified_heater_cache(clear_inventory=False)
+                return self.session.close()
+            finally:
+                self._io_lock.release()
         with self._io_lock:
             self._next_serial_tx_monotonic = 0.0
             self._clear_verified_heater_cache(clear_inventory=False)
@@ -584,6 +611,11 @@ class Model335Backend:
         """
         self._assert_run_lease_owner("discover_inventory")
         with self._io_lock:
+            if not self.session.is_open:
+                raise DeviceNotConnectedError(
+                    f"Model 335 session for {self.resource!r} is not open"
+                )
+            observed_gen = self.session.session_generation
             raw_idn = self._query(mc.cmd_idn())
             manufacturer, model, serial, firmware = mc.parse_idn(raw_idn)
             if "335" not in model.upper():
@@ -617,6 +649,12 @@ class Model335Backend:
             loops: dict[int, LoopConfiguration] = {}
             for lp in (1, 2):
                 mode, ctrl_in, powerup = mc.parse_outmode(self._query(mc.cmd_query_outmode(lp)))
+                if mode in (
+                    mc.OutputControlMode.MONITOR_OUT,
+                    mc.OutputControlMode.WARMUP_SUPPLY,
+                ):
+                    with self._verified_cache_lock:
+                        self._verified_heater_loops.discard(lp)
                 setp = mc.parse_float_reading(
                     self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
                 )
@@ -625,13 +663,7 @@ class Model335Backend:
                 htr_type, _h_res, _h_max_c, _h_user_c, _h_disp = mc.parse_heater_setup(
                     self._query(mc.cmd_query_heater_setup(lp))
                 )
-                if (
-                    mode in (
-                        mc.OutputControlMode.MONITOR_OUT,
-                        mc.OutputControlMode.WARMUP_SUPPLY,
-                    )
-                    or htr_type != mc.HeaterOutputType.CURRENT
-                ):
+                if htr_type != mc.HeaterOutputType.CURRENT:
                     with self._verified_cache_lock:
                         self._verified_heater_loops.discard(lp)
                 eff_st: mc.HeaterStatus | None
@@ -665,7 +697,14 @@ class Model335Backend:
                 inputs=inputs,
                 loops=loops,
             )
-            self._inventory = inv
+            if not self.session.is_open or self.session.session_generation != observed_gen:
+                raise DeviceNotConnectedError(
+                    f"Model 335 session for {self.resource!r} closed or changed generation "
+                    "during discover_inventory"
+                )
+            with self._verified_cache_lock:
+                self._inventory = inv
+                self._inventory_session_gen = observed_gen
             return inv
 
     def validate_control_mapping(
@@ -685,7 +724,22 @@ class Model335Backend:
         self._assert_run_lease_owner("validate_control_mapping")
         lp = mc.require_loop(loop)
         ch = mc.normalize_channel(expected_channel)
-        inv = self._inventory or self.discover_inventory(query_heater_status=True)
+        with self._io_lock:
+            if not self.session.is_open:
+                raise DeviceNotConnectedError(
+                    f"Model 335 session for {self.resource!r} is not open"
+                )
+            cur_gen = self.session.session_generation
+            with self._verified_cache_lock:
+                cached_inv = self._inventory
+                cached_gen = self._inventory_session_gen
+            if cached_inv is not None and cached_gen == cur_gen:
+                inv = cached_inv
+                observed_gen = cached_gen
+            else:
+                inv = self.discover_inventory(query_heater_status=True)
+                with self._verified_cache_lock:
+                    observed_gen = self._inventory_session_gen
         loop_cfg = inv.loops[lp]
         in_cfg = inv.inputs[ch]
 
@@ -771,15 +825,24 @@ class Model335Backend:
             _validate_target(sp, "Setpoint")
         if safe_standby_setpoint_k is not None:
             _validate_target(safe_standby_setpoint_k, "safe_standby_setpoint_k")
-        if check_channel_mapping:
-            self._verified_bounds = (float(min_temp_k), float(max_temp_k))
-            self._verified_control_channel[lp] = ch
-        if require_heater_output:
-            with self._io_lock:
-                self._sync_verified_heater_session_locked()
+        with self._io_lock:
+            cur_open = self.session.is_open
+            cur_gen = self.session.session_generation if cur_open else None
+            if not cur_open or observed_gen is None or cur_gen != observed_gen:
+                raise DeviceNotConnectedError(
+                    f"Model 335 session for {self.resource!r} closed or changed generation "
+                    f"during validate_control_mapping "
+                    f"(inspected={observed_gen}, current={cur_gen})"
+                )
+            if check_channel_mapping:
+                self._verified_bounds = (float(min_temp_k), float(max_temp_k))
+                self._verified_control_channel[lp] = ch
+            if require_heater_output:
                 with self._verified_cache_lock:
-                    if self.session.is_open:
-                        self._verified_heater_loops.add(lp)
+                    if self._verified_heater_session_gen != observed_gen:
+                        self._verified_heater_loops.clear()
+                        self._verified_heater_session_gen = observed_gen
+                    self._verified_heater_loops.add(lp)
 
     def _control_channel_for_loop(self, loop: int) -> str | None:
         if self._inventory is None:
@@ -823,7 +886,8 @@ class Model335Backend:
                 mc.OutputControlMode.MONITOR_OUT,
                 mc.OutputControlMode.WARMUP_SUPPLY,
             ):
-                self._verified_heater_loops.discard(lp)
+                with self._verified_cache_lock:
+                    self._verified_heater_loops.discard(lp)
             return (
                 None,
                 "rejected_output_mode",
@@ -842,7 +906,8 @@ class Model335Backend:
             self._query(mc.cmd_query_heater_setup(lp))
         )
         if htr_type != mc.HeaterOutputType.CURRENT:
-            self._verified_heater_loops.discard(lp)
+            with self._verified_cache_lock:
+                self._verified_heater_loops.discard(lp)
             return (
                 None,
                 "rejected_output_type",
@@ -1098,10 +1163,23 @@ class Model335Backend:
         *,
         safe_standby_setpoint_k: float | None = None,
         expected_channel: str | None = None,
+        lock_timeout_s: float | None = None,
     ) -> ThermalShutdownReport:
         """Apply explicit thermal abort policy independently of SMU electrical shutdown."""
         self._assert_run_lease_owner("apply_abort_policy")
         lp = mc.require_loop(loop)
+        if lock_timeout_s is not None and (
+            isinstance(lock_timeout_s, bool)
+            or not isinstance(lock_timeout_s, (int, float))
+            or not math.isfinite(float(lock_timeout_s))
+            or float(lock_timeout_s) <= 0.0
+        ):
+            raise ValueError(f"lock_timeout_s must be finite > 0, got {lock_timeout_s!r}")
+        eff_lock_timeout_s = (
+            max(0.05, float(self.timeouts.command_s))
+            if lock_timeout_s is None
+            else float(lock_timeout_s)
+        )
         errors: list[str] = []
         final_sp: float | None = None
         final_rng: int | None = None
@@ -1109,13 +1187,22 @@ class Model335Backend:
             if policy == "hold_current":
                 action = "left_cryostat_state_unchanged"
                 if self.session.is_open:
-                    try:
-                        final_sp = mc.parse_float_reading(
-                            self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
+                    if not self._acquire_io_lock_bounded(eff_lock_timeout_s):
+                        errors.append(
+                            f"Timed out after {eff_lock_timeout_s:.2f}s waiting for Model 335 "
+                            "I/O lock (in-flight poll/command still holding bus); hold_current "
+                            "readback unconfirmed"
                         )
-                        final_rng = mc.parse_heater_range(self._query(mc.cmd_query_range(lp)))
-                    except Exception as exc:
-                        errors.append(f"Readback during hold_current failed: {exc}")
+                    else:
+                        try:
+                            final_sp = mc.parse_float_reading(
+                                self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
+                            )
+                            final_rng = mc.parse_heater_range(self._query(mc.cmd_query_range(lp)))
+                        except Exception as exc:
+                            errors.append(f"Readback during hold_current failed: {exc}")
+                        finally:
+                            self._io_lock.release()
                 return ThermalShutdownReport(
                     policy=policy,
                     action_taken=action,
@@ -1145,7 +1232,18 @@ class Model335Backend:
                         ),
                     )
                 target_k = float(safe_standby_setpoint_k)
-                with self._io_lock:
+                if not self._acquire_io_lock_bounded(eff_lock_timeout_s):
+                    return ThermalShutdownReport(
+                        policy=policy,
+                        action_taken="failed",
+                        confirmed=False,
+                        errors=(
+                            f"Timed out after {eff_lock_timeout_s:.2f}s waiting for Model 335 "
+                            "I/O lock (in-flight poll/command still holding bus); standby "
+                            "setpoint restore unconfirmed",
+                        ),
+                    )
+                try:
                     _live_ch, reject_action, reject_err = (
                         self._revalidate_live_control_config_locked(
                             lp,
@@ -1168,6 +1266,8 @@ class Model335Backend:
                     final_sp = mc.parse_float_reading(
                         self._query(mc.cmd_query_setpoint(lp)), label=f"SETP? {lp}"
                     )
+                finally:
+                    self._io_lock.release()
                 sp_ok = math.isclose(final_sp, target_k, rel_tol=1e-4, abs_tol=1e-3)
                 if not sp_ok:
                     errors.append(
@@ -1184,7 +1284,18 @@ class Model335Backend:
             if policy == "disable_heater":
                 outmode_ok = False
                 htrset_ok = False
-                with self._io_lock:
+                if not self._acquire_io_lock_bounded(eff_lock_timeout_s):
+                    return ThermalShutdownReport(
+                        policy=policy,
+                        action_taken="failed",
+                        confirmed=False,
+                        errors=(
+                            f"Timed out after {eff_lock_timeout_s:.2f}s waiting for Model 335 "
+                            "I/O lock (in-flight poll/command still holding bus); heater state "
+                            "unconfirmed",
+                        ),
+                    )
+                try:
                     self._sync_verified_heater_session_locked()
                     try:
                         mode, _ctrl_in, _pu = mc.parse_outmode(
@@ -1284,6 +1395,8 @@ class Model335Backend:
                             )
                     except Exception as htr_exc:
                         errors.append(f"Failed verifying HTR? {lp}: {htr_exc}")
+                finally:
+                    self._io_lock.release()
 
                 confirmed = bool(validation_ok and range_ok and htr_ok and len(errors) == 0)
                 return ThermalShutdownReport(

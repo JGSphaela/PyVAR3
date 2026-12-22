@@ -664,8 +664,8 @@ class AcquisitionSettings:
     hsadc_n: int | None = None
     hradc_mode: int | None = None
     hradc_n: int | None = None
-    _legacy_adc_mode_explicit: bool = field(default=False, repr=False, compare=False)
-    _legacy_adc_n_explicit: bool = field(default=False, repr=False, compare=False)
+    _legacy_adc_mode_explicit: bool = field(default=False, repr=False, compare=True)
+    _legacy_adc_n_explicit: bool = field(default=False, repr=False, compare=True)
     _auto_zero_override: Any = field(default=_UNSET, repr=False, compare=False)
     _auto_zero_resolved: bool = field(default=False, init=False, repr=False, compare=True)
 

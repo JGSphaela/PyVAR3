@@ -2113,11 +2113,19 @@ class SweepEngine:
                                 expected_channel=th_cfg.control_channel,
                             )
                         elif active_thermal_backend.session.is_open:
+                            direct_kwargs: dict[str, Any] = {
+                                "safe_standby_setpoint_k": th_cfg.safe_standby_setpoint_k,
+                                "expected_channel": th_cfg.control_channel,
+                            }
+                            if thermal_monitor is not None and thermal_monitor.is_running:
+                                direct_kwargs["lock_timeout_s"] = min(
+                                    max(0.05, float(active_thermal_backend.timeouts.command_s)),
+                                    1.0,
+                                )
                             rep = active_thermal_backend.apply_abort_policy(
                                 th_cfg.abort_thermal_policy,
                                 th_cfg.control_loop,
-                                safe_standby_setpoint_k=th_cfg.safe_standby_setpoint_k,
-                                expected_channel=th_cfg.control_channel,
+                                **direct_kwargs,
                             )
                         else:
                             rep = ThermalShutdownReport(
@@ -2215,7 +2223,10 @@ class SweepEngine:
 
                 if stop_monitor and thermal_monitor is not None:
                     try:
-                        thermal_monitor.stop()
+                        if thermal_monitor.is_stopping and thermal_monitor.is_running:
+                            thermal_monitor.stop(timeout_s=0.05)
+                        else:
+                            thermal_monitor.stop()
                     except Exception:
                         pass
                     if not thermal_monitor.is_running:
@@ -4532,12 +4543,23 @@ class SweepEngine:
                 pass
             if thermal_monitor is not None:
                 try:
-                    thermal_monitor.stop()
+                    if thermal_monitor.is_stopping and thermal_monitor.is_running:
+                        thermal_monitor.stop(timeout_s=0.05)
+                    else:
+                        thermal_monitor.stop()
                 except Exception:
                     pass
             if thermal_connected_here and active_thermal_backend is not None:
                 try:
-                    active_thermal_backend.close()
+                    if thermal_monitor is not None and thermal_monitor.is_running:
+                        active_thermal_backend.close(
+                            lock_timeout_s=min(
+                                max(0.05, float(active_thermal_backend.timeouts.command_s)),
+                                0.5,
+                            )
+                        )
+                    else:
+                        active_thermal_backend.close()
                 except Exception:
                     pass
             emergency_sd_err: Exception | None = None

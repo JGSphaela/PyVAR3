@@ -8,6 +8,7 @@ import time
 import pytest
 
 from pyvar3.exceptions import (
+    DeviceNotConnectedError,
     ProtocolError,
     ResourceBusyError,
     ThermalConfigurationError,
@@ -1325,3 +1326,171 @@ def test_rereview_disable_heater_rejects_negative_htr_readback(
         else:
             assert rep.action_taken == "attempted_disable_heater_range_0_unconfirmed"
             assert any("-5.000%" in e for e in rep.errors)
+
+
+def test_rereview_partial_rediscovery_invalidates_verified_heater_on_timeout() -> None:
+    # Case 1: OUTMODE? returns MONITOR_OUT, then SETP? times out before scan finishes.
+    emu1 = Model335Emulator(initial_temp_k=300.0)
+    emu1.loops[1].heater_range = 2
+    tr1 = MockVisaTransport(emu1)
+    orig_q1 = tr1.query
+    st1 = {"timeout_setp": False, "fail_val": False}
+
+    def _q1(cmd: str) -> str:
+        c = cmd.strip()
+        if st1["timeout_setp"] and c == "SETP? 1":
+            raise TimeoutError("simulated timeout on SETP? 1")
+        if st1["fail_val"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated abort validation failure on {c}")
+        return orig_q1(cmd)
+
+    tr1.query = _q1  # type: ignore[method-assign]
+    b1 = Model335Backend("sim://m335-partial-mode", transport_factory=lambda _r, _t: tr1)
+    with b1:
+        b1.discover_inventory(query_heater_status=True)
+        b1.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in b1._verified_heater_loops
+        emu1.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+        st1["timeout_setp"] = True
+        with pytest.raises(TimeoutError, match="SETP\\? 1"):
+            b1.discover_inventory(query_heater_status=False)
+        assert 1 not in b1._verified_heater_loops
+        st1["timeout_setp"] = False
+        st1["fail_val"] = True
+        rep1 = b1.apply_abort_policy("disable_heater", 1)
+        assert rep1.action_taken == "failed"
+        assert rep1.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in tr1.history if op == "WRITE")
+
+    # Case 2: HTRSET? 1 returns VOLTAGE, then loop 2 OUTMODE? 2 times out before scan finishes.
+    emu2 = Model335Emulator(initial_temp_k=300.0)
+    emu2.loops[1].heater_range = 2
+    tr2 = MockVisaTransport(emu2)
+    orig_q2 = tr2.query
+    st2 = {"voltage_and_timeout_lp2": False, "fail_val": False}
+
+    def _q2(cmd: str) -> str:
+        c = cmd.strip()
+        if st2["voltage_and_timeout_lp2"] and c == "HTRSET? 1":
+            return "1,1,1,0.0,1"
+        if st2["voltage_and_timeout_lp2"] and c == "OUTMODE? 2":
+            raise TimeoutError("simulated timeout on OUTMODE? 2")
+        if st2["fail_val"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated abort validation failure on {c}")
+        return orig_q2(cmd)
+
+    tr2.query = _q2  # type: ignore[method-assign]
+    b2 = Model335Backend("sim://m335-partial-type", transport_factory=lambda _r, _t: tr2)
+    with b2:
+        b2.discover_inventory(query_heater_status=True)
+        b2.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in b2._verified_heater_loops
+        st2["voltage_and_timeout_lp2"] = True
+        with pytest.raises(TimeoutError, match="OUTMODE\\? 2"):
+            b2.discover_inventory(query_heater_status=False)
+        assert 1 not in b2._verified_heater_loops
+        st2["voltage_and_timeout_lp2"] = False
+        st2["fail_val"] = True
+        rep2 = b2.apply_abort_policy("disable_heater", 1)
+        assert rep2.action_taken == "failed"
+        assert rep2.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in tr2.history if op == "WRITE")
+
+
+def test_rereview_validate_control_mapping_rejects_session_change_before_commit() -> None:
+    transports: list[MockVisaTransport] = []
+    fail_reads = {"on": False}
+
+    def _factory(_res: str, _to) -> MockVisaTransport:
+        emu = Model335Emulator(initial_temp_k=300.0)
+        emu.loops[1].heater_range = 2
+        tr = MockVisaTransport(emu)
+        orig_q = tr.query
+
+        def _q(cmd: str) -> str:
+            c = cmd.strip()
+            if fail_reads["on"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+                raise TimeoutError(f"simulated failure for {c}")
+            return orig_q(cmd)
+
+        tr.query = _q  # type: ignore[method-assign]
+        transports.append(tr)
+        return tr
+
+    backend = Model335Backend("sim://m335-val-gen-race", transport_factory=_factory)
+    orig_qhs = backend.query_heater_status
+    switched = {"done": False}
+
+    def _qhs_switch(loop: int) -> mc.HeaterStatus:
+        st = orig_qhs(loop)
+        if not switched["done"]:
+            switched["done"] = True
+            backend.session.close()
+            backend.session.open()
+        return st
+
+    backend.connect()
+    try:
+        # Leave loop_cfg.heater_status=None so validate_control_mapping calls query_heater_status.
+        backend.discover_inventory(query_heater_status=False)
+        backend.query_heater_status = _qhs_switch  # type: ignore[method-assign]
+        with pytest.raises(DeviceNotConnectedError, match="changed generation"):
+            backend.validate_control_mapping(
+                1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+            )
+        assert switched["done"] is True
+        assert len(transports) == 2
+        assert 1 not in backend._verified_heater_loops
+        fail_reads["on"] = True
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.action_taken == "failed"
+        assert rep.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in transports[1].history if op == "WRITE")
+    finally:
+        backend.query_heater_status = orig_qhs  # type: ignore[method-assign]
+        fail_reads["on"] = False
+        backend.close()
+
+
+def test_rereview_redundant_connect_preserves_verified_heater_cache() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 2
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    fail_reads = {"on": False}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if fail_reads["on"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated failure for {c}")
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-redundant-connect", transport_factory=lambda _r, _t: tr)
+    backend.connect()
+    try:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in backend._verified_heater_loops
+        assert backend.inventory is not None
+
+        with pytest.raises(ResourceBusyError):
+            backend.connect()
+
+        assert 1 in backend._verified_heater_loops
+        assert backend.inventory is not None
+
+        fail_reads["on"] = True
+        rep = backend.apply_abort_policy("disable_heater", 1)
+        assert rep.action_taken == "attempted_disable_heater_range_0_unconfirmed"
+        assert rep.confirmed is False
+        assert any(c.strip() == "RANGE 1,0" for op, c in tr.history if op == "WRITE")
+    finally:
+        fail_reads["on"] = False
+        backend.close()

@@ -1494,3 +1494,245 @@ def test_rereview_redundant_connect_preserves_verified_heater_cache() -> None:
     finally:
         fail_reads["on"] = False
         backend.close()
+
+
+def test_rereview_positive_heater_range_revalidates_closed_loop_and_keeps_off_available() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.loops[1].heater_range = 0
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    overrides: dict[str, str] = {}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if c in overrides:
+            return overrides[c]
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-pos-range-guard", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        # OPEN_LOOP rejected before RANGE 1,2.
+        emu.set_outmode(1, mc.OutputControlMode.OPEN_LOOP, mc.ControlInputChannel.A)
+        with pytest.raises(ThermalConfigurationError, match="OPEN_LOOP"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+
+        # ZONE rejected before RANGE 1,2.
+        emu.set_outmode(1, mc.OutputControlMode.ZONE, mc.ControlInputChannel.A)
+        with pytest.raises(ThermalConfigurationError, match="ZONE"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+
+        # MONITOR_OUT rejected before RANGE 1,2.
+        emu.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+        with pytest.raises(ThermalConfigurationError, match="MONITOR_OUT"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+
+        # Restore CLOSED_LOOP_PID, then reject VOLTAGE, wrong channel, non-KELVIN, mismatch,
+        # TLIMIT, and active alarm.
+        emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.A)
+        overrides["HTRSET? 1"] = "1,1,1,0.0,1"
+        with pytest.raises(ThermalConfigurationError, match="VOLTAGE"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        overrides.clear()
+
+        with pytest.raises(ThermalConfigurationError, match="control input changed"):
+            backend.set_heater_range(1, 2, expected_channel="B", expected_setpoint_k=300.0)
+
+        overrides["INTYPE? A"] = "1,1,0,0,2"
+        with pytest.raises(ThermalConfigurationError, match="KELVIN"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        overrides.clear()
+
+        with pytest.raises(ThermalConfigurationError, match="does not match expected"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=310.0)
+
+        overrides["TLIMIT? A"] = "290.0"
+        with pytest.raises(ThermalConfigurationError, match="TLIMIT"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        overrides.clear()
+
+        overrides["ALARMST? A"] = "1,0"
+        with pytest.raises(ThermalFaultError, match="active temperature alarm"):
+            backend.set_heater_range(1, 2, expected_channel="A", expected_setpoint_k=300.0)
+        overrides.clear()
+
+        assert not any(c.strip() == "RANGE 1,2" for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].heater_range == 0
+
+        # Heater-off path (RANGE 0) remains available even in OPEN_LOOP.
+        emu.set_outmode(1, mc.OutputControlMode.OPEN_LOOP, mc.ControlInputChannel.A)
+        emu.loops[1].heater_range = 2
+        backend.set_heater_range(1, 0)
+        assert emu.loops[1].heater_range == 0
+
+
+def test_rereview_partial_rediscovery_invalidates_stale_inventory_and_late_validation() -> None:
+    # Subcase 1: exact reviewer sequence:
+    # preflight CURRENT -> partial rediscovery sees MONITOR_OUT then SETP? times out ->
+    # validate_control_mapping() again (must NOT reuse stale CLOSED_LOOP_PID inventory) ->
+    # both abort checks time out -> NO RANGE 1,0 write.
+    emu1 = Model335Emulator(initial_temp_k=300.0)
+    emu1.loops[1].heater_range = 2
+    tr1 = MockVisaTransport(emu1)
+    orig_q1 = tr1.query
+    st1 = {"timeout_setp": False, "fail_val": False}
+
+    def _q1(cmd: str) -> str:
+        c = cmd.strip()
+        if st1["timeout_setp"] and c == "SETP? 1":
+            raise TimeoutError("simulated timeout on SETP? 1")
+        if st1["fail_val"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated readback failure on {c}")
+        return orig_q1(cmd)
+
+    tr1.query = _q1  # type: ignore[method-assign]
+    b1 = Model335Backend("sim://m335-stale-inv-seq", transport_factory=lambda _r, _t: tr1)
+    with b1:
+        b1.discover_inventory(query_heater_status=True)
+        b1.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert 1 in b1._verified_heater_loops
+        emu1.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+        st1["timeout_setp"] = True
+        with pytest.raises(TimeoutError, match="SETP\\? 1"):
+            b1.discover_inventory(query_heater_status=False)
+        assert 1 not in b1._verified_heater_loops
+        assert b1._inventory_session_gen is None
+
+        # Even if OUTMODE?/HTRSET? now fail during the second validate_control_mapping,
+        # stale CLOSED_LOOP_PID inventory is NOT reused.
+        st1["timeout_setp"] = False
+        st1["fail_val"] = True
+        with pytest.raises(TimeoutError, match="OUTMODE\\? 1"):
+            b1.validate_control_mapping(
+                1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+            )
+        assert 1 not in b1._verified_heater_loops
+
+        rep1 = b1.apply_abort_policy("disable_heater", 1)
+        assert rep1.action_taken == "failed"
+        assert rep1.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in tr1.history if op == "WRITE")
+
+    # Subcase 2: late-completing validate_control_mapping refuses to commit after epoch bump.
+    emu2 = Model335Emulator(initial_temp_k=300.0)
+    emu2.loops[1].heater_range = 2
+    tr2 = MockVisaTransport(emu2)
+    orig_q2 = tr2.query
+    st2 = {"timeout_setp": False, "fail_val": False}
+
+    def _q2(cmd: str) -> str:
+        c = cmd.strip()
+        if st2["timeout_setp"] and c == "SETP? 1":
+            raise TimeoutError("simulated timeout on SETP? 1")
+        if st2["fail_val"] and c in ("OUTMODE? 1", "HTRSET? 1"):
+            raise TimeoutError(f"simulated readback failure on {c}")
+        return orig_q2(cmd)
+
+    tr2.query = _q2  # type: ignore[method-assign]
+    b2 = Model335Backend("sim://m335-late-val-epoch", transport_factory=lambda _r, _t: tr2)
+    orig_qhs = b2.query_heater_status
+    injected = {"done": False}
+
+    def _qhs_inject(loop: int) -> mc.HeaterStatus:
+        res = orig_qhs(loop)
+        if not injected["done"]:
+            injected["done"] = True
+            emu2.set_outmode(1, mc.OutputControlMode.MONITOR_OUT, mc.ControlInputChannel.A)
+            st2["timeout_setp"] = True
+            with pytest.raises(TimeoutError, match="SETP\\? 1"):
+                b2.discover_inventory(query_heater_status=False)
+            st2["timeout_setp"] = False
+        return res
+
+    with b2:
+        b2.discover_inventory(query_heater_status=False)
+        b2.query_heater_status = _qhs_inject  # type: ignore[method-assign]
+        with pytest.raises(ThermalFaultError, match="invalidated during validate_control_mapping"):
+            b2.validate_control_mapping(
+                1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+            )
+        assert injected["done"] is True
+        assert 1 not in b2._verified_heater_loops
+        st2["fail_val"] = True
+        rep2 = b2.apply_abort_policy("disable_heater", 1)
+        assert rep2.action_taken == "failed"
+        assert rep2.confirmed is False
+        assert not any(c.startswith("RANGE ") for op, c in tr2.history if op == "WRITE")
+
+
+def test_rereview_set_setpoint_pins_validation_write_and_readback_to_session() -> None:
+    # Subcase 1: swap Kelvin session -> Celsius session right after TLIMIT? A.
+    transports1: list[MockVisaTransport] = []
+    swapped1 = {"done": False}
+
+    def _factory1(_r, _t) -> MockVisaTransport:
+        emu = Model335Emulator(initial_temp_k=300.0)
+        tr = MockVisaTransport(emu)
+        idx = len(transports1)
+        transports1.append(tr)
+        orig_q = tr.query
+
+        def _q(cmd: str) -> str:
+            c = cmd.strip()
+            if idx == 1 and c == "INTYPE? A":
+                return "1,1,0,0,2"  # Celsius on replacement session
+            if idx == 1 and c == "TLIMIT? A":
+                return "400.0"
+            resp = orig_q(cmd)
+            if idx == 0 and c == "TLIMIT? A" and not swapped1["done"]:
+                swapped1["done"] = True
+                backend1.session.close()
+                backend1.session.open()
+            return resp
+
+        tr.query = _q  # type: ignore[method-assign]
+        return tr
+
+    backend1 = Model335Backend("sim://m335-pin-setp-1", transport_factory=_factory1)
+    backend1.connect()
+    try:
+        with pytest.raises(DeviceNotConnectedError):
+            backend1.set_setpoint(1, 5.0, expected_channel="A")
+        assert swapped1["done"] is True
+        assert len(transports1) == 2
+        assert not any(c.startswith("SETP ") for op, c in transports1[1].history if op == "WRITE")
+    finally:
+        backend1.close()
+
+    # Subcase 2: swap session between SETP write and SETP? readback.
+    transports2: list[MockVisaTransport] = []
+    swapped2 = {"done": False}
+
+    def _factory2(_r, _t) -> MockVisaTransport:
+        emu = Model335Emulator(initial_temp_k=300.0)
+        tr = MockVisaTransport(emu)
+        idx = len(transports2)
+        transports2.append(tr)
+        orig_w = tr.write
+
+        def _w(cmd: str) -> None:
+            orig_w(cmd)
+            if idx == 0 and cmd.strip().startswith("SETP 1,305") and not swapped2["done"]:
+                swapped2["done"] = True
+                backend2.session.close()
+                backend2.session.open()
+
+        tr.write = _w  # type: ignore[method-assign]
+        return tr
+
+    backend2 = Model335Backend("sim://m335-pin-setp-2", transport_factory=_factory2)
+    backend2.connect()
+    try:
+        with pytest.raises(DeviceNotConnectedError):
+            backend2.set_setpoint(1, 305.0, expected_channel="A")
+        assert swapped2["done"] is True
+        assert len(transports2) == 2
+        assert transports2[1].history == []
+    finally:
+        backend2.close()

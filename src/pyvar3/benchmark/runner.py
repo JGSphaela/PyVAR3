@@ -14,7 +14,9 @@ import math
 import platform
 import sys
 import time
+import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from pyvar3.instruments.capabilities import ADCType, InstrumentFamily, SweepMode
 from pyvar3.instruments.e5270b import E5270BBackend
 from pyvar3.instruments.flex_parser import StatusFlag, decode_status_code
 from pyvar3.instruments.resource_id import is_sim_resource
+from pyvar3.instruments.safety import attach_exception_note
 from pyvar3.sim.dut_models import DUTModel, MosfetDUT, OpenCircuitDUT, ResistorDUT
 from pyvar3.sim.flex_emulator import FlexInstrumentEmulator
 from pyvar3.sim.transport import MockVisaTransport
@@ -76,9 +79,12 @@ _INVALID_STATUS_MASK = (
 )
 _COMP_STATUS_MASK = StatusFlag.THIS_COMPLIANCE | StatusFlag.OTHER_COMPLIANCE
 _BENCHMARK_CSV_FIELDNAMES: tuple[str, ...] = (
+    "invocation_id",
     "workload",
     "fixture",
     "profile",
+    "expected_ohms",
+    "noise_seed",
     "simultaneous_eligible",
     "total_points",
     "usable_points_mean",
@@ -90,6 +96,9 @@ _BENCHMARK_CSV_FIELDNAMES: tuple[str, ...] = (
     "target_compliance_limited_points_total",
     "bias_compliance_limited_points_total",
     "unattributed_compliance_limited_points_total",
+    "raw_evidence_valid",
+    "invalid_evidence_repeats",
+    "integrity_errors",
     "total_wall_s",
     "engine_wall_s",
     "end_to_end_wall_s",
@@ -600,11 +609,13 @@ def run_speed_benchmark(
     out_root = Path(out_dir)
     raw_runs_root = out_root / "raw_runs"
     raw_runs_root.mkdir(parents=True, exist_ok=True)
+    invocation_id = uuid.uuid4().hex
     json_path = out_root / "benchmark_report.json"
     csv_path = out_root / "benchmark_summary.csv"
     rows: list[dict[str, Any]] = []
     csv_rows: list[dict[str, Any]] = []
     env_meta = {
+        "invocation_id": invocation_id,
         "pyvar3_version": pyvar3.__version__,
         "python_version": sys.version,
         "platform": platform.platform(),
@@ -619,6 +630,8 @@ def run_speed_benchmark(
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "timing_scale": timing_scale if is_sim else 1.0,
         "repeats": repeats,
+        "expected_ohms": float(expected_ohms),
+        "noise_seed": int(noise_seed) if is_sim else None,
     }
 
     for workload in eff_workloads:
@@ -685,6 +698,8 @@ def run_speed_benchmark(
             target_comp_total = 0
             bias_comp_total = 0
             unattributed_comp_total = 0
+            invalid_evidence_repeats = 0
+            series_integrity_errors: list[str] = []
             observed_measured_bias_channels: list[str] = list(plan_measured_bias)
             sim_eligible: bool | None = None
             total_points = 0
@@ -721,10 +736,23 @@ def run_speed_benchmark(
                         else B1500Backend(resource)
                     )
 
+                rep_meta = dict(plan.metadata)
+                rep_meta["invocation_id"] = invocation_id
+                rep_meta["is_simulated"] = is_sim
+                rep_meta["repeat_index"] = rep
+                if workload == "resistor_1k":
+                    rep_meta["expected_ohms"] = float(expected_ohms)
+                    if is_sim:
+                        rep_meta["sim_expected_ohms"] = float(expected_ohms)
+                rep_noise_seed = int(noise_seed + rep) if is_sim else None
+                if rep_noise_seed is not None:
+                    rep_meta["sim_noise_seed"] = rep_noise_seed
+                rep_plan = replace(plan, metadata=rep_meta)
+
                 rep_root = raw_runs_root / f"{workload}_{profile}_rep{rep:02d}"
                 inv_t0 = time.monotonic()
                 try:
-                    res = SweepEngine(backend).run(plan, rep_root)
+                    res = SweepEngine(backend).run(rep_plan, rep_root)
                 except BaseException as run_exc:
                     exc_run_dir = getattr(run_exc, "run_dir", None)
                     rel_aborted_dir: str | None = None
@@ -741,7 +769,50 @@ def run_speed_benchmark(
                     )
                     sd_rep = getattr(run_exc, "shutdown_report", None)
                     abort_mode_val = getattr(run_exc, "mode", None)
+                    report_write_errors: dict[str, str] = {}
+                    csv_written = False
+                    json_written = False
+                    all_raw_dirs = [
+                        *raw_run_dirs,
+                        *([rel_aborted_dir] if rel_aborted_dir else []),
+                    ]
+                    abort_csv_rows = [
+                        *csv_rows,
+                        {
+                            "invocation_id": invocation_id,
+                            "workload": workload,
+                            "fixture": WORKLOAD_TO_FIXTURE[workload],
+                            "profile": profile,
+                            "expected_ohms": (
+                                float(expected_ohms) if workload == "resistor_1k" else ""
+                            ),
+                            "noise_seed": int(noise_seed) if is_sim else "",
+                            "raw_run_dirs": ";".join(all_raw_dirs),
+                            "status": inv_status,
+                            "aborted_run_dir": rel_aborted_dir or "",
+                            "abort_mode": str(abort_mode_val or ""),
+                            "error": str(run_exc),
+                        },
+                    ]
+                    try:
+                        buf = io.StringIO()
+                        writer = csv.DictWriter(
+                            buf,
+                            fieldnames=_BENCHMARK_CSV_FIELDNAMES,
+                            restval="",
+                            extrasaction="ignore",
+                            lineterminator="\n",
+                        )
+                        writer.writeheader()
+                        writer.writerows(abort_csv_rows)
+                        _atomic_write_text(csv_path, buf.getvalue())
+                        csv_written = True
+                    except Exception as csv_exc:
+                        report_write_errors["benchmark_summary.csv"] = (
+                            f"{type(csv_exc).__name__}: {csv_exc}"
+                        )
                     abort_info = {
+                        "invocation_id": invocation_id,
                         "status": inv_status,
                         "workload": workload,
                         "fixture": WORKLOAD_TO_FIXTURE[workload],
@@ -765,10 +836,12 @@ def run_speed_benchmark(
                         ),
                         "completed_repeats_in_current_series": repeat_records,
                         "completed_raw_run_dirs_in_current_series": raw_run_dirs,
+                        "report_write_errors": dict(report_write_errors),
                     }
                     try:
                         abort_report = {
                             "schema_version": 2,
+                            "invocation_id": invocation_id,
                             "status": inv_status,
                             "environment": env_meta,
                             "results": rows,
@@ -777,39 +850,30 @@ def run_speed_benchmark(
                         _atomic_write_text(
                             json_path, json.dumps(abort_report, indent=2, ensure_ascii=False)
                         )
-                        all_raw_dirs = [
-                            *raw_run_dirs,
-                            *([rel_aborted_dir] if rel_aborted_dir else []),
-                        ]
-                        abort_csv_rows = [
-                            *csv_rows,
-                            {
-                                "workload": workload,
-                                "fixture": WORKLOAD_TO_FIXTURE[workload],
-                                "profile": profile,
-                                "raw_run_dirs": ";".join(all_raw_dirs),
-                                "status": inv_status,
-                                "aborted_run_dir": rel_aborted_dir or "",
-                                "abort_mode": str(abort_mode_val or ""),
-                                "error": str(run_exc),
-                            },
-                        ]
-                        buf = io.StringIO()
-                        writer = csv.DictWriter(
-                            buf,
-                            fieldnames=_BENCHMARK_CSV_FIELDNAMES,
-                            restval="",
-                            extrasaction="ignore",
-                            lineterminator="\n",
+                        json_written = True
+                    except Exception as json_exc:
+                        report_write_errors["benchmark_report.json"] = (
+                            f"{type(json_exc).__name__}: {json_exc}"
                         )
-                        writer.writeheader()
-                        writer.writerows(abort_csv_rows)
-                        _atomic_write_text(csv_path, buf.getvalue())
-                        try:
-                            setattr(run_exc, "benchmark_json_path", str(json_path))
-                            setattr(run_exc, "benchmark_csv_path", str(csv_path))
-                        except Exception:
-                            pass
+                    if report_write_errors:
+                        err_msg = (
+                            "Benchmark abort report replacement failed for artifact(s): "
+                            + "; ".join(f"{k}: {v}" for k, v in report_write_errors.items())
+                        )
+                        attach_exception_note(run_exc, err_msg)
+                    try:
+                        setattr(run_exc, "benchmark_invocation_id", invocation_id)
+                        setattr(
+                            run_exc,
+                            "benchmark_json_path",
+                            str(json_path) if json_written else None,
+                        )
+                        setattr(
+                            run_exc,
+                            "benchmark_csv_path",
+                            str(csv_path) if csv_written else None,
+                        )
+                        setattr(run_exc, "benchmark_report_errors", dict(report_write_errors))
                     except Exception:
                         pass
                     raise
@@ -823,6 +887,16 @@ def run_speed_benchmark(
                 raw_run_dirs.append(rel_dir)
 
                 rec = RunStore.recover(res.run_dir)
+                recovery_errors = list(rec.integrity_errors)
+                if not rec.manifest_valid and not any(
+                    "manifest" in e.lower() for e in recovery_errors
+                ):
+                    recovery_errors.append("manifest_valid=False during RunStore.recover()")
+                if not rec.status_valid and not any(
+                    "status" in e.lower() for e in recovery_errors
+                ):
+                    recovery_errors.append("status_valid=False during RunStore.recover()")
+                evidence_valid = bool(rec.is_clean and rec.manifest_valid and rec.status_valid)
                 eff = rec.manifest.get("effective_plan", {})
                 if isinstance(eff, dict):
                     sim_eligible = eff.get("simultaneous_measurement_eligible")
@@ -837,7 +911,11 @@ def run_speed_benchmark(
                 unattributed_comp_hit_cnt = 0
                 rep_bias_channels = list(plan_measured_bias)
                 hyst_val: float | None = None
-                if target_col in df.columns and len(df) > 0:
+                if not evidence_valid:
+                    inv_cnt = total_points
+                    invalid_evidence_repeats += 1
+                    series_integrity_errors.extend(recovery_errors)
+                elif target_col in df.columns and len(df) > 0:
                     n_rows = len(df)
                     vals = df[target_col].to_numpy(dtype=float, na_value=np.nan)
                     finite_mask = np.isfinite(vals)
@@ -998,6 +1076,13 @@ def run_speed_benchmark(
                         "run_id": res.run_id,
                         "run_dir": rel_dir,
                         "final_state": res.final_state,
+                        "status": "completed" if evidence_valid else "invalid",
+                        "raw_evidence_valid": evidence_valid,
+                        "recovery_is_clean": bool(rec.is_clean),
+                        "manifest_valid": bool(rec.manifest_valid),
+                        "status_valid": bool(rec.status_valid),
+                        "integrity_errors": recovery_errors,
+                        "noise_seed": rep_noise_seed,
                         "total_points": total_points,
                         "usable_points": usable_cnt,
                         "invalid_points": inv_cnt,
@@ -1046,9 +1131,12 @@ def run_speed_benchmark(
             act_pts_per_s = (
                 (total_points / mean_sweep_active_s) if mean_sweep_active_s > 0.0 else None
             )
+            series_valid = invalid_evidence_repeats == 0
+            series_status = "completed" if series_valid else "invalid"
+            unique_series_integrity_errors = list(dict.fromkeys(series_integrity_errors))
             noise_std_a: float | None = None
             noise_iqr_a: float | None = None
-            if len(repeat_traces) >= 2 and all(
+            if series_valid and len(repeat_traces) >= 2 and all(
                 len(tr) == len(repeat_traces[0]) for tr in repeat_traces
             ):
                 mat = np.vstack(repeat_traces)
@@ -1061,9 +1149,12 @@ def run_speed_benchmark(
                     noise_iqr_a = float(np.nanmedian(q75 - q25))
 
             summary_row = {
+                "invocation_id": invocation_id,
                 "workload": workload,
                 "fixture": WORKLOAD_TO_FIXTURE[workload],
                 "profile": profile,
+                "expected_ohms": float(expected_ohms) if workload == "resistor_1k" else None,
+                "noise_seed": int(noise_seed) if is_sim else None,
                 "simultaneous_eligible": sim_eligible,
                 "total_points": total_points,
                 "usable_points_mean": float(np.mean(usable_counts)) if usable_counts else 0.0,
@@ -1075,6 +1166,8 @@ def run_speed_benchmark(
                 "target_compliance_limited_points_total": target_comp_total,
                 "bias_compliance_limited_points_total": bias_comp_total,
                 "unattributed_compliance_limited_points_total": unattributed_comp_total,
+                "raw_evidence_valid": series_valid,
+                "invalid_evidence_repeats": invalid_evidence_repeats,
                 "total_wall_s": mean_engine_s,
                 "engine_wall_s": mean_engine_s,
                 "end_to_end_wall_s": mean_total_s,
@@ -1094,14 +1187,19 @@ def run_speed_benchmark(
                 "median_repeat_std_a": noise_std_a,
                 "median_repeat_iqr_a": noise_iqr_a,
                 "max_hysteresis_delta_a": (
-                    float(np.max(hysteresis_deltas)) if hysteresis_deltas else None
+                    float(np.max(hysteresis_deltas))
+                    if (series_valid and hysteresis_deltas)
+                    else None
                 ),
                 "mean_repeat_max_hysteresis_delta_a": (
-                    float(np.mean(hysteresis_deltas)) if hysteresis_deltas else None
+                    float(np.mean(hysteresis_deltas))
+                    if (series_valid and hysteresis_deltas)
+                    else None
                 ),
             }
             json_row = dict(summary_row)
-            json_row["status"] = "completed"
+            json_row["status"] = series_status
+            json_row["integrity_errors"] = unique_series_integrity_errors
             json_row["raw_run_dirs"] = raw_run_dirs
             json_row["repeats"] = repeat_records
             rows.append(json_row)
@@ -1110,18 +1208,25 @@ def run_speed_benchmark(
             csv_row["raw_run_dirs"] = ";".join(raw_run_dirs)
             csv_row["measured_bias_channels"] = ";".join(observed_measured_bias_channels)
             csv_row["unmeasured_bias_terminals"] = ";".join(unmeasured_bias_terminals)
-            csv_row["status"] = "completed"
+            csv_row["integrity_errors"] = ";".join(unique_series_integrity_errors)
+            csv_row["status"] = series_status
             csv_row["aborted_run_dir"] = ""
             csv_row["abort_mode"] = ""
             csv_row["error"] = ""
             csv_rows.append(csv_row)
 
+    overall_status = (
+        "completed" if all(r["status"] == "completed" for r in rows) else "invalid"
+    )
+    all_integrity_errors = list(dict.fromkeys(e for r in rows for e in r["integrity_errors"]))
     report = {
         "schema_version": 2,
-        "status": "completed",
+        "invocation_id": invocation_id,
+        "status": overall_status,
         "environment": env_meta,
         "results": rows,
         "abort": None,
+        "integrity_errors": all_integrity_errors,
     }
     _atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False))
 

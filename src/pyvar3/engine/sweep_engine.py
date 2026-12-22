@@ -1483,6 +1483,7 @@ class SweepEngine:
         completed_run_dir: Path | None = None
         completed_shutdown_report: ShutdownReport | None = None
         thermal_connected_here = False
+        thermal_connected_gen: int | None = None
         try:
             # Re-verify latch AFTER connect() resolves any VISA alias to its canonical resource.
             self.backend.safety_latch.assert_can_energize()
@@ -1513,6 +1514,7 @@ class SweepEngine:
                 if not active_thermal_backend.session.is_open:
                     active_thermal_backend.connect()
                     thermal_connected_here = True
+                    thermal_connected_gen = active_thermal_backend.session.session_generation
                 th_tr_sim = active_thermal_backend.is_simulated_transport
                 if smu_tr_sim != th_tr_sim and not allow_mixed_sim_live:
                     raise SafetyViolationError(
@@ -2613,16 +2615,21 @@ class SweepEngine:
                                             abort_mode = run_token.mode.value
                                             break
                                         if th_cfg.heater_range is not None:
-                                            thermal_monitor.set_heater_range(
-                                                th_cfg.control_loop,
-                                                th_cfg.heater_range,
-                                                pre_exec_check=(
+                                            range_kwargs: dict[str, Any] = {}
+                                            if th_cfg.heater_range > 0:
+                                                range_kwargs["expected_channel"] = (
+                                                    th_cfg.control_channel
+                                                )
+                                                range_kwargs["expected_setpoint_k"] = sp_k
+                                                range_kwargs["pre_exec_check"] = (
                                                     _make_energizing_guard(
                                                         "enabling heater range"
                                                     )
-                                                    if th_cfg.heater_range > 0
-                                                    else None
-                                                ),
+                                                )
+                                            thermal_monitor.set_heater_range(
+                                                th_cfg.control_loop,
+                                                th_cfg.heater_range,
+                                                **range_kwargs,
                                             )
                                     else:
                                         th_f = _get_in_flight_thermal_fault()
@@ -4550,18 +4557,68 @@ class SweepEngine:
                 except Exception:
                     pass
             if thermal_connected_here and active_thermal_backend is not None:
+                th_close_errs: list[str] = []
                 try:
                     if thermal_monitor is not None and thermal_monitor.is_running:
-                        active_thermal_backend.close(
-                            lock_timeout_s=min(
-                                max(0.05, float(active_thermal_backend.timeouts.command_s)),
-                                0.5,
+                        th_close_errs = list(
+                            active_thermal_backend.close(
+                                lock_timeout_s=min(
+                                    max(0.05, float(active_thermal_backend.timeouts.command_s)),
+                                    0.5,
+                                ),
+                                expected_generation=thermal_connected_gen,
                             )
                         )
+                        if (
+                            th_close_errs
+                            and thermal_connected_gen is not None
+                            and active_thermal_backend.session.is_open
+                            and active_thermal_backend.session.session_generation
+                            == thermal_connected_gen
+                        ):
+                            closed_now, sync_errs = thermal_monitor.request_close_on_exit(
+                                thermal_connected_gen
+                            )
+                            if closed_now:
+                                if sync_errs:
+                                    th_close_errs.extend(sync_errs)
+                                else:
+                                    th_close_errs.clear()
+                            else:
+                                th_close_errs.append(
+                                    "Deferred engine-owned Model 335 session close until "
+                                    "stuck poller thread exits"
+                                )
                     else:
-                        active_thermal_backend.close()
-                except Exception:
-                    pass
+                        th_close_errs = list(
+                            active_thermal_backend.close(
+                                expected_generation=thermal_connected_gen
+                            )
+                        )
+                except Exception as th_close_exc:
+                    th_close_errs.append(f"Model 335 session close raised: {th_close_exc}")
+                if th_close_errs:
+                    logger.warning(
+                        "Model 335 session cleanup pending/failed: %s",
+                        "; ".join(th_close_errs),
+                    )
+                    if outer_exc is not None:
+                        attach_exception_note(
+                            outer_exc,
+                            "Model 335 session cleanup pending/failed: "
+                            f"{'; '.join(th_close_errs)}",
+                        )
+                        try:
+                            existing_th_errs = tuple(
+                                getattr(outer_exc, "thermal_close_errors", ()) or ()
+                            )
+                            setattr(
+                                outer_exc,
+                                "thermal_close_errors",
+                                tuple(dict.fromkeys((*existing_th_errs, *th_close_errs))),
+                            )
+                        except Exception:
+                            pass
             emergency_sd_err: Exception | None = None
             emergency_sd_interrupted: BaseException | None = None
             same_session = (

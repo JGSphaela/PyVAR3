@@ -1046,3 +1046,169 @@ def test_rereview_benchmark_compliance_abort_overwrites_stale_reports(tmp_path: 
     assert csv_rows[0]["aborted_run_dir"] == aborted_rel
     assert csv_rows[0]["workload"] == "resistor_1k"
     assert csv_rows[0]["profile"] == "fast"
+
+
+def test_rereview_benchmark_marks_corrupted_raw_evidence_invalid(
+    tmp_path: Path, monkeypatch
+) -> None:
+    orig_recover = RunStore.recover
+
+    def _corrupt_then_recover(run_dir: Path):
+        chunk_file = Path(run_dir) / "raw" / "chunk_000000.txt"
+        with chunk_file.open("ab") as fh:
+            fh.write(b"\n")
+        return orig_recover(run_dir)
+
+    monkeypatch.setattr(RunStore, "recover", _corrupt_then_recover)
+    out = tmp_path / "corrupt_bench"
+    rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out,
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=1,
+        expected_ohms=1000.0,
+        timing_scale=0.002,
+    )
+    assert rep["status"] == "invalid"
+    assert rep["integrity_errors"]
+    row = rep["results"][0]
+    assert row["status"] == "invalid"
+    assert row["raw_evidence_valid"] is False
+    assert row["invalid_evidence_repeats"] == 1
+    assert row["usable_points_mean"] == 0.0
+    assert row["integrity_errors"]
+    assert row["median_repeat_std_a"] is None
+    assert row["repeats"][0]["status"] == "invalid"
+    assert row["repeats"][0]["raw_evidence_valid"] is False
+    assert row["repeats"][0]["recovery_is_clean"] is False
+    assert row["repeats"][0]["integrity_errors"]
+    assert (out / row["repeats"][0]["run_dir"]).is_dir()
+
+    json_payload = json.loads((out / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert json_payload["status"] == "invalid"
+    with (out / "benchmark_summary.csv").open(encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["status"] == "invalid"
+    assert csv_rows[0]["raw_evidence_valid"] == "False"
+    assert csv_rows[0]["integrity_errors"]
+
+
+def test_rereview_benchmark_surfaces_partial_abort_report_write_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pyvar3.benchmark.runner as bench_runner
+
+    out = tmp_path / "partial_abort_bench"
+    ok_rep = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=out,
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=1,
+        expected_ohms=1000.0,
+        timing_scale=0.002,
+    )
+    ok_inv_id = ok_rep["invocation_id"]
+    assert ok_inv_id
+    with (out / "benchmark_summary.csv").open(encoding="utf-8", newline="") as fh:
+        old_csv_rows = list(csv.DictReader(fh))
+    assert old_csv_rows[0]["invocation_id"] == ok_inv_id
+    assert old_csv_rows[0]["status"] == "completed"
+
+    orig_write = bench_runner._atomic_write_text
+
+    def _fail_csv_write(path: Path, text: str) -> None:
+        if Path(path).name == "benchmark_summary.csv":
+            raise PermissionError("locked by spreadsheet")
+        return orig_write(path, text)
+
+    monkeypatch.setattr(bench_runner, "_atomic_write_text", _fail_csv_write)
+    with pytest.raises(MeasurementAbortedError) as exc_info:
+        run_speed_benchmark(
+            "sim://e5270b",
+            family=InstrumentFamily.E5270B,
+            out_dir=out,
+            workloads=("resistor_1k",),
+            presets=("fast",),
+            repeats=1,
+            expected_ohms=1.0,
+            timing_scale=0.002,
+        )
+
+    rep_errs = getattr(exc_info.value, "benchmark_report_errors", {})
+    assert "benchmark_summary.csv" in rep_errs
+    assert "locked by spreadsheet" in rep_errs["benchmark_summary.csv"]
+    assert any("benchmark_summary.csv" in n for n in getattr(exc_info.value, "__notes__", ()))
+    assert getattr(exc_info.value, "benchmark_csv_path", None) is None
+    assert getattr(exc_info.value, "benchmark_json_path", None) == str(
+        out / "benchmark_report.json"
+    )
+
+    json_payload = json.loads((out / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert json_payload["status"] == "aborted"
+    assert json_payload["invocation_id"] != ok_inv_id
+    assert json_payload["invocation_id"] == getattr(exc_info.value, "benchmark_invocation_id")
+    assert "benchmark_summary.csv" in json_payload["abort"]["report_write_errors"]
+
+    # Stale CSV retains the old invocation_id, making the cross-file mismatch explicit.
+    with (out / "benchmark_summary.csv").open(encoding="utf-8", newline="") as fh:
+        stale_csv_rows = list(csv.DictReader(fh))
+    assert stale_csv_rows[0]["invocation_id"] == ok_inv_id
+    assert stale_csv_rows[0]["invocation_id"] != json_payload["invocation_id"]
+
+
+def test_rereview_benchmark_records_sim_resistance_and_noise_seed(tmp_path: Path) -> None:
+    rep1 = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=tmp_path / "sim_1k_s42",
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=2,
+        expected_ohms=1000.0,
+        noise_seed=42,
+        timing_scale=0.002,
+    )
+    rep2 = run_speed_benchmark(
+        "sim://e5270b",
+        family=InstrumentFamily.E5270B,
+        out_dir=tmp_path / "sim_2k_s57",
+        workloads=("resistor_1k",),
+        presets=("fast",),
+        repeats=2,
+        expected_ohms=2000.0,
+        noise_seed=57,
+        timing_scale=0.002,
+    )
+
+    for out_name, rep, exp_ohms, base_seed in (
+        ("sim_1k_s42", rep1, 1000.0, 42),
+        ("sim_2k_s57", rep2, 2000.0, 57),
+    ):
+        assert rep["environment"]["expected_ohms"] == pytest.approx(exp_ohms)
+        assert rep["environment"]["noise_seed"] == base_seed
+        row = rep["results"][0]
+        assert row["expected_ohms"] == pytest.approx(exp_ohms)
+        assert row["noise_seed"] == base_seed
+        assert [r["noise_seed"] for r in row["repeats"]] == [base_seed, base_seed + 1]
+        for idx, rr in enumerate(row["repeats"]):
+            manifest = json.loads(
+                (tmp_path / out_name / rr["run_dir"] / "manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            meta = manifest["requested_plan"]["metadata"]
+            assert meta["sim_expected_ohms"] == pytest.approx(exp_ohms)
+            assert meta["sim_noise_seed"] == base_seed + idx
+            assert meta["invocation_id"] == rep["invocation_id"]
+        with (tmp_path / out_name / "benchmark_summary.csv").open(
+            encoding="utf-8", newline=""
+        ) as fh:
+            csv_rows = list(csv.DictReader(fh))
+        assert float(csv_rows[0]["expected_ohms"]) == pytest.approx(exp_ohms)
+        assert int(csv_rows[0]["noise_seed"]) == base_seed
+        assert csv_rows[0]["invocation_id"] == rep["invocation_id"]

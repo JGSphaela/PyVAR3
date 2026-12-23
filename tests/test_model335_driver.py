@@ -2629,3 +2629,80 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
             assert "A" in target.observed_alarm_intervals
         finally:
             mon.stop(timeout_s=2.0)
+
+
+def test_rereview_partial_poll_preserves_completed_readings_immutably() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        "sim://m335-partial-readings", transport_factory=lambda _r, _t: tr
+    )
+    orig_query = tr.query
+    mode = {"fault": "none"}
+
+    def _query(cmd: str) -> str:
+        c = cmd.strip()
+        if mode["fault"] == "setp":
+            if c == "KRDG? A":
+                return "308.0"
+            if c == "SETP? 1":
+                raise TimeoutError("simulated SETP? timeout")
+        elif mode["fault"] == "krdg_b":
+            if c == "KRDG? A":
+                return "307.5"
+            if c == "KRDG? B":
+                raise TimeoutError("simulated KRDG? B timeout")
+        elif mode["fault"] == "alarm_a":
+            if c == "KRDG? A":
+                return "309.0"
+            if c == "ALARMST? A":
+                raise TimeoutError("simulated ALARMST? timeout")
+        return orig_query(cmd)
+
+    tr.query = _query  # type: ignore[method-assign]
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        mode["fault"] = "setp"
+        mon = ThermalMonitor(
+            backend,
+            monitor_channels=("A", "B"),
+            poll_interval_s=0.02,
+        )
+        mon.start()
+        try:
+            # 1) A and B finish all three queries before SETP? fails -> both preserved.
+            s1 = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
+            assert s1 is not None and s1.comm_ok is False
+            assert set(s1.readings.keys()) == {"A", "B"}
+            r_a = s1.readings["A"]
+            assert r_a.temperature_k == pytest.approx(308.0)
+            assert r_a.is_valid is True
+            assert r_a.raw_status_code == 0
+            assert r_a.sequence_id == s1.sequence_id
+            with pytest.raises(TypeError):
+                del s1.readings["B"]  # type: ignore[attr-defined]
+
+            # 2) A finishes before KRDG? B fails -> A preserved, B absent.
+            mode["fault"] = "krdg_b"
+            s1b = mon.wait_for_fresh_snapshot(after_sequence_id=s1.sequence_id, timeout_s=2.0)
+            assert s1b is not None and s1b.comm_ok is False
+            assert set(s1b.readings.keys()) == {"A"}
+            assert s1b.readings["A"].temperature_k == pytest.approx(307.5)
+            assert s1b.readings["A"].sequence_id == s1b.sequence_id
+            with pytest.raises(TypeError):
+                s1b.readings["B"] = r_a  # type: ignore[index]
+
+            # 3) Healthy poll clears cached partial readings.
+            mode["fault"] = "none"
+            s2 = mon.wait_for_fresh_snapshot(after_sequence_id=s1b.sequence_id, timeout_s=2.0)
+            assert s2 is not None and s2.comm_ok is True
+            assert set(s2.readings.keys()) == {"A", "B"}
+
+            # 4) Mid-channel failure on ALARMST? A -> A is not falsely marked completed.
+            mode["fault"] = "alarm_a"
+            s3 = mon.wait_for_fresh_snapshot(after_sequence_id=s2.sequence_id, timeout_s=2.0)
+            assert s3 is not None and s3.comm_ok is False
+            assert dict(s3.readings) == {}
+        finally:
+            tr.query = orig_query  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)

@@ -427,6 +427,7 @@ class Model335Backend:
         self._last_poll_observed_alarm_intervals: dict[
             str, tuple[float, int, float, int]
         ] = {}
+        self._last_poll_observed_readings: dict[str, ThermalReading] = {}
         self._last_poll_observed_control_mapping: (
             tuple[mc.OutputControlMode, str | None] | None
         ) = None
@@ -568,6 +569,12 @@ class Model335Backend:
         with self._io_lock:
             obs = dict(self._last_poll_observed_alarm_intervals)
             self._last_poll_observed_alarm_intervals.clear()
+            return obs
+
+    def _pop_last_poll_observed_readings(self) -> dict[str, ThermalReading]:
+        with self._io_lock:
+            obs = dict(self._last_poll_observed_readings)
+            self._last_poll_observed_readings.clear()
             return obs
 
     def _pop_last_poll_observed_control_mapping(
@@ -1571,6 +1578,7 @@ class Model335Backend:
             self._last_poll_started_perf_ns = poll_start_perf_ns
             self._last_poll_observed_alarms = {}
             self._last_poll_observed_alarm_intervals = {}
+            self._last_poll_observed_readings = {}
             self._last_poll_observed_control_mapping = None
             readings: dict[str, ThermalReading] = {}
 
@@ -1612,7 +1620,7 @@ class Model335Backend:
                 code, flags, st_ok = mc.parse_reading_status(raw_st)
                 temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
                 valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
-                readings[ch] = ThermalReading(
+                reading = ThermalReading(
                     channel=ch,
                     sensor_label=labels.get(ch, f"cryostat_sensor_{ch}"),
                     temperature_k=temp_val if valid else math.nan,
@@ -1637,6 +1645,8 @@ class Model335Backend:
                     alarm_started_perf_ns=al_start_perf_ns,
                     alarm_completed_perf_ns=al_done_perf_ns,
                 )
+                readings[ch] = reading
+                self._last_poll_observed_readings[ch] = reading
 
             ctrl_mode, ctrl_in, _pu = mc.parse_outmode(
                 self._query(mc.cmd_query_outmode(lp), transport=pinned)
@@ -1692,6 +1702,7 @@ class Model335Backend:
             observed_alarm_intervals = dict(self._last_poll_observed_alarm_intervals)
             self._last_poll_observed_alarms.clear()
             self._last_poll_observed_alarm_intervals.clear()
+            self._last_poll_observed_readings.clear()
             self._last_poll_observed_control_mapping = None
             self._last_poll_started_monotonic_s = None
             self._last_poll_started_perf_ns = None
@@ -2661,6 +2672,11 @@ class ThermalMonitor:
                     obs_alarm_intervals = (
                         self.backend._pop_last_poll_observed_alarm_intervals()
                     )
+                    obs_readings = self.backend._pop_last_poll_observed_readings()
+                    obs_readings_with_seq = {
+                        ch: replace(r, sequence_id=self._seq)
+                        for ch, r in obs_readings.items()
+                    }
                     obs_mapping = self.backend._pop_last_poll_observed_control_mapping()
                     obs_poll_start = self.backend._pop_last_poll_started_monotonic_s()
                     obs_poll_perf = self.backend._pop_last_poll_started_perf_ns()
@@ -2674,7 +2690,7 @@ class ThermalMonitor:
                         captured_utc=datetime.now(timezone.utc).isoformat(),
                         captured_monotonic_s=time.monotonic(),
                         sequence_id=self._seq,
-                        readings={},
+                        readings=obs_readings_with_seq,
                         control_loop=self.control_loop,
                         control_channel=err_ctrl_ch,
                         setpoint_value=prev_snap.setpoint_value if prev_snap else None,

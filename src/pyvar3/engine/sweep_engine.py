@@ -158,7 +158,7 @@ def _snapshot_to_thermal_context(
     """Serialize an immutable ThermalSnapshot into a deterministic chunk thermal context."""
     readings_out: dict[str, dict[str, Any]] = {}
     for ch in th.monitor_channels:
-        if snap is not None and snap.comm_ok and ch in snap.readings:
+        if snap is not None and ch in snap.readings:
             r = snap.readings[ch]
             age_s = max(0.0, now_s - r.monotonic_s)
             fresh = age_s <= th.max_chunk_sample_age_s
@@ -233,6 +233,7 @@ class _ThermalCheckResult:
     is_stale: bool
     alarm_fault: str | None = None
     control_fault: str | None = None
+    drift_fault: str | None = None
 
 
 def _check_thermal_snapshot(
@@ -296,6 +297,13 @@ def _check_thermal_snapshot(
     if not snap.comm_ok:
         obs_alarm_msg: str | None = None
         for ch in th.monitor_channels:
+            mr = snap.readings.get(ch)
+            if mr is not None and mr.alarm_active:
+                obs_alarm_msg = (
+                    f"Model 335 sensor {ch} active temperature alarm "
+                    f"(high={int(mr.alarm_high)}, low={int(mr.alarm_low)})"
+                )
+                break
             obs_al = snap.observed_alarms.get(ch)
             if obs_al is not None and (obs_al[0] or obs_al[1]):
                 obs_alarm_msg = (
@@ -303,15 +311,32 @@ def _check_thermal_snapshot(
                     f"(high={int(obs_al[0])}, low={int(obs_al[1])})"
                 )
                 break
+        obs_drift_msg: str | None = None
+        if setpoint_k is not None:
+            ctrl_r = snap.readings.get(th.control_channel)
+            if (
+                ctrl_r is not None
+                and ctrl_r.is_valid
+                and ctrl_r.raw_status_code == 0
+                and math.isfinite(ctrl_r.temperature_k)
+                and abs(ctrl_r.temperature_k - setpoint_k) > th.stabilization.tolerance_k
+            ):
+                obs_drift_msg = (
+                    f"Control sensor {th.control_channel}={ctrl_r.temperature_k:.3f} K drifted "
+                    f"from setpoint {setpoint_k:.3f} K "
+                    f"(tolerance ±{th.stabilization.tolerance_k:.3f} K)"
+                )
         return _ThermalCheckResult(
             heater_fault=None,
             fresh_and_valid=False,
-            drift_ok=(setpoint_k is None and obs_alarm_msg is None),
+            drift_ok=(setpoint_k is None and obs_alarm_msg is None and obs_drift_msg is None),
             reason=obs_alarm_msg or f"Model 335 comm error: {snap.last_error}",
             is_stale=False,
             alarm_fault=obs_alarm_msg,
+            drift_fault=obs_drift_msg,
         )
     alarm_msg: str | None = None
+    unknown_alarm_msg: str | None = None
     for ch in th.monitor_channels:
         r = snap.readings.get(ch)
         if r is None:
@@ -347,6 +372,8 @@ def _check_thermal_snapshot(
                 f"Model 335 sensor {ch} active temperature alarm "
                 f"(high={int(r.alarm_high)}, low={int(r.alarm_low)})"
             )
+        elif not r.alarm_known and unknown_alarm_msg is None:
+            unknown_alarm_msg = f"Sensor {ch} alarm status unknown"
     if alarm_msg is not None:
         return _ThermalCheckResult(
             heater_fault=None,
@@ -378,6 +405,14 @@ def _check_thermal_snapshot(
                 ),
                 is_stale=False,
             )
+    if unknown_alarm_msg is not None:
+        return _ThermalCheckResult(
+            heater_fault=None,
+            fresh_and_valid=False,
+            drift_ok=False,
+            reason=unknown_alarm_msg,
+            is_stale=False,
+        )
     return _ThermalCheckResult(
         heater_fault=None,
         fresh_and_valid=True,
@@ -516,6 +551,68 @@ def _heater_output_is_in_curve(
     return (snap.captured_monotonic_s <= acq_end_s, snap.captured_monotonic_s)
 
 
+def _project_partial_reading(
+    r: ThermalReading,
+    *,
+    k_in: bool,
+    s_in: bool,
+    a_in: bool,
+) -> ThermalReading:
+    """Clear out-of-curve fields from ``r`` while keeping definite in-curve evidence."""
+    r_kwargs: dict[str, Any] = {}
+    if not k_in:
+        r_kwargs["temperature_k"] = math.nan
+        r_kwargs["is_valid"] = False
+        r_kwargs["completed_monotonic_s"] = None
+        r_kwargs["started_perf_ns"] = None
+        r_kwargs["completed_perf_ns"] = None
+    if not s_in:
+        r_kwargs["raw_status_code"] = 0
+        r_kwargs["status_flags"] = ThermalReadingStatusFlag(0)
+        r_kwargs["is_valid"] = False
+        r_kwargs["status_started_monotonic_s"] = None
+        r_kwargs["status_completed_monotonic_s"] = None
+        r_kwargs["status_started_perf_ns"] = None
+        r_kwargs["status_completed_perf_ns"] = None
+    if not a_in:
+        r_kwargs["alarm_high"] = False
+        r_kwargs["alarm_low"] = False
+        r_kwargs["alarm_known"] = False
+        r_kwargs["alarm_started_monotonic_s"] = None
+        r_kwargs["alarm_completed_monotonic_s"] = None
+        r_kwargs["alarm_started_perf_ns"] = None
+        r_kwargs["alarm_completed_perf_ns"] = None
+    return replace(r, **r_kwargs)
+
+
+def _reading_has_definite_in_curve_issue(
+    r: ThermalReading,
+    ch: str,
+    *,
+    k_in: bool,
+    s_in: bool,
+    a_in: bool,
+    th: ThermalPlanConfig,
+    setpoint_k: float | None,
+) -> bool:
+    """Return True when in-curve fields already prove invalid status, alarm, or drift."""
+    has_in_curve_bad_status = (s_in and r.raw_status_code != 0) or (
+        k_in and s_in and not r.is_valid
+    )
+    has_in_curve_alarm = a_in and r.alarm_active
+    has_in_curve_drift = (
+        k_in
+        and s_in
+        and r.is_valid
+        and r.raw_status_code == 0
+        and setpoint_k is not None
+        and ch == th.control_channel
+        and math.isfinite(r.temperature_k)
+        and abs(r.temperature_k - setpoint_k) > th.stabilization.tolerance_k
+    )
+    return has_in_curve_bad_status or has_in_curve_alarm or has_in_curve_drift
+
+
 def _partition_curve_thermal_snapshots(
     snaps: Sequence[ThermalSnapshot],
     *,
@@ -523,6 +620,7 @@ def _partition_curve_thermal_snapshots(
     th: ThermalPlanConfig,
     acq_end_s: float,
     acq_end_perf_ns: int | None = None,
+    setpoint_k: float | None = None,
 ) -> tuple[tuple[ThermalSnapshot, ...], tuple[ThermalSnapshot, ...]]:
     """Split snapshots into (in_curve_snaps, post_curve_safety_snaps) by acquisition interval."""
     latest_in_curve_readings: dict[str, ThermalReading] = {}
@@ -587,22 +685,57 @@ def _partition_curve_thermal_snapshots(
                         != "in_curve"
                     ):
                         dropped_alarms.add(ch)
-                if dropped_alarms:
-                    in_curve.append(
-                        replace(
-                            snap,
-                            observed_alarms={
-                                ch: al
-                                for ch, al in snap.observed_alarms.items()
-                                if ch not in dropped_alarms
-                            },
-                            observed_alarm_intervals={
-                                ch: iv
-                                for ch, iv in snap.observed_alarm_intervals.items()
-                                if ch not in dropped_alarms
-                            },
-                        )
+                projected_err_snap_readings: dict[str, ThermalReading] = {}
+                err_readings_changed = False
+                for ch in th.monitor_channels:
+                    if ch not in snap.readings:
+                        continue
+                    r = snap.readings[ch]
+                    k_in, s_in, a_in = _reading_field_in_curve(
+                        r, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns
                     )
+                    if k_in and s_in and a_in:
+                        projected_err_snap_readings[ch] = r
+                        continue
+                    err_readings_changed = True
+                    if not a_in:
+                        dropped_alarms.add(ch)
+                    if _reading_has_definite_in_curve_issue(
+                        r,
+                        ch,
+                        k_in=k_in,
+                        s_in=s_in,
+                        a_in=a_in,
+                        th=th,
+                        setpoint_k=setpoint_k,
+                    ):
+                        projected_err_snap_readings[ch] = _project_partial_reading(
+                            r, k_in=k_in, s_in=s_in, a_in=a_in
+                        )
+                if projected_err_snap_readings:
+                    latest_in_curve_readings.update(projected_err_snap_readings)
+                err_repl_kwargs: dict[str, Any] = {}
+                if err_readings_changed:
+                    err_repl_kwargs["readings"] = projected_err_snap_readings
+                if dropped_alarms:
+                    if snap.observed_alarms and any(
+                        ch in snap.observed_alarms for ch in dropped_alarms
+                    ):
+                        err_repl_kwargs["observed_alarms"] = {
+                            ch: al
+                            for ch, al in snap.observed_alarms.items()
+                            if ch not in dropped_alarms
+                        }
+                    if snap.observed_alarm_intervals and any(
+                        ch in snap.observed_alarm_intervals for ch in dropped_alarms
+                    ):
+                        err_repl_kwargs["observed_alarm_intervals"] = {
+                            ch: iv
+                            for ch, iv in snap.observed_alarm_intervals.items()
+                            if ch not in dropped_alarms
+                        }
+                if err_repl_kwargs:
+                    in_curve.append(replace(snap, **err_repl_kwargs))
                 else:
                     in_curve.append(snap)
                 post_safety.append(snap)
@@ -624,36 +757,20 @@ def _partition_curve_thermal_snapshots(
             if k_in and s_in and a_in:
                 in_ch_readings[ch] = r
                 continue
-            has_in_curve_bad_status = (s_in and r.raw_status_code != 0) or (
-                k_in and s_in and not r.is_valid
-            )
-            has_in_curve_alarm = a_in and r.alarm_active
-            if has_in_curve_bad_status or has_in_curve_alarm:
-                r_kwargs: dict[str, Any] = {}
-                if not k_in:
-                    r_kwargs["temperature_k"] = math.nan
-                    r_kwargs["is_valid"] = False
-                    r_kwargs["completed_monotonic_s"] = None
-                    r_kwargs["started_perf_ns"] = None
-                    r_kwargs["completed_perf_ns"] = None
-                if not s_in:
-                    r_kwargs["raw_status_code"] = 0
-                    r_kwargs["status_flags"] = ThermalReadingStatusFlag(0)
-                    r_kwargs["is_valid"] = False
-                    r_kwargs["status_started_monotonic_s"] = None
-                    r_kwargs["status_completed_monotonic_s"] = None
-                    r_kwargs["status_started_perf_ns"] = None
-                    r_kwargs["status_completed_perf_ns"] = None
+            if _reading_has_definite_in_curve_issue(
+                r,
+                ch,
+                k_in=k_in,
+                s_in=s_in,
+                a_in=a_in,
+                th=th,
+                setpoint_k=setpoint_k,
+            ):
                 if not a_in:
-                    r_kwargs["alarm_high"] = False
-                    r_kwargs["alarm_low"] = False
-                    r_kwargs["alarm_known"] = False
-                    r_kwargs["alarm_started_monotonic_s"] = None
-                    r_kwargs["alarm_completed_monotonic_s"] = None
-                    r_kwargs["alarm_started_perf_ns"] = None
-                    r_kwargs["alarm_completed_perf_ns"] = None
                     strip_obs_alarm_channels.add(ch)
-                projected_err_readings[ch] = replace(r, **r_kwargs)
+                projected_err_readings[ch] = _project_partial_reading(
+                    r, k_in=k_in, s_in=s_in, a_in=a_in
+                )
             else:
                 not_in_ch_readings[ch] = r
 
@@ -750,6 +867,7 @@ def _evaluate_thermal_window(
     alarm_reason: str | None = None
     any_drift = False
     drift_reason: str | None = None
+    drift_fault_reason: str | None = None
 
     prev_s: ThermalSnapshot | None = pre_snap
     prev_ch_ts: dict[str, float] = {}
@@ -813,15 +931,20 @@ def _evaluate_thermal_window(
         chk = _check_thermal_snapshot(snap, th, setpoint_k=setpoint_k, now_s=eval_t)
         if chk.heater_fault is not None or chk.control_fault is not None:
             return chk
+        if chk.alarm_fault is not None and alarm_reason is None:
+            alarm_reason = chk.alarm_fault
+        if chk.drift_fault is not None:
+            any_drift = True
+            if drift_fault_reason is None:
+                drift_fault_reason = chk.drift_fault
+            if drift_reason is None:
+                drift_reason = chk.drift_fault
         if not chk.fresh_and_valid:
             any_invalid = True
             if invalid_reason is None:
                 invalid_reason = chk.reason
                 invalid_is_stale = chk.is_stale
-        elif chk.alarm_fault is not None:
-            if alarm_reason is None:
-                alarm_reason = chk.alarm_fault
-        elif not chk.drift_ok:
+        elif not chk.drift_ok and chk.alarm_fault is None:
             any_drift = True
             if drift_reason is None:
                 drift_reason = chk.reason
@@ -844,6 +967,7 @@ def _evaluate_thermal_window(
         ),
         is_stale=invalid_is_stale,
         alarm_fault=alarm_reason,
+        drift_fault=drift_fault_reason,
     )
 
 
@@ -3577,6 +3701,7 @@ class SweepEngine:
                                                         th=th_cfg,
                                                         acq_end_s=acq_end_s,
                                                         acq_end_perf_ns=acq_end_perf_ns,
+                                                        setpoint_k=sp_k,
                                                     )
                                                 )
                                                 post_snap = (
@@ -3721,6 +3846,7 @@ class SweepEngine:
                                                         th=th_cfg,
                                                         acq_end_s=acq_end_s,
                                                         acq_end_perf_ns=acq_end_perf_ns,
+                                                        setpoint_k=sp_k,
                                                     )
                                                 )
                                                 post_snap = (
@@ -3745,110 +3871,143 @@ class SweepEngine:
                                                     )
                                                     chunk_drift_ok = False
                                                     chunk_stabilized = False
-                                                elif not post_chk.fresh_and_valid:
-                                                    if th_cfg.missing_data_policy == "fail":
-                                                        post_th_exc = (
-                                                            ThermalStaleReadingError(
-                                                                post_chk.reason
-                                                                or "Stale thermal reading"
+                                                else:
+                                                    if not post_chk.fresh_and_valid:
+                                                        if th_cfg.missing_data_policy == "fail":
+                                                            post_th_exc = (
+                                                                ThermalStaleReadingError(
+                                                                    post_chk.reason
+                                                                    or "Stale thermal reading"
+                                                                )
+                                                                if post_chk.is_stale
+                                                                else ThermalFaultError(
+                                                                    post_chk.reason
+                                                                    or "Invalid thermal reading"
+                                                                )
                                                             )
-                                                            if post_chk.is_stale
-                                                            else ThermalFaultError(
-                                                                post_chk.reason
-                                                                or "Invalid thermal reading"
-                                                            )
-                                                        )
-                                                    chunk_drift_ok = False
-                                                elif post_chk.alarm_fault is not None:
-                                                    if (
-                                                        is_controlled_thermal
-                                                        or th_cfg.missing_data_policy == "fail"
-                                                        or th_cfg.drift_during_sweep_policy
-                                                        == "fail"
-                                                    ):
-                                                        post_th_exc = ThermalFaultError(
-                                                            post_chk.alarm_fault
-                                                        )
-                                                    chunk_drift_ok = False
-                                                elif not post_chk.drift_ok:
-                                                    if th_cfg.drift_during_sweep_policy == "fail":
-                                                        post_th_exc = ThermalFaultError(
-                                                            post_chk.reason
-                                                            or "Thermal drift during sweep"
-                                                        )
                                                         chunk_drift_ok = False
-                                                    elif (
-                                                        th_cfg.drift_during_sweep_policy
-                                                        == "pause_and_restabilize"
-                                                        and is_controlled_thermal
-                                                        and sp_k is not None
-                                                        and retries_left > 0
-                                                        and post_curve_safety_fault is None
-                                                        and (
-                                                            shutdown_report is None
-                                                            or shutdown_report.confirmed_safe
-                                                        )
-                                                    ):
-                                                        retries_left -= 1
-                                                        if (
-                                                            shutdown_report is None
-                                                            or self.backend.outputs_may_be_energized
+                                                    if post_chk.alarm_fault is not None:
+                                                        if post_th_exc is None and (
+                                                            is_controlled_thermal
+                                                            or th_cfg.missing_data_policy == "fail"
+                                                            or th_cfg.drift_during_sweep_policy
+                                                            == "fail"
                                                         ):
-                                                            pause_sd = _ensure_verified_shutdown(
-                                                                "thermal_drift_pause"
+                                                            post_th_exc = ThermalFaultError(
+                                                                post_chk.alarm_fault
                                                             )
-                                                            if not pause_sd.confirmed_safe:
-                                                                shutdown_report = pause_sd
+                                                        chunk_drift_ok = False
+                                                    if (
+                                                        post_chk.fresh_and_valid
+                                                        and post_chk.alarm_fault is None
+                                                        and not post_chk.drift_ok
+                                                    ):
+                                                        if (
+                                                            th_cfg.drift_during_sweep_policy
+                                                            == "fail"
+                                                        ):
+                                                            post_th_exc = ThermalFaultError(
+                                                                post_chk.reason
+                                                                or "Thermal drift during sweep"
+                                                            )
+                                                            chunk_drift_ok = False
+                                                        elif (
+                                                            th_cfg.drift_during_sweep_policy
+                                                            == "pause_and_restabilize"
+                                                            and is_controlled_thermal
+                                                            and sp_k is not None
+                                                            and retries_left > 0
+                                                            and post_curve_safety_fault is None
+                                                            and (
+                                                                shutdown_report is None
+                                                                or shutdown_report.confirmed_safe
+                                                            )
+                                                        ):
+                                                            retries_left -= 1
+                                                            if (
+                                                                shutdown_report is None
+                                                                or self.backend
+                                                                .outputs_may_be_energized
+                                                            ):
+                                                                pause_sd = (
+                                                                    _ensure_verified_shutdown(
+                                                                        "thermal_drift_pause"
+                                                                    )
+                                                                )
+                                                                if not pause_sd.confirmed_safe:
+                                                                    shutdown_report = pause_sd
+                                                                    group_failed_or_aborted = True
+                                                                    break
+                                                            shutdown_report = None
+                                                            shutdown_report_gen = None
+                                                            shutdown_attempts = 0
+                                                            tw0 = time.monotonic()
+                                                            try:
+                                                                stab_rep = wait_for_stabilization(
+                                                                    thermal_monitor,
+                                                                    sp_k,
+                                                                    th_cfg.stabilization,
+                                                                    control_channel=(
+                                                                        th_cfg.control_channel
+                                                                    ),
+                                                                    cancel_token=run_token,
+                                                                )
+                                                            except (
+                                                                MeasurementAbortedError
+                                                            ) as th_ab_exc:
+                                                                t_thermal_wait_s += max(
+                                                                    0.0, time.monotonic() - tw0
+                                                                )
+                                                                th_f = (
+                                                                    _get_in_flight_thermal_fault()
+                                                                )
+                                                                if th_f is not None:
+                                                                    raise ThermalFaultError(
+                                                                        th_f
+                                                                    ) from th_ab_exc
+                                                                aborted_flag = True
+                                                                abort_mode = th_ab_exc.mode
                                                                 group_failed_or_aborted = True
                                                                 break
-                                                        shutdown_report = None
-                                                        shutdown_report_gen = None
-                                                        shutdown_attempts = 0
-                                                        tw0 = time.monotonic()
-                                                        try:
-                                                            stab_rep = wait_for_stabilization(
-                                                                thermal_monitor,
-                                                                sp_k,
-                                                                th_cfg.stabilization,
-                                                                control_channel=th_cfg.control_channel,
-                                                                cancel_token=run_token,
-                                                            )
-                                                        except MeasurementAbortedError as th_ab_exc:
                                                             t_thermal_wait_s += max(
                                                                 0.0, time.monotonic() - tw0
                                                             )
-                                                            th_f = _get_in_flight_thermal_fault()
-                                                            if th_f is not None:
-                                                                raise ThermalFaultError(
-                                                                    th_f
-                                                                ) from th_ab_exc
-                                                            aborted_flag = True
-                                                            abort_mode = th_ab_exc.mode
-                                                            group_failed_or_aborted = True
-                                                            break
-                                                        t_thermal_wait_s += max(
-                                                            0.0, time.monotonic() - tw0
-                                                        )
-                                                        stabilization_reports.append(stab_rep)
-                                                        group_stabilized = stab_rep.stabilized
-                                                        if not _arm_smu_for_group(do_reset=False):
-                                                            group_failed_or_aborted = True
-                                                            break
-                                                        smu_needs_full_dv = True
-                                                        continue
-                                                    elif (
-                                                        th_cfg.drift_during_sweep_policy
-                                                        == "pause_and_restabilize"
-                                                        and retries_left <= 0
-                                                    ):
-                                                        post_th_exc = ThermalFaultError(
-                                                            post_chk.reason
-                                                            or "Thermal drift persisted after "
-                                                            "max retries"
-                                                        )
+                                                            stabilization_reports.append(stab_rep)
+                                                            group_stabilized = stab_rep.stabilized
+                                                            if not _arm_smu_for_group(
+                                                                do_reset=False
+                                                            ):
+                                                                group_failed_or_aborted = True
+                                                                break
+                                                            smu_needs_full_dv = True
+                                                            continue
+                                                        elif (
+                                                            th_cfg.drift_during_sweep_policy
+                                                            == "pause_and_restabilize"
+                                                            and retries_left <= 0
+                                                        ):
+                                                            post_th_exc = ThermalFaultError(
+                                                                post_chk.reason
+                                                                or "Thermal drift persisted after "
+                                                                "max retries"
+                                                            )
+                                                            chunk_drift_ok = False
+                                                        else:
+                                                            chunk_drift_ok = False
+                                                    elif post_chk.drift_fault is not None:
                                                         chunk_drift_ok = False
-                                                    else:
-                                                        chunk_drift_ok = False
+                                                        if post_th_exc is None and (
+                                                            th_cfg.drift_during_sweep_policy
+                                                            == "fail"
+                                                            or (
+                                                                th_cfg.drift_during_sweep_policy
+                                                                == "pause_and_restabilize"
+                                                                and retries_left <= 0
+                                                            )
+                                                        ):
+                                                            post_th_exc = ThermalFaultError(
+                                                                post_chk.drift_fault
+                                                            )
 
                                                 if post_curve_safety_fault is not None:
                                                     if post_curve_control_fault:
@@ -3871,6 +4030,7 @@ class SweepEngine:
                                                 th=th_cfg,
                                                 acq_end_s=acq_end_s,
                                                 acq_end_perf_ns=acq_end_perf_ns,
+                                                setpoint_k=sp_k,
                                             )
                                             post_snap = (
                                                 curve_snaps[-1] if curve_snaps else pre_snap

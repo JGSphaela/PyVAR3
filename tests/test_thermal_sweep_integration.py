@@ -2128,3 +2128,121 @@ def test_rereview_controlled_sweep_aborts_on_control_input_remap_after_final_set
     rec = RunStore.recover(run_dir)
     if "thermal_stabilized" in rec.dataframe.columns:
         assert not bool(rec.dataframe["thermal_stabilized"].fillna(False).any())
+
+
+@pytest.mark.parametrize("case", ("heater_short", "invalid_sensor", "alarm"))
+def test_rereview_restore_safe_setpoint_blocked_after_faulted_setp(
+    tmp_path: Path,
+    case: str,
+) -> None:
+    from pyvar3.instruments import model335_commands as mc
+
+    plan = _thermal_plan(
+        setpoints_k=(300.0, 310.0),
+        abort_policy="restore_safe_setpoint",
+        standby_k=320.0,
+    )
+    assert plan.thermal is not None and plan.thermal.heater_range is None
+    _s, m, _st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m.loops[1].heater_range = 2
+    orig_mq = mt.query
+    orig_mw = mt.write
+    setp_300_done = {"ok": False}
+    injected = {"done": False}
+
+    def _write_hook(cmd: str) -> None:
+        if cmd.strip().startswith("SETP 1,300"):
+            setp_300_done["ok"] = True
+        return orig_mw(cmd)
+
+    def _query_hook(cmd: str) -> str:
+        resp = orig_mq(cmd)
+        if setp_300_done["ok"] and not injected["done"] and cmd.strip() == "TLIMIT? A":
+            injected["done"] = True
+            if case == "heater_short":
+                m.set_heater_status(1, mc.HeaterStatus.SHORT)
+            elif case == "invalid_sensor":
+                m.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+            else:
+                m.set_alarm_status("A", high=True, low=False)
+        return resp
+
+    mt.write = _write_hook  # type: ignore[method-assign]
+    mt.query = _query_hook  # type: ignore[method-assign]
+    expected_msg = {
+        "heater_short": "active heater fault: SHORT",
+        "invalid_sensor": "sensor reading is invalid",
+        "alarm": "active temperature alarm",
+    }[case]
+    with pytest.raises(ThermalFaultError, match=expected_msg) as exc_info:
+        SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / f"standby_block_{case}")
+
+    assert injected["done"] is True
+    assert not any(
+        c.strip().startswith(("SETP 1,310", "SETP 1,320"))
+        for op, c in mt.history
+        if op == "WRITE"
+    )
+    assert m.loops[1].setpoint == pytest.approx(300.0)
+    th_rep = getattr(exc_info.value, "thermal_shutdown_report", None)
+    assert th_rep is not None
+    assert th_rep.confirmed is False
+    assert th_rep.action_taken == "rejected_faulted_feedback"
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "FAILED"
+    assert status["thermal_shutdown_report"]["confirmed"] is False
+    assert status["thermal_shutdown_report"]["action_taken"] == "rejected_faulted_feedback"
+
+
+def test_rereview_controlled_sweep_aborts_on_control_input_remap_at_acquisition_entry(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.instruments import model335_commands as mc
+
+    base_plan = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    assert base_plan.thermal is not None
+    plan = dc_replace(
+        base_plan,
+        thermal=dc_replace(
+            base_plan.thermal,
+            poll_interval_s=0.25,
+            stabilization=dc_replace(
+                base_plan.thermal.stabilization,
+                slope_window_s=1.0,
+                min_slope_span_s=0.25,
+                dwell_s=0.25,
+            ),
+        ),
+    )
+    _s, m, _st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m.sensor_offset_b_k = 10.0  # Sensor A stays on target (300 K); sensor B is 10 K away.
+    orig_exec = sb.execute_inner_sweep
+    remapped = {"done": False}
+
+    def _remap_on_entry(schema, *, cancel_token=None, **kwargs):
+        if not remapped["done"]:
+            remapped["done"] = True
+            m.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        return orig_exec(schema, cancel_token=cancel_token, **kwargs)
+
+    sb.execute_inner_sweep = _remap_on_entry  # type: ignore[method-assign]
+    with pytest.raises(
+        ThermalFaultError, match=r"control input changed to B, expected A"
+    ) as exc_info:
+        SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / "remap_at_acq_entry")
+
+    assert remapped["done"] is True
+    assert m.loops[1].heater_range == 0
+    run_dir = getattr(exc_info.value, "run_dir", None)
+    assert run_dir is not None
+    status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "FAILED"
+    rec = RunStore.recover(run_dir)
+    if "thermal_stabilized" in rec.dataframe.columns:
+        assert not bool(rec.dataframe["thermal_stabilized"].fillna(False).any())
+    if "thermal_drift_ok" in rec.dataframe.columns:
+        assert not bool(rec.dataframe["thermal_drift_ok"].fillna(False).any())

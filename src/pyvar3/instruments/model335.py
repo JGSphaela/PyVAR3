@@ -1620,7 +1620,7 @@ class Model335Backend:
                         self.session.session_generation if self.session.is_open else None
                     )
                     pinned = self.session.transport
-                    _live_ch, reject_action, reject_err = (
+                    live_ch, reject_action, reject_err = (
                         self._revalidate_live_control_config_locked(
                             lp,
                             float(safe_standby_setpoint_k),
@@ -1630,15 +1630,29 @@ class Model335Backend:
                             expected_gen=observed_gen,
                         )
                     )
-                    if reject_action is not None:
+                    if reject_action is not None or live_ch is None:
                         return ThermalShutdownReport(
                             policy=policy,
-                            action_taken=reject_action,
+                            action_taken=reject_action or "rejected_control_config",
                             confirmed=False,
                             errors=(
                                 reject_err
                                 or "Model 335 live control configuration rejected standby SETP",
                             ),
+                        )
+                    try:
+                        self._verify_live_sensor_and_heater_health_locked(
+                            lp,
+                            live_ch,
+                            action_desc=f"before restoring standby setpoint {target_k:g} K",
+                            transport=pinned,
+                        )
+                    except ThermalFaultError as fault_exc:
+                        return ThermalShutdownReport(
+                            policy=policy,
+                            action_taken="rejected_faulted_feedback",
+                            confirmed=False,
+                            errors=(str(fault_exc),),
                         )
                     self._write(mc.cmd_set_setpoint(lp, target_k), transport=pinned)
                     final_sp = mc.parse_float_reading(
@@ -2016,6 +2030,7 @@ class ThermalMonitor:
         *,
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
+        is_write: bool = True,
     ) -> Any:
         self.backend._assert_run_lease_owner(f"ThermalMonitor.{name}")
         cmd: _QueuedThermalCommand | None = None
@@ -2064,13 +2079,14 @@ class ThermalMonitor:
                     cmd.state = "CANCELLED"
                 elif cmd.state == "RUNNING":
                     cmd.state = "TIMED_OUT_IN_FLIGHT"
-                    msg = (
-                        f"Interrupted ({type(inter_exc).__name__}) waiting for Model 335 "
-                        f"control command {name!r} while already in flight; hardware state "
-                        "is indeterminate"
-                    )
-                    with self._cond:
-                        self._indeterminate_writes.append(msg)
+                    if is_write:
+                        msg = (
+                            f"Interrupted ({type(inter_exc).__name__}) waiting for Model 335 "
+                            f"control command {name!r} while already in flight; hardware state "
+                            "is indeterminate"
+                        )
+                        with self._cond:
+                            self._indeterminate_writes.append(msg)
             raise
         with cmd.lock:
             if cmd.state == "COMPLETED":
@@ -2079,21 +2095,42 @@ class ThermalMonitor:
                 return cmd.result
             if cmd.state == "PENDING":
                 cmd.state = "CANCELLED"
-                raise ThermalFaultError(
-                    f"Timed out waiting {timeout_s:.2f}s for Model 335 control command "
-                    f"{name!r}; queued write cancelled before execution"
-                )
-            if cmd.state == "RUNNING":
-                cmd.state = "TIMED_OUT_IN_FLIGHT"
                 msg = (
                     f"Timed out waiting {timeout_s:.2f}s for Model 335 control command "
-                    f"{name!r} while already in flight; hardware state is indeterminate"
+                    f"{name!r}; queued write cancelled before execution"
+                    if is_write
+                    else f"Timed out waiting {timeout_s:.2f}s for Model 335 readback "
+                    f"{name!r} before execution"
                 )
-                with self._cond:
-                    self._indeterminate_writes.append(msg)
                 exc = ThermalFaultError(msg)
                 try:
-                    setattr(exc, "write_indeterminate", True)
+                    setattr(exc, "command_timed_out", True)
+                except Exception:
+                    pass
+                raise exc
+            if cmd.state == "RUNNING":
+                cmd.state = "TIMED_OUT_IN_FLIGHT"
+                if is_write:
+                    msg = (
+                        f"Timed out waiting {timeout_s:.2f}s for Model 335 control command "
+                        f"{name!r} while already in flight; hardware state is indeterminate"
+                    )
+                    with self._cond:
+                        self._indeterminate_writes.append(msg)
+                    exc = ThermalFaultError(msg)
+                    try:
+                        setattr(exc, "write_indeterminate", True)
+                        setattr(exc, "command_timed_out", True)
+                    except Exception:
+                        pass
+                    raise exc
+                msg = (
+                    f"Timed out waiting {timeout_s:.2f}s for Model 335 readback "
+                    f"{name!r} while in flight"
+                )
+                exc = ThermalFaultError(msg)
+                try:
+                    setattr(exc, "command_timed_out", True)
                 except Exception:
                     pass
                 raise exc
@@ -2174,6 +2211,7 @@ class ThermalMonitor:
         *,
         require_closed_loop: bool = True,
         timeout_s: float = 10.0,
+        pre_exec_check: Callable[[], None] | None = None,
     ) -> tuple[mc.OutputControlMode, str | None]:
         return self._run_command(
             f"OUTMODE? {loop}",
@@ -2183,6 +2221,8 @@ class ThermalMonitor:
                 require_closed_loop=require_closed_loop,
             ),
             timeout_s=timeout_s,
+            pre_exec_check=pre_exec_check,
+            is_write=False,
         )
 
     def apply_abort_policy(

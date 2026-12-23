@@ -398,3 +398,156 @@ def test_rereview_stabilizer_fails_on_remapped_control_channel_or_non_pid_mode()
     assert stab_mode.dwell_resets == 1
     assert stab_mode._dwell_start_s is None
     assert len(stab_mode._window) == 0
+
+
+def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_mapping_check(
+) -> None:
+    import time
+
+    class _StubMonitor:
+        control_loop = 1
+
+        def __init__(self, *, verify_delay_s: float, feed_continuously: bool = False) -> None:
+            self._verify_delay_s = verify_delay_s
+            self._feed_continuously = feed_continuously
+            self._lock = threading.Lock()
+            self._cond = threading.Condition(self._lock)
+            self._snaps: list[ThermalSnapshot] = []
+            self._seq = 0
+            self.verify_calls = 0
+
+        def push(self) -> None:
+            with self._cond:
+                self._seq += 1
+                now_s = time.monotonic()
+                self._snaps.append(_snap(self._seq, now_s, 100.0))
+                self._cond.notify_all()
+
+        def get_latest_snapshot(self) -> ThermalSnapshot | None:
+            with self._lock:
+                return self._snaps[-1] if self._snaps else None
+
+        def wait_for_fresh_snapshot(
+            self,
+            *,
+            after_sequence_id: int,
+            timeout_s: float,
+            wake_event: threading.Event | None = None,
+        ) -> ThermalSnapshot | None:
+            deadline = time.monotonic() + timeout_s
+            with self._cond:
+                while True:
+                    if self._snaps and self._snaps[-1].sequence_id > after_sequence_id:
+                        return self._snaps[-1]
+                    if wake_event is not None and wake_event.is_set():
+                        return None
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return None
+                    self._cond.wait(timeout=min(rem, 0.02))
+
+        def get_snapshots_since(self, after_sequence_id: int) -> tuple[list[ThermalSnapshot], bool]:
+            with self._lock:
+                return ([s for s in self._snaps if s.sequence_id > after_sequence_id], False)
+
+        def verify_live_control_mapping(
+            self,
+            loop: int,
+            expected_channel: str,
+            *,
+            require_closed_loop: bool = True,
+            timeout_s: float = 10.0,
+        ) -> tuple[OutputControlMode, str | None]:
+            self.verify_calls += 1
+            if self.verify_calls == 1 and self._verify_delay_s > 0.0:
+                time.sleep(self._verify_delay_s)
+            return (OutputControlMode.CLOSED_LOOP_PID, expected_channel)
+
+    # Case A1: Stub monitor ignores timeout_s; reply arrives past 150 ms deadline -> timeout.
+    pol_deadline = ThermalStabilizationPolicy(
+        tolerance_k=0.5,
+        max_slope_k_per_min=10.0,
+        slope_window_s=0.08,
+        min_slope_samples=2,
+        min_slope_span_s=0.01,
+        dwell_s=0.01,
+        timeout_s=0.15,
+        max_sample_age_s=0.10,
+        require_ramp_complete=False,
+        max_consecutive_comm_errors=3,
+    )
+    stub_overrun = _StubMonitor(verify_delay_s=0.22)
+    stop_feed = threading.Event()
+
+    def _feed(mon: _StubMonitor, interval_s: float, stop_ev: threading.Event) -> None:
+        while not stop_ev.is_set():
+            mon.push()
+            stop_ev.wait(interval_s)
+
+    feeder = threading.Thread(target=_feed, args=(stub_overrun, 0.01, stop_feed), daemon=True)
+    feeder.start()
+    try:
+        with pytest.raises(ThermalTimeoutError, match="during live control mapping check"):
+            wait_for_stabilization(stub_overrun, 100.0, pol_deadline, control_channel="A")
+        assert stub_overrun.verify_calls == 1
+    finally:
+        stop_feed.set()
+        feeder.join(timeout=2.0)
+
+    # Case A2: Real ThermalMonitor with slow OUTMODE? readback translates timeout to
+    # ThermalTimeoutError without polluting indeterminate_writes.
+    emu = Model335Emulator(initial_temp_k=100.0, noise_sigma_k=0.0)
+    backend = Model335Backend(
+        "sim://m335-verify-deadline",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend.connect()
+    backend.discover_inventory()
+    release_verify = threading.Event()
+    orig_verify = backend.verify_live_control_mapping
+
+    def _slow_real_verify(*args, **kwargs):
+        release_verify.wait(timeout=0.25)
+        return orig_verify(*args, **kwargs)
+
+    backend.verify_live_control_mapping = _slow_real_verify  # type: ignore[method-assign]
+    mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.01)
+    mon.start()
+    try:
+        with pytest.raises(ThermalTimeoutError, match="during live control mapping check"):
+            wait_for_stabilization(mon, 100.0, pol_deadline, control_channel="A")
+        assert mon.indeterminate_writes == ()
+    finally:
+        release_verify.set()
+        backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
+        mon.stop(timeout_s=2.0)
+        backend.close()
+
+    # Case B: Readback finishes within timeout_s but pushes pre-readback sample past
+    # max_sample_age_s -> resets dwell and waits for fresh post-readback samples.
+    pol_age = ThermalStabilizationPolicy(
+        tolerance_k=0.5,
+        max_slope_k_per_min=10.0,
+        slope_window_s=0.08,
+        min_slope_samples=2,
+        min_slope_span_s=0.01,
+        dwell_s=0.02,
+        timeout_s=1.0,
+        max_sample_age_s=0.08,
+        require_ramp_complete=False,
+        max_consecutive_comm_errors=3,
+    )
+    stub_stale = _StubMonitor(verify_delay_s=0.12)
+    stop_feed2 = threading.Event()
+    feeder2 = threading.Thread(target=_feed, args=(stub_stale, 0.01, stop_feed2), daemon=True)
+    feeder2.start()
+    try:
+        rep = wait_for_stabilization(stub_stale, 100.0, pol_age, control_channel="A")
+        assert rep.stabilized is True
+        assert stub_stale.verify_calls >= 2
+        assert rep.dwell_resets >= 1
+        assert rep.last_reset_reason is not None
+        assert rep.last_reset_reason.startswith("stale_sample_after_mapping_check:")
+    finally:
+        stop_feed2.set()
+        feeder2.join(timeout=2.0)

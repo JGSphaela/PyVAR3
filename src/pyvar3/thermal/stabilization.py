@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
@@ -490,6 +491,7 @@ def wait_for_stabilization(
                     )
 
             if final_step is not None and final_step.stabilized and final_snap is not None:
+                reading = final_snap.readings[norm_ch]
                 if hasattr(monitor, "verify_live_control_mapping"):
                     if cancel_token is not None and cancel_token.is_cancelled:
                         raise MeasurementAbortedError(
@@ -497,19 +499,74 @@ def wait_for_stabilization(
                             f"({cancel_token.mode.value})",
                             mode=cancel_token.mode.value,
                         )
-                    monitor.verify_live_control_mapping(
-                        monitor.control_loop,
-                        norm_ch,
-                        require_closed_loop=True,
-                        timeout_s=min(max(0.5, deadline - time.monotonic()), 10.0),
-                    )
+                    rem_verify = deadline - time.monotonic()
+                    if rem_verify <= 0.0:
+                        raise ThermalTimeoutError(
+                            f"Thermal stabilization to {setpoint_k:g} K timed out after "
+                            f"{policy.timeout_s:.1f}s before live control mapping check "
+                            f"(last state={last_reason}, dwell_resets={stabilizer.dwell_resets})"
+                        )
+                    verify_kwargs: dict[str, Any] = {
+                        "require_closed_loop": True,
+                        "timeout_s": min(rem_verify, 10.0),
+                    }
+                    if cancel_token is not None:
+                        def _cancel_guard() -> None:
+                            if cancel_token.is_cancelled:
+                                raise MeasurementAbortedError(
+                                    f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                                    f"({cancel_token.mode.value})",
+                                    mode=cancel_token.mode.value,
+                                )
+
+                        try:
+                            if (
+                                "pre_exec_check"
+                                in inspect.signature(
+                                    monitor.verify_live_control_mapping
+                                ).parameters
+                            ):
+                                verify_kwargs["pre_exec_check"] = _cancel_guard
+                        except (TypeError, ValueError):
+                            pass
+                    try:
+                        monitor.verify_live_control_mapping(
+                            monitor.control_loop,
+                            norm_ch,
+                            **verify_kwargs,
+                        )
+                    except ThermalFaultError as verify_exc:
+                        if (
+                            getattr(verify_exc, "command_timed_out", False)
+                            and time.monotonic() >= deadline
+                        ):
+                            raise ThermalTimeoutError(
+                                f"Thermal stabilization to {setpoint_k:g} K timed out after "
+                                f"{policy.timeout_s:.1f}s during live control mapping check "
+                                f"(last state={last_reason}, "
+                                f"dwell_resets={stabilizer.dwell_resets})"
+                            ) from verify_exc
+                        raise
                     if cancel_token is not None and cancel_token.is_cancelled:
                         raise MeasurementAbortedError(
                             f"Thermal stabilization to {setpoint_k:g} K cancelled "
                             f"({cancel_token.mode.value})",
                             mode=cancel_token.mode.value,
                         )
-                reading = final_snap.readings[norm_ch]
+                    post_verify_now = time.monotonic()
+                    if post_verify_now >= deadline:
+                        raise ThermalTimeoutError(
+                            f"Thermal stabilization to {setpoint_k:g} K timed out after "
+                            f"{policy.timeout_s:.1f}s during live control mapping check "
+                            f"(last state={last_reason}, dwell_resets={stabilizer.dwell_resets})"
+                        )
+                    post_age_s = post_verify_now - reading.monotonic_s
+                    if post_age_s > policy.max_sample_age_s:
+                        stale_step = stabilizer.reset_dwell_for_gap(
+                            f"stale_sample_after_mapping_check:{post_age_s:.2f}s"
+                        )
+                        last_reason = stale_step.reason
+                        continue
                 return stabilizer.build_report(
                     elapsed_s=max(0.0, time.monotonic() - t0),
                     last_temp_k=reading.temperature_k,

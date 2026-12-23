@@ -2005,3 +2005,118 @@ def test_rereview_poll_once_tracks_live_outmode_and_invalidates_monitor_out() ->
         snap_mon = backend.poll_once(monitor_channels=("A", "B"), control_loop=1)
         assert snap_mon.control_mode == mc.OutputControlMode.MONITOR_OUT
         assert 1 not in backend._verified_heater_loops
+
+
+def test_rereview_restore_safe_setpoint_blocks_sensor_alarm_invalid_reading_and_heater_faults(
+) -> None:
+    emu = Model335Emulator(initial_temp_k=300.0, tlimit_a_k=400.0)
+    tr = MockVisaTransport(emu)
+    orig_query = tr.query
+    overrides: dict[str, str] = {}
+
+    def _query_hook(cmd: str) -> str:
+        c = cmd.strip()
+        if c in overrides:
+            return overrides[c]
+        return orig_query(cmd)
+
+    tr.query = _query_hook  # type: ignore[method-assign]
+    backend = Model335Backend("sim://m335-standby-faults", transport_factory=lambda _r, _t: tr)
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0, 320.0), min_temp_k=2.0, max_temp_k=350.0
+        )
+
+        # Active temperature alarm blocks standby SETP.
+        emu.set_alarm_status("A", high=True, low=False)
+        rep_alarm = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_alarm.confirmed is False
+        assert rep_alarm.action_taken == "rejected_faulted_feedback"
+        assert any("active temperature alarm" in e for e in rep_alarm.errors)
+        emu.set_alarm_status("A", high=False, low=False)
+
+        # Invalid sensor reading status (INVALID_READING and TEMP_OVERRANGE).
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        rep_inv = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_inv.confirmed is False
+        assert rep_inv.action_taken == "rejected_faulted_feedback"
+        assert any("sensor reading is invalid" in e for e in rep_inv.errors)
+
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.TEMP_OVERRANGE))
+        rep_ovr = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_ovr.confirmed is False
+        assert rep_ovr.action_taken == "rejected_faulted_feedback"
+        assert any("TEMP_OVERRANGE" in e for e in rep_ovr.errors)
+        emu.set_rdgst("A", 0)
+
+        # Non-positive KRDG? reading blocks standby SETP.
+        overrides["KRDG? A"] = "+000.000"
+        rep_zero = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_zero.confirmed is False
+        assert rep_zero.action_taken == "rejected_faulted_feedback"
+        assert any("sensor reading is invalid" in e for e in rep_zero.errors)
+        overrides.clear()
+
+        # Live HTRST? SHORT blocks standby SETP and latches in software.
+        emu.set_heater_status(1, mc.HeaterStatus.SHORT)
+        rep_short = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_short.confirmed is False
+        assert rep_short.action_taken == "rejected_faulted_feedback"
+        assert any("active heater fault: SHORT" in e for e in rep_short.errors)
+        assert emu.loops[1].heater_status == mc.HeaterStatus.NO_ERROR
+        assert backend._latched_heater_status[1] == mc.HeaterStatus.SHORT
+
+        rep_latched = backend.apply_abort_policy(
+            "restore_safe_setpoint", 1, safe_standby_setpoint_k=320.0, expected_channel="A"
+        )
+        assert rep_latched.confirmed is False
+        assert rep_latched.action_taken == "rejected_faulted_feedback"
+        assert any("latched heater fault: SHORT" in e for e in rep_latched.errors)
+
+        assert not any(c.strip().startswith("SETP 1,320") for op, c in tr.history if op == "WRITE")
+        assert emu.loops[1].setpoint == pytest.approx(300.0)
+
+        # Zero-range shutdown remains available despite invalid sensor & latched heater fault.
+        emu.set_rdgst("A", int(mc.ThermalReadingStatusFlag.INVALID_READING))
+        emu.loops[1].heater_range = 2
+        rep_off = backend.apply_abort_policy("disable_heater", 1)
+        assert rep_off.confirmed is True
+        assert emu.loops[1].heater_range == 0
+
+        # Timed-out read-only verify_live_control_mapping must not record indeterminate writes.
+        emu.set_rdgst("A", 0)
+        backend._latched_heater_status[1] = mc.HeaterStatus.NO_ERROR
+        entered = threading.Event()
+        release = threading.Event()
+        orig_verify = backend.verify_live_control_mapping
+
+        def _slow_verify(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=2.0)
+            return orig_verify(*args, **kwargs)
+
+        backend.verify_live_control_mapping = _slow_verify  # type: ignore[method-assign]
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.05)
+        mon.start()
+        try:
+            with pytest.raises(ThermalFaultError) as exc_info:
+                mon.verify_live_control_mapping(1, "A", timeout_s=0.08)
+            assert entered.is_set() is True
+            assert getattr(exc_info.value, "command_timed_out", False) is True
+            assert getattr(exc_info.value, "write_indeterminate", False) is False
+            assert mon.indeterminate_writes == ()
+        finally:
+            release.set()
+            backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)

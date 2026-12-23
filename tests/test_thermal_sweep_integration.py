@@ -2971,3 +2971,37 @@ def test_rereview_acq_time_classification_catches_late_drift_and_ignores_post_cu
     assert in_c[0].readings["B"].temperature_k == 290.0
     assert [s.sequence_id for s in post_c] == [2, 3, 4]
     assert post_c[0].readings["B"].temperature_k == 350.0
+
+    # Same monotonic tick (Windows Python 3.11 GetTickCount64 equality): perf_ns breaks the tie.
+    same_tick_post = _mk_s(
+        5,
+        {
+            "A": dc_replace(
+                _mk_r("A", 2.0, 308.0, 5), started_perf_ns=2_000_000_500
+            )
+        },
+        start_s=2.0,
+        end_s=2.0,
+    )
+    same_tick_post = dc_replace(same_tick_post, poll_started_perf_ns=2_000_000_400)
+    same_tick_in = _mk_s(
+        6,
+        {
+            "A": dc_replace(
+                _mk_r("A", 2.0, 300.1, 6), started_perf_ns=1_999_999_500
+            )
+        },
+        start_s=2.0,
+        end_s=2.0,
+    )
+    same_tick_in = dc_replace(same_tick_in, poll_started_perf_ns=1_999_999_400)
+    th_single = dc_replace(plan_a.thermal, monitor_channels=("A",))
+    in_st, post_st = _partition_curve_thermal_snapshots(
+        (same_tick_post, same_tick_in),
+        pre_snap=None,
+        th=th_single,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert [s.sequence_id for s in in_st] == [6]
+    assert [s.sequence_id for s in post_st] == [5]

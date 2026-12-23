@@ -142,6 +142,8 @@ class ThermalReading:
     alarm_high: bool = False
     alarm_low: bool = False
     completed_monotonic_s: float | None = None
+    started_perf_ns: int | None = None
+    completed_perf_ns: int | None = None
 
     @property
     def alarm_active(self) -> bool:
@@ -163,6 +165,8 @@ class ThermalReading:
             "timestamp_utc": self.timestamp_utc,
             "monotonic_s": self.monotonic_s,
             "completed_monotonic_s": self.completed_monotonic_s,
+            "started_perf_ns": self.started_perf_ns,
+            "completed_perf_ns": self.completed_perf_ns,
             "sequence_id": self.sequence_id,
         }
 
@@ -192,6 +196,7 @@ class ThermalSnapshot:
     control_mode: mc.OutputControlMode | None = None
     observed_control_mapping: tuple[mc.OutputControlMode, str | None] | None = None
     poll_started_monotonic_s: float | None = None
+    poll_started_perf_ns: int | None = None
 
     def live_control_mapping(
         self,
@@ -208,6 +213,7 @@ class ThermalSnapshot:
             "captured_utc": self.captured_utc,
             "captured_monotonic_s": self.captured_monotonic_s,
             "poll_started_monotonic_s": self.poll_started_monotonic_s,
+            "poll_started_perf_ns": self.poll_started_perf_ns,
             "sequence_id": self.sequence_id,
             "readings": {ch: r.to_dict() for ch, r in sorted(self.readings.items())},
             "control_loop": self.control_loop,
@@ -368,6 +374,7 @@ class Model335Backend:
             tuple[mc.OutputControlMode, str | None] | None
         ) = None
         self._last_poll_started_monotonic_s: float | None = None
+        self._last_poll_started_perf_ns: int | None = None
 
     def _clear_verified_heater_cache(self, *, clear_inventory: bool = False) -> None:
         with self._verified_cache_lock:
@@ -510,6 +517,12 @@ class Model335Backend:
         with self._io_lock:
             obs = self._last_poll_started_monotonic_s
             self._last_poll_started_monotonic_s = None
+            return obs
+
+    def _pop_last_poll_started_perf_ns(self) -> int | None:
+        with self._io_lock:
+            obs = self._last_poll_started_perf_ns
+            self._last_poll_started_perf_ns = None
             return obs
 
     def _authorize_monitor_tid(self, tid: int) -> None:
@@ -1469,7 +1482,9 @@ class Model335Backend:
             self._sequence_id += 1
             seq = self._sequence_id
             poll_start_s = time.monotonic()
+            poll_start_perf_ns = time.perf_counter_ns()
             self._last_poll_started_monotonic_s = poll_start_s
+            self._last_poll_started_perf_ns = poll_start_perf_ns
             self._last_poll_observed_alarms = {}
             self._last_poll_observed_control_mapping = None
             readings: dict[str, ThermalReading] = {}
@@ -1478,9 +1493,11 @@ class Model335Backend:
                 ch = mc.normalize_channel(raw_ch)
                 # Timestamp conservatively before KRDG? so slow status queries never mask age.
                 mono_s = time.monotonic()
+                mono_perf_ns = time.perf_counter_ns()
                 utc_s = datetime.now(timezone.utc).isoformat()
                 raw_k = self._query(mc.cmd_kelvin_reading(ch), transport=pinned)
                 krdg_done_s = time.monotonic()
+                krdg_done_perf_ns = time.perf_counter_ns()
                 raw_st = self._query(mc.cmd_reading_status(ch), transport=pinned)
                 raw_al = self._query(mc.cmd_query_alarm_status(ch), transport=pinned)
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
@@ -1503,6 +1520,8 @@ class Model335Backend:
                     alarm_high=alarm_high,
                     alarm_low=alarm_low,
                     completed_monotonic_s=krdg_done_s,
+                    started_perf_ns=mono_perf_ns,
+                    completed_perf_ns=krdg_done_perf_ns,
                 )
 
             ctrl_mode, ctrl_in, _pu = mc.parse_outmode(
@@ -1554,6 +1573,7 @@ class Model335Backend:
             self._last_poll_observed_alarms.clear()
             self._last_poll_observed_control_mapping = None
             self._last_poll_started_monotonic_s = None
+            self._last_poll_started_perf_ns = None
 
             return ThermalSnapshot(
                 captured_utc=datetime.now(timezone.utc).isoformat(),
@@ -1577,6 +1597,7 @@ class Model335Backend:
                 control_mode=ctrl_mode,
                 observed_control_mapping=(ctrl_mode, ctrl_ch),
                 poll_started_monotonic_s=poll_start_s,
+                poll_started_perf_ns=poll_start_perf_ns,
             )
 
     def apply_abort_policy(
@@ -1925,6 +1946,7 @@ class ThermalMonitor:
         self._cmd_queue: queue.Queue[_QueuedThermalCommand] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._in_flight_poll_started_monotonic_s: float | None = None
+        self._in_flight_poll_started_perf_ns: int | None = None
 
     @property
     def is_running(self) -> bool:
@@ -2045,12 +2067,17 @@ class ThermalMonitor:
 
     def get_snapshots_since_with_in_flight(
         self, after_sequence_id: int
-    ) -> tuple[tuple[ThermalSnapshot, ...], bool, float | None]:
-        """Atomically return ``(snapshots, overflowed, in_flight_poll_started_monotonic_s)``."""
+    ) -> tuple[tuple[ThermalSnapshot, ...], bool, float | None, int | None]:
+        """Atomically return ``(snapshots, overflowed, in_flight_mono_s, in_flight_perf_ns)``."""
         with self._cond:
             snaps = tuple(s for s in self._history if s.sequence_id > after_sequence_id)
             overflowed = self._history_evicted_before_seq > after_sequence_id
-            return snaps, overflowed, self._in_flight_poll_started_monotonic_s
+            return (
+                snaps,
+                overflowed,
+                self._in_flight_poll_started_monotonic_s,
+                self._in_flight_poll_started_perf_ns,
+            )
 
     def get_latest_reading(self, channel: str) -> ThermalReading | None:
         """Return latest cached immutable reading for ``channel`` WITHOUT transport I/O."""
@@ -2439,6 +2466,7 @@ class ThermalMonitor:
             self._history.append(snap)
             self._latest = snap
             self._in_flight_poll_started_monotonic_s = None
+            self._in_flight_poll_started_perf_ns = None
             self._cond.notify_all()
         cb = self._on_snapshot
         if cb is not None:
@@ -2465,8 +2493,10 @@ class ThermalMonitor:
                     break
 
                 poll_start_loop = time.monotonic()
+                poll_start_perf_loop = time.perf_counter_ns()
                 with self._cond:
                     self._in_flight_poll_started_monotonic_s = poll_start_loop
+                    self._in_flight_poll_started_perf_ns = poll_start_perf_loop
                 try:
                     snap = self.backend.poll_once(
                         monitor_channels=self.monitor_channels,
@@ -2487,6 +2517,7 @@ class ThermalMonitor:
                     obs_alarms = self.backend._pop_last_poll_observed_alarms()
                     obs_mapping = self.backend._pop_last_poll_observed_control_mapping()
                     obs_poll_start = self.backend._pop_last_poll_started_monotonic_s()
+                    obs_poll_perf = self.backend._pop_last_poll_started_perf_ns()
                     prev_snap = self._latest
                     if obs_mapping is not None:
                         err_ctrl_mode, err_ctrl_ch = obs_mapping
@@ -2517,11 +2548,15 @@ class ThermalMonitor:
                         poll_started_monotonic_s=(
                             obs_poll_start if obs_poll_start is not None else poll_start_loop
                         ),
+                        poll_started_perf_ns=(
+                            obs_poll_perf if obs_poll_perf is not None else poll_start_perf_loop
+                        ),
                     )
                     self._publish_snapshot(err_snap)
                 finally:
                     with self._cond:
                         self._in_flight_poll_started_monotonic_s = None
+                        self._in_flight_poll_started_perf_ns = None
 
                 deadline = cycle_t0 + self.poll_interval_s
                 while not stop_ev.is_set():

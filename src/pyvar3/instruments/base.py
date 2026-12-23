@@ -239,6 +239,8 @@ class SweepExecutionOutcome:
     readback_parse_s: float = 0.0
     acquisition_start_monotonic_s: float | None = None
     acquisition_end_monotonic_s: float | None = None
+    acquisition_start_perf_ns: int | None = None
+    acquisition_end_perf_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1800,6 +1802,7 @@ class SMUInstrumentBackend(ABC):
 
         def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
             now_c = time.monotonic()
+            now_perf_ns = time.perf_counter_ns()
             return SweepExecutionOutcome(
                 parsed=parse_sweep_response("", parse_schema, raw_bytes=b""),
                 aborted_by_user=True,
@@ -1812,6 +1815,8 @@ class SMUInstrumentBackend(ABC):
                 abort_escalated_to_device_clear=False,
                 acquisition_start_monotonic_s=now_c,
                 acquisition_end_monotonic_s=now_c,
+                acquisition_start_perf_ns=now_perf_ns,
+                acquisition_end_perf_ns=now_perf_ns,
             )
 
         if token.is_cancelled:
@@ -1839,6 +1844,7 @@ class SMUInstrumentBackend(ABC):
         )
 
         start_t = time.monotonic()
+        start_perf_ns = time.perf_counter_ns()
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
         abort_attempted_in_try = False
@@ -2017,6 +2023,7 @@ class SMUInstrumentBackend(ABC):
         if aborted_by_user:
             self._interrupt_active_operation()
             readback_t0 = time.monotonic()
+            readback_perf_ns = time.perf_counter_ns()
             abort_acquisition_s = max(0.0, readback_t0 - start_t)
             if not self._last_abort_command_ack or self._last_abort_fatal_stb_errors:
                 self._armed_session_generation = None
@@ -2076,6 +2083,8 @@ class SMUInstrumentBackend(ABC):
                     readback_parse_s=max(0.0, time.monotonic() - readback_t0),
                     acquisition_start_monotonic_s=start_t,
                     acquisition_end_monotonic_s=readback_t0,
+                    acquisition_start_perf_ns=start_perf_ns,
+                    acquisition_end_perf_ns=readback_perf_ns,
                 )
 
             try:
@@ -2193,11 +2202,14 @@ class SMUInstrumentBackend(ABC):
                 readback_parse_s=max(0.0, time.monotonic() - readback_t0),
                 acquisition_start_monotonic_s=start_t,
                 acquisition_end_monotonic_s=readback_t0,
+                acquisition_start_perf_ns=start_perf_ns,
+                acquisition_end_perf_ns=readback_perf_ns,
             )
 
         # Normal XE completion (or WM 2 auto-abort code 227): keep _unresolved_operation
         # active through error query, NUB?, payload readback, post-read STB, and parsing.
         readback_t0 = time.monotonic()
+        readback_perf_ns = time.perf_counter_ns()
         acquisition_s = max(0.0, readback_t0 - start_t)
         all_codes: list[int] = []
         auto_aborted = False
@@ -2482,6 +2494,8 @@ class SMUInstrumentBackend(ABC):
             readback_parse_s=max(0.0, time.monotonic() - readback_t0),
             acquisition_start_monotonic_s=start_t,
             acquisition_end_monotonic_s=readback_t0,
+            acquisition_start_perf_ns=start_perf_ns,
+            acquisition_end_perf_ns=readback_perf_ns,
         )
 
     def _interrupt_active_operation(self) -> None:

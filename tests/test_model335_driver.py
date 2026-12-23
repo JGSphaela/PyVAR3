@@ -2112,8 +2112,9 @@ def test_rereview_restore_safe_setpoint_blocks_sensor_alarm_invalid_reading_and_
         mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.05)
         mon.start()
         try:
+            assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
             with pytest.raises(ThermalFaultError) as exc_info:
-                mon.verify_live_control_mapping(1, "A", timeout_s=0.08)
+                mon.verify_live_control_mapping(1, "A", timeout_s=0.25)
             assert entered.is_set() is True
             assert getattr(exc_info.value, "command_timed_out", False) is True
             assert getattr(exc_info.value, "write_indeterminate", False) is False

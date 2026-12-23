@@ -370,12 +370,25 @@ def _check_thermal_snapshot(
     )
 
 
+def _ts_le_boundary(
+    sample_mono_s: float,
+    sample_perf_ns: int | None,
+    *,
+    boundary_mono_s: float,
+    boundary_perf_ns: int | None,
+) -> bool:
+    if sample_perf_ns is not None and boundary_perf_ns is not None:
+        return sample_perf_ns <= boundary_perf_ns
+    return sample_mono_s <= boundary_mono_s
+
+
 def _partition_curve_thermal_snapshots(
     snaps: Sequence[ThermalSnapshot],
     *,
     pre_snap: ThermalSnapshot | None,
     th: ThermalPlanConfig,
     acq_end_s: float,
+    acq_end_perf_ns: int | None = None,
 ) -> tuple[tuple[ThermalSnapshot, ...], tuple[ThermalSnapshot, ...]]:
     """Split snapshots into (in_curve_snaps, post_curve_safety_snaps) by acquisition time."""
     latest_in_curve_readings: dict[str, ThermalReading] = {}
@@ -393,8 +406,14 @@ def _partition_curve_thermal_snapshots(
             if snap.poll_started_monotonic_s is not None
             else snap.captured_monotonic_s
         )
+        snap_in_curve = _ts_le_boundary(
+            s_start,
+            snap.poll_started_perf_ns,
+            boundary_mono_s=acq_end_s,
+            boundary_perf_ns=acq_end_perf_ns,
+        )
         if not snap.comm_ok:
-            if s_start <= acq_end_s:
+            if snap_in_curve:
                 in_curve.append(snap)
                 post_safety.append(snap)
             else:
@@ -404,15 +423,21 @@ def _partition_curve_thermal_snapshots(
         in_ch_readings = {
             ch: snap.readings[ch]
             for ch in th.monitor_channels
-            if ch in snap.readings and snap.readings[ch].monotonic_s <= acq_end_s
+            if ch in snap.readings
+            and _ts_le_boundary(
+                snap.readings[ch].monotonic_s,
+                snap.readings[ch].started_perf_ns,
+                boundary_mono_s=acq_end_s,
+                boundary_perf_ns=acq_end_perf_ns,
+            )
         }
         post_ch_readings = {
             ch: snap.readings[ch]
             for ch in th.monitor_channels
-            if ch in snap.readings and snap.readings[ch].monotonic_s > acq_end_s
+            if ch in snap.readings and ch not in in_ch_readings
         }
         missing_in_curve = (
-            any(ch not in snap.readings for ch in th.monitor_channels) and s_start <= acq_end_s
+            any(ch not in snap.readings for ch in th.monitor_channels) and snap_in_curve
         )
         if not in_ch_readings and not missing_in_curve:
             post_safety.append(snap)
@@ -2983,6 +3008,7 @@ class SweepEngine:
                                         on_xe_in_flight=on_xe_in_flight,
                                     )
                                     curve_call_end_s = time.monotonic()
+                                    curve_call_end_perf_ns = time.perf_counter_ns()
                                     acq_start_s = (
                                         outcome.acquisition_start_monotonic_s
                                         if outcome.acquisition_start_monotonic_s is not None
@@ -2992,6 +3018,11 @@ class SweepEngine:
                                         outcome.acquisition_end_monotonic_s
                                         if outcome.acquisition_end_monotonic_s is not None
                                         else curve_call_end_s
+                                    )
+                                    acq_end_perf_ns = (
+                                        outcome.acquisition_end_perf_ns
+                                        if outcome.acquisition_end_perf_ns is not None
+                                        else curve_call_end_perf_ns
                                     )
                                     _ = acq_start_s
                                     t_acquisition_s += outcome.acquisition_s
@@ -3066,6 +3097,7 @@ class SweepEngine:
                                             tuple[ThermalSnapshot, ...],
                                             bool,
                                             float | None,
+                                            int | None,
                                         ]:
                                             if hasattr(
                                                 thermal_monitor,
@@ -3078,7 +3110,7 @@ class SweepEngine:
                                             snaps_only, ovf_only = (
                                                 thermal_monitor.get_snapshots_since(pre_seq)
                                             )
-                                            return snaps_only, ovf_only, None
+                                            return snaps_only, ovf_only, None, None
 
                                         shutdown_unconfirmed = (
                                             shutdown_report is not None
@@ -3177,12 +3209,20 @@ class SweepEngine:
                                                     chunk_stabilized = False
 
                                             if not verify_aborted and post_th_exc is None:
-                                                all_snaps, all_overflowed, in_flight_start = (
-                                                    _fetch_since_pre()
-                                                )
+                                                (
+                                                    all_snaps,
+                                                    all_overflowed,
+                                                    in_flight_start,
+                                                    in_flight_perf_ns,
+                                                ) = _fetch_since_pre()
                                                 if (
                                                     in_flight_start is not None
-                                                    and in_flight_start <= acq_end_s
+                                                    and _ts_le_boundary(
+                                                        in_flight_start,
+                                                        in_flight_perf_ns,
+                                                        boundary_mono_s=acq_end_s,
+                                                        boundary_perf_ns=acq_end_perf_ns,
+                                                    )
                                                     and hasattr(
                                                         thermal_monitor,
                                                         "wait_for_fresh_snapshot",
@@ -3213,7 +3253,12 @@ class SweepEngine:
                                                     try:
                                                         while (
                                                             in_flight_start is not None
-                                                            and in_flight_start <= acq_end_s
+                                                            and _ts_le_boundary(
+                                                                in_flight_start,
+                                                                in_flight_perf_ns,
+                                                                boundary_mono_s=acq_end_s,
+                                                                boundary_perf_ns=acq_end_perf_ns,
+                                                            )
                                                             and run_token.mode == CancelMode.NONE
                                                             and _get_in_flight_thermal_fault()
                                                             is None
@@ -3237,6 +3282,7 @@ class SweepEngine:
                                                                 all_snaps,
                                                                 all_overflowed,
                                                                 in_flight_start,
+                                                                in_flight_perf_ns,
                                                             ) = _fetch_since_pre()
                                                     finally:
                                                         unreg_drain()
@@ -3252,7 +3298,12 @@ class SweepEngine:
 
                                                 unresolved_in_curve_poll = bool(
                                                     in_flight_start is not None
-                                                    and in_flight_start <= acq_end_s
+                                                    and _ts_le_boundary(
+                                                        in_flight_start,
+                                                        in_flight_perf_ns,
+                                                        boundary_mono_s=acq_end_s,
+                                                        boundary_perf_ns=acq_end_perf_ns,
+                                                    )
                                                 )
                                                 curve_snaps, post_safety_snaps = (
                                                     _partition_curve_thermal_snapshots(
@@ -3260,6 +3311,7 @@ class SweepEngine:
                                                         pre_snap=pre_snap,
                                                         th=th_cfg,
                                                         acq_end_s=acq_end_s,
+                                                        acq_end_perf_ns=acq_end_perf_ns,
                                                     )
                                                 )
                                                 post_snap = (
@@ -3403,6 +3455,7 @@ class SweepEngine:
                                                         pre_snap=pre_snap,
                                                         th=th_cfg,
                                                         acq_end_s=acq_end_s,
+                                                        acq_end_perf_ns=acq_end_perf_ns,
                                                     )
                                                 )
                                                 post_snap = (
@@ -3552,6 +3605,7 @@ class SweepEngine:
                                                 pre_snap=pre_snap,
                                                 th=th_cfg,
                                                 acq_end_s=acq_end_s,
+                                                acq_end_perf_ns=acq_end_perf_ns,
                                             )
                                             post_snap = (
                                                 curve_snaps[-1] if curve_snaps else pre_snap

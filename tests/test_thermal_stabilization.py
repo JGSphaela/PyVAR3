@@ -411,13 +411,22 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
             self._verify_delay_s = verify_delay_s
             self._snaps: list[ThermalSnapshot] = []
             self._seq = 0
+            self._last_t: float | None = None
             self.verify_calls = 0
 
         def _push_burst(self) -> ThermalSnapshot:
             now_s = time.monotonic()
-            for offset_s in (-0.02, -0.01, 0.0):
+            if self._last_t is None or (now_s - 0.04) > self._last_t:
+                for offset_s in (-0.04, -0.02, 0.0):
+                    t_s = now_s + offset_s
+                    self._seq += 1
+                    self._snaps.append(_snap(self._seq, t_s, 100.0))
+                    self._last_t = t_s
+            else:
+                t_s = max(now_s, self._last_t + 0.02)
                 self._seq += 1
-                self._snaps.append(_snap(self._seq, now_s + offset_s, 100.0))
+                self._snaps.append(_snap(self._seq, t_s, 100.0))
+                self._last_t = t_s
             return self._snaps[-1]
 
         def get_latest_snapshot(self) -> ThermalSnapshot | None:
@@ -457,7 +466,7 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
     pol_deadline = ThermalStabilizationPolicy(
         tolerance_k=0.5,
         max_slope_k_per_min=10.0,
-        slope_window_s=0.10,
+        slope_window_s=0.20,
         min_slope_samples=2,
         min_slope_span_s=0.01,
         dwell_s=0.01,
@@ -473,6 +482,18 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
 
     # Case A2: Real ThermalMonitor with slow OUTMODE? readback translates timeout to
     # ThermalTimeoutError without polluting indeterminate_writes.
+    pol_deadline_real = ThermalStabilizationPolicy(
+        tolerance_k=0.5,
+        max_slope_k_per_min=10.0,
+        slope_window_s=0.30,
+        min_slope_samples=2,
+        min_slope_span_s=0.01,
+        dwell_s=0.01,
+        timeout_s=0.45,
+        max_sample_age_s=0.30,
+        require_ramp_complete=False,
+        max_consecutive_comm_errors=3,
+    )
     emu = Model335Emulator(initial_temp_k=100.0, noise_sigma_k=0.0)
     backend = Model335Backend(
         "sim://m335-verify-deadline",
@@ -480,11 +501,13 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
     )
     backend.connect()
     backend.discover_inventory()
+    verify_entered = threading.Event()
     release_verify = threading.Event()
     orig_verify = backend.verify_live_control_mapping
 
     def _slow_real_verify(*args, **kwargs):
-        release_verify.wait(timeout=0.55)
+        verify_entered.set()
+        release_verify.wait(timeout=1.5)
         return orig_verify(*args, **kwargs)
 
     backend.verify_live_control_mapping = _slow_real_verify  # type: ignore[method-assign]
@@ -494,7 +517,8 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
         # Warm up poller thread before starting the bounded stabilization deadline.
         assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
         with pytest.raises(ThermalTimeoutError, match="during live control mapping check"):
-            wait_for_stabilization(mon, 100.0, pol_deadline, control_channel="A")
+            wait_for_stabilization(mon, 100.0, pol_deadline_real, control_channel="A")
+        assert verify_entered.is_set() is True
         assert mon.indeterminate_writes == ()
     finally:
         release_verify.set()
@@ -507,7 +531,7 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
     pol_age = ThermalStabilizationPolicy(
         tolerance_k=0.5,
         max_slope_k_per_min=10.0,
-        slope_window_s=0.10,
+        slope_window_s=0.20,
         min_slope_samples=2,
         min_slope_span_s=0.01,
         dwell_s=0.01,

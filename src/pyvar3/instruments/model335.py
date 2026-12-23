@@ -8,10 +8,11 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any
 
 from pyvar3.exceptions import (
@@ -144,6 +145,14 @@ class ThermalReading:
     completed_monotonic_s: float | None = None
     started_perf_ns: int | None = None
     completed_perf_ns: int | None = None
+    status_started_monotonic_s: float | None = None
+    status_completed_monotonic_s: float | None = None
+    status_started_perf_ns: int | None = None
+    status_completed_perf_ns: int | None = None
+    alarm_started_monotonic_s: float | None = None
+    alarm_completed_monotonic_s: float | None = None
+    alarm_started_perf_ns: int | None = None
+    alarm_completed_perf_ns: int | None = None
 
     @property
     def alarm_active(self) -> bool:
@@ -167,6 +176,14 @@ class ThermalReading:
             "completed_monotonic_s": self.completed_monotonic_s,
             "started_perf_ns": self.started_perf_ns,
             "completed_perf_ns": self.completed_perf_ns,
+            "status_started_monotonic_s": self.status_started_monotonic_s,
+            "status_completed_monotonic_s": self.status_completed_monotonic_s,
+            "status_started_perf_ns": self.status_started_perf_ns,
+            "status_completed_perf_ns": self.status_completed_perf_ns,
+            "alarm_started_monotonic_s": self.alarm_started_monotonic_s,
+            "alarm_completed_monotonic_s": self.alarm_completed_monotonic_s,
+            "alarm_started_perf_ns": self.alarm_started_perf_ns,
+            "alarm_completed_perf_ns": self.alarm_completed_perf_ns,
             "sequence_id": self.sequence_id,
         }
 
@@ -178,7 +195,7 @@ class ThermalSnapshot:
     captured_utc: str
     captured_monotonic_s: float
     sequence_id: int
-    readings: dict[str, ThermalReading]
+    readings: Mapping[str, ThermalReading]
     control_loop: int
     control_channel: str | None
     setpoint_value: float | None
@@ -192,7 +209,9 @@ class ThermalSnapshot:
     comm_ok: bool = True
     last_error: str | None = None
     consecutive_comm_errors: int = 0
-    observed_alarms: dict[str, tuple[bool, bool]] = field(default_factory=dict)
+    observed_alarms: Mapping[str, tuple[bool, bool]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     control_mode: mc.OutputControlMode | None = None
     observed_control_mapping: tuple[mc.OutputControlMode, str | None] | None = None
     poll_started_monotonic_s: float | None = None
@@ -201,6 +220,12 @@ class ThermalSnapshot:
     heater_output_completed_monotonic_s: float | None = None
     heater_output_started_perf_ns: int | None = None
     heater_output_completed_perf_ns: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "readings", MappingProxyType(dict(self.readings)))
+        object.__setattr__(
+            self, "observed_alarms", MappingProxyType(dict(self.observed_alarms))
+        )
 
     def live_control_mapping(
         self,
@@ -1526,8 +1551,22 @@ class Model335Backend:
                     krdg_done_perf_ns,
                     utc_s,
                 ) = self._query_timed(mc.cmd_kelvin_reading(ch), transport=pinned)
-                raw_st = self._query(mc.cmd_reading_status(ch), transport=pinned)
-                raw_al = self._query(mc.cmd_query_alarm_status(ch), transport=pinned)
+                (
+                    raw_st,
+                    st_start_s,
+                    st_start_perf_ns,
+                    st_done_s,
+                    st_done_perf_ns,
+                    _st_utc,
+                ) = self._query_timed(mc.cmd_reading_status(ch), transport=pinned)
+                (
+                    raw_al,
+                    al_start_s,
+                    al_start_perf_ns,
+                    al_done_s,
+                    al_done_perf_ns,
+                    _al_utc,
+                ) = self._query_timed(mc.cmd_query_alarm_status(ch), transport=pinned)
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
                 if alarm_high or alarm_low:
                     self._last_poll_observed_alarms[ch] = (alarm_high, alarm_low)
@@ -1550,6 +1589,14 @@ class Model335Backend:
                     completed_monotonic_s=krdg_done_s,
                     started_perf_ns=mono_perf_ns,
                     completed_perf_ns=krdg_done_perf_ns,
+                    status_started_monotonic_s=st_start_s,
+                    status_completed_monotonic_s=st_done_s,
+                    status_started_perf_ns=st_start_perf_ns,
+                    status_completed_perf_ns=st_done_perf_ns,
+                    alarm_started_monotonic_s=al_start_s,
+                    alarm_completed_monotonic_s=al_done_s,
+                    alarm_started_perf_ns=al_start_perf_ns,
+                    alarm_completed_perf_ns=al_done_perf_ns,
                 )
 
             ctrl_mode, ctrl_in, _pu = mc.parse_outmode(
@@ -2229,12 +2276,10 @@ class ThermalMonitor:
             if cmd is None:
                 if eff_pre_exec is not None:
                     eff_pre_exec()
-                if not is_write or cancel_token is not None:
-                    raise ThermalFaultError(
-                        f"ThermalMonitor poller is not running; start() is required for "
-                        f"bounded/cancellable command {name!r}"
-                    )
-                return fn()
+                raise ThermalFaultError(
+                    f"ThermalMonitor poller is not running; start() is required for "
+                    f"bounded/cancellable command {name!r}"
+                )
             with self._cond:
                 self._cond.notify_all()
             deadline = time.monotonic() + timeout_s
@@ -2341,6 +2386,7 @@ class ThermalMonitor:
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
     ) -> None:
+        """Command a bounded setpoint write via the running poller (requires ``start()``)."""
         kwargs: dict[str, Any] = {}
         if expected_channel is not None:
             kwargs["expected_channel"] = expected_channel
@@ -2362,6 +2408,7 @@ class ThermalMonitor:
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
     ) -> None:
+        """Command a bounded ramp write via the running poller (requires ``start()``)."""
         kwargs: dict[str, Any] = {}
         if pre_exec_check is not None:
             kwargs["pre_write_check"] = pre_exec_check
@@ -2382,6 +2429,7 @@ class ThermalMonitor:
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
     ) -> None:
+        """Command a bounded heater-range write via the running poller (requires ``start()``)."""
         kwargs: dict[str, Any] = {}
         if expected_channel is not None:
             kwargs["expected_channel"] = expected_channel
@@ -2436,6 +2484,11 @@ class ThermalMonitor:
         expected_channel: str | None = None,
         timeout_s: float = 10.0,
     ) -> ThermalShutdownReport:
+        """Apply abort policy via the running poller (requires ``start()``).
+
+        For stopped-monitor safe-off, call ``backend.apply_abort_policy(..., lock_timeout_s=...)``
+        directly.
+        """
         return self._run_command(
             f"apply_abort_policy({policy})",
             lambda: self.backend.apply_abort_policy(

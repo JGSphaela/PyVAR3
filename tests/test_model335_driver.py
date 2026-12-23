@@ -16,7 +16,7 @@ from pyvar3.exceptions import (
     ThermalFaultError,
 )
 from pyvar3.instruments import model335_commands as mc
-from pyvar3.instruments.model335 import Model335Backend, ThermalMonitor
+from pyvar3.instruments.model335 import Model335Backend, ThermalMonitor, ThermalSnapshot
 from pyvar3.instruments.safety import CancellationToken
 from pyvar3.sim.model335_emulator import Model335Emulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
@@ -2439,3 +2439,175 @@ def test_rereview_verify_live_control_mapping_requires_running_poller_and_honors
             mon.verify_live_control_mapping(1, "A", timeout_s=0.04, cancel_token=tok_after_c)
         assert exc_after_c.value.mode == "ACTIVE_ABORT"
         assert hold_outmode["calls"] == calls_after_run
+
+
+def test_rereview_stopped_monitor_rejects_bounded_writes_under_lock_contention() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    orig_write = tr.write
+    writes: list[str] = []
+
+    def _w(cmd: str) -> int:
+        writes.append(cmd.strip())
+        return orig_write(cmd)
+
+    tr.write = _w  # type: ignore[method-assign]
+    backend = Model335Backend(
+        "sim://m335-stopped-writes", transport_factory=lambda _r, _t: tr
+    )
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+
+        def _assert_stopped_rejected(phase: str) -> None:
+            lock_held = threading.Event()
+            release_lock = threading.Event()
+
+            def _hold_io_lock() -> None:
+                backend._io_lock.acquire()
+                try:
+                    lock_held.set()
+                    release_lock.wait(timeout=0.5)
+                finally:
+                    backend._io_lock.release()
+
+            holder = threading.Thread(target=_hold_io_lock, daemon=True)
+            holder.start()
+            try:
+                assert lock_held.wait(timeout=1.0) is True
+                writes_before = len(writes)
+                calls = (
+                    lambda: mon.set_setpoint(1, 290.0, expected_channel="A", timeout_s=0.02),
+                    lambda: mon.configure_ramp(1, True, 10.0, timeout_s=0.02),
+                    lambda: mon.set_heater_range(1, 1, expected_channel="A", timeout_s=0.02),
+                    lambda: mon.apply_abort_policy("disable_heater", 1, timeout_s=0.02),
+                )
+                for fn in calls:
+                    t0 = time.monotonic()
+                    with pytest.raises(ThermalFaultError, match="poller is not running"):
+                        fn()
+                    assert time.monotonic() - t0 < 0.05, f"{phase} call blocked past deadline"
+                assert len(writes) == writes_before
+
+                # pre_exec_check still runs first when stopped.
+                guard_err = MeasurementAbortedError("guard tripped", mode="ACTIVE_ABORT")
+                with pytest.raises(MeasurementAbortedError, match="guard tripped"):
+                    mon.set_setpoint(
+                        1,
+                        290.0,
+                        timeout_s=0.02,
+                        pre_exec_check=lambda: (_ for _ in ()).throw(guard_err),
+                    )
+                assert len(writes) == writes_before
+
+                # Separate safe-off backend path honors lock_timeout_s under contention.
+                t_off = time.monotonic()
+                rep_busy = backend.apply_abort_policy("disable_heater", 1, lock_timeout_s=0.05)
+                assert rep_busy.confirmed is False
+                assert time.monotonic() - t_off < 0.2
+                assert len(writes) == writes_before
+            finally:
+                release_lock.set()
+                holder.join(timeout=1.0)
+
+            rep_ok = backend.apply_abort_policy("disable_heater", 1, lock_timeout_s=0.5)
+            assert rep_ok.confirmed is True
+
+        # Before start().
+        _assert_stopped_rejected("pre-start")
+
+        # While running, bounded write succeeds normally.
+        mon.start()
+        try:
+            assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
+            mon.set_setpoint(1, 295.0, expected_channel="A", timeout_s=2.0)
+            assert emu.loops[1].setpoint == pytest.approx(295.0)
+        finally:
+            mon.stop(timeout_s=2.0)
+
+        # After stop().
+        _assert_stopped_rejected("post-stop")
+
+
+def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    emu.set_alarm_status("A", high=True, low=False)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        "sim://m335-immutable-snap", transport_factory=lambda _r, _t: tr
+    )
+    seen_cb: list[ThermalSnapshot] = []
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        mon = ThermalMonitor(
+            backend,
+            monitor_channels=("A", "B"),
+            poll_interval_s=0.02,
+            on_snapshot=seen_cb.append,
+        )
+        mon.start()
+        try:
+            s_wait = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
+            assert s_wait is not None
+            s_latest = mon.get_latest_snapshot()
+            assert s_latest is not None
+            snaps, _ovf = mon.get_snapshots_since(0)
+            snaps_if, _ovf_if, _st, _pn = mon.get_snapshots_since_with_in_flight(0)
+            assert snaps and snaps_if and seen_cb
+
+            for candidate in (s_wait, s_latest, snaps[0], snaps_if[0], seen_cb[0]):
+                assert set(candidate.readings.keys()) == {"A", "B"}
+                assert candidate.observed_alarms.get("A") == (True, False)
+                with pytest.raises((TypeError, AttributeError)):
+                    candidate.readings.pop("B")  # type: ignore[attr-defined]
+                with pytest.raises(TypeError):
+                    del candidate.readings["B"]  # type: ignore[attr-defined]
+                with pytest.raises(TypeError):
+                    candidate.readings["C"] = candidate.readings["A"]  # type: ignore[index]
+                with pytest.raises(TypeError):
+                    candidate.observed_alarms["B"] = (True, False)  # type: ignore[index]
+                with pytest.raises(TypeError):
+                    del candidate.observed_alarms["A"]  # type: ignore[attr-defined]
+
+            # Caller-mutated dict passed to ThermalSnapshot constructor cannot leak in.
+            src_readings = dict(s_latest.readings)
+            src_alarms = dict(s_latest.observed_alarms)
+            constructed = ThermalSnapshot(
+                captured_utc=s_latest.captured_utc,
+                captured_monotonic_s=s_latest.captured_monotonic_s,
+                sequence_id=999,
+                readings=src_readings,
+                control_loop=1,
+                control_channel="A",
+                setpoint_value=300.0,
+                setpoint_units="K",
+                ramp_enabled=False,
+                ramp_rate_k_per_min=0.0,
+                is_ramping=False,
+                heater_range=0,
+                heater_output_pct=0.0,
+                heater_status=mc.HeaterStatus.NO_ERROR,
+                observed_alarms=src_alarms,
+            )
+            src_readings.pop("B")
+            src_alarms["A"] = (False, False)
+            assert set(constructed.readings.keys()) == {"A", "B"}
+            assert constructed.observed_alarms["A"] == (True, False)
+
+            # to_dict() returns independent mutable plain dicts.
+            d_copy = s_latest.to_dict()
+            d_copy["readings"].pop("B")
+            d_copy["observed_alarms"].pop("A")
+
+            # Stored history remains intact after all attempted mutations.
+            after_latest = mon.get_latest_snapshot()
+            after_hist, _ = mon.get_snapshots_since(0)
+            target = next(s for s in after_hist if s.sequence_id == s_latest.sequence_id)
+            assert after_latest is not None and set(after_latest.readings.keys()) == {"A", "B"}
+            assert set(target.readings.keys()) == {"A", "B"}
+            assert target.observed_alarms["A"] == (True, False)
+        finally:
+            mon.stop(timeout_s=2.0)

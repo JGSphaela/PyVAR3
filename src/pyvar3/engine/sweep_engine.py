@@ -417,6 +417,52 @@ def _interval_relation_to_boundary(
     return "spanning"
 
 
+def _reading_is_in_curve(
+    r: ThermalReading,
+    *,
+    acq_end_s: float,
+    acq_end_perf_ns: int | None,
+) -> bool:
+    """Return True only when KRDG?, RDGST?, and ALARMST? all completed <= acq_end."""
+    intervals = (
+        (
+            r.monotonic_s,
+            r.started_perf_ns,
+            r.completed_monotonic_s,
+            r.completed_perf_ns,
+        ),
+        (
+            r.status_started_monotonic_s,
+            r.status_started_perf_ns,
+            r.status_completed_monotonic_s,
+            r.status_completed_perf_ns,
+        ),
+        (
+            r.alarm_started_monotonic_s,
+            r.alarm_started_perf_ns,
+            r.alarm_completed_monotonic_s,
+            r.alarm_completed_perf_ns,
+        ),
+    )
+    for idx, (s_mono, s_perf, d_mono, d_perf) in enumerate(intervals):
+        if s_mono is None and s_perf is None and d_mono is None and d_perf is None:
+            if idx == 0:
+                return False
+            continue
+        eff_s_mono = s_mono if s_mono is not None else r.monotonic_s
+        rel = _interval_relation_to_boundary(
+            eff_s_mono,
+            s_perf,
+            d_mono,
+            d_perf,
+            boundary_mono_s=acq_end_s,
+            boundary_perf_ns=acq_end_perf_ns,
+        )
+        if rel != "in_curve":
+            return False
+    return True
+
+
 def _heater_output_is_in_curve(
     snap: ThermalSnapshot | None,
     *,
@@ -511,15 +557,7 @@ def _partition_curve_thermal_snapshots(
             if ch not in snap.readings:
                 continue
             r = snap.readings[ch]
-            rel = _interval_relation_to_boundary(
-                r.monotonic_s,
-                r.started_perf_ns,
-                r.completed_monotonic_s,
-                r.completed_perf_ns,
-                boundary_mono_s=acq_end_s,
-                boundary_perf_ns=acq_end_perf_ns,
-            )
-            if rel == "in_curve":
+            if _reading_is_in_curve(r, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns):
                 in_ch_readings[ch] = r
             else:
                 not_in_ch_readings[ch] = r
@@ -557,6 +595,14 @@ def _partition_curve_thermal_snapshots(
                         if ch in latest_in_curve_readings:
                             projected_readings[ch] = latest_in_curve_readings[ch]
                     repl_kwargs["readings"] = projected_readings
+                    if snap.observed_alarms and any(
+                        ch in snap.observed_alarms for ch in not_in_ch_readings
+                    ):
+                        repl_kwargs["observed_alarms"] = {
+                            ch: al
+                            for ch, al in snap.observed_alarms.items()
+                            if ch not in not_in_ch_readings
+                        }
                 if needs_htr_proj:
                     repl_kwargs["heater_output_pct"] = latest_htr_pct
                     repl_kwargs["heater_output_started_monotonic_s"] = latest_htr_start_mono

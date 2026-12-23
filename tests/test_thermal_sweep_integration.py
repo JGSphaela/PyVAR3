@@ -3597,3 +3597,413 @@ def test_rereview_late_heater_output_excluded_from_historical_curve_metadata(
     )
     assert len(in_ok) == 1 and in_ok[0].heater_output_pct == pytest.approx(42.5)
     assert post_ok == ()
+
+
+def test_rereview_sensor_status_and_alarm_qualified_by_own_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.engine.sweep_engine import _partition_curve_thermal_snapshots
+    from pyvar3.instruments.model335 import ThermalMonitor, ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    orig_tm_verify = ThermalMonitor.verify_live_control_mapping
+
+    # Subcase 1a: KRDG? A finishes inside XE, but RDGST? A crosses acq_end returning "0".
+    # On a stale window (missing_policy="fail"), the post-cutoff RDGST? MUST NOT rescue it.
+    plan_1a = _thermal_plan(
+        mode="monitor_only",
+        drift_policy="mark_invalid",
+        missing_policy="fail",
+        abort_policy="hold_current",
+        max_chunk_sample_age_s=0.14,
+    )
+    _s1a, _m1a, st1a, mt1a, sb1a, mb1a = _coupled_backends(initial_temp_k=300.0)
+    after_1a = threading.Event()
+    st_entered_1a = threading.Event()
+    st_release_1a = threading.Event()
+    state_1a = {"armed": False, "fired": False}
+    orig_mq_1a = mt1a.query
+    orig_exec_1a = sb1a.execute_inner_sweep
+    orig_stb_1a = st1a.read_stb
+
+    def _mq_1a(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1a["armed"] and not state_1a["fired"] and c == "RDGST? A":
+            state_1a["fired"] = True
+            st_entered_1a.set()
+            st_release_1a.wait(timeout=3.0)
+            return "0"
+        return orig_mq_1a(cmd)
+
+    def _exec_1a(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1a["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1a() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert st_entered_1a.wait(timeout=2.0) is True
+                time.sleep(0.18)
+            return orig_stb_1a()
+
+        st1a.read_stb = _stb_1a  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1a(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_1a.set()
+            return out
+        finally:
+            st1a.read_stb = orig_stb_1a  # type: ignore[method-assign]
+
+    orig_wait_1a = ThermalMonitor.wait_for_fresh_snapshot
+
+    def _wait_1a(self: ThermalMonitor, *args, **kwargs):
+        if after_1a.is_set():
+            st_release_1a.set()
+        return orig_wait_1a(self, *args, **kwargs)
+
+    mt1a.query = _mq_1a  # type: ignore[method-assign]
+    sb1a.execute_inner_sweep = _exec_1a  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", _wait_1a)
+    try:
+        with pytest.raises(ThermalStaleReadingError):
+            SweepEngine(sb1a, thermal_backend=mb1a).run(plan_1a, tmp_path / "rdgst_stale")
+        assert st_entered_1a.is_set() is True
+    finally:
+        st_release_1a.set()
+        mt1a.query = orig_mq_1a  # type: ignore[method-assign]
+        sb1a.execute_inner_sweep = orig_exec_1a  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", orig_wait_1a)
+
+    # Subcase 1b: Stable 300 K curve; KRDG? A finishes inside XE, RDGST? A crosses acq_end
+    # returning "16" (invalid). Completed curve MUST NOT be invalidated by post-cutoff RDGST?.
+    plan_1b = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="fail",
+        abort_policy="disable_heater",
+    )
+    _s1b, m1b, st1b, mt1b, sb1b, mb1b = _coupled_backends(initial_temp_k=300.0)
+    m1b.loops[1].heater_range = 2
+    after_1b = threading.Event()
+    st_entered_1b = threading.Event()
+    st_release_1b = threading.Event()
+    state_1b = {"armed": False, "fired": False}
+    orig_mq_1b = mt1b.query
+    orig_exec_1b = sb1b.execute_inner_sweep
+    orig_stb_1b = st1b.read_stb
+
+    def _mq_1b(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1b["armed"] and not state_1b["fired"] and c == "RDGST? A":
+            state_1b["fired"] = True
+            st_entered_1b.set()
+            st_release_1b.wait(timeout=3.0)
+            return "16"
+        return orig_mq_1b(cmd)
+
+    def _exec_1b(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1b["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1b() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert st_entered_1b.wait(timeout=2.0) is True
+            return orig_stb_1b()
+
+        st1b.read_stb = _stb_1b  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1b(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_1b.set()
+            return out
+        finally:
+            st1b.read_stb = orig_stb_1b  # type: ignore[method-assign]
+
+    def _tm_verify_1b(self: ThermalMonitor, *args, **kwargs):
+        if after_1b.is_set():
+            st_release_1b.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt1b.query = _mq_1b  # type: ignore[method-assign]
+    sb1b.execute_inner_sweep = _exec_1b  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_1b)
+    try:
+        res_1b = SweepEngine(sb1b, thermal_backend=mb1b).run(plan_1b, tmp_path / "rdgst_late_bad")
+        assert st_entered_1b.is_set() is True
+    finally:
+        st_release_1b.set()
+        mt1b.query = orig_mq_1b  # type: ignore[method-assign]
+        sb1b.execute_inner_sweep = orig_exec_1b  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+    df_1b = RunStore.recover(res_1b.run_dir).dataframe
+    assert float(df_1b["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert set(df_1b["temp_A_status"].unique()) == {"000"}
+    assert bool(df_1b["temp_A_valid"].all()) is True
+    assert bool(df_1b["thermal_stabilized"].all()) is True
+    assert bool(df_1b["thermal_drift_ok"].all()) is True
+
+    # Subcase 1c: KRDG? A & RDGST? A finish inside XE, ALARMST? A crosses acq_end returning "1,0".
+    # In monitor_only + mark_invalid, historical curve rows remain alarm-free;
+    # in controlled_sweep + fail, post_safety still aborts on the late alarm.
+    plan_1c_hist = _thermal_plan(
+        mode="monitor_only",
+        drift_policy="mark_invalid",
+        missing_policy="mark_invalid",
+        abort_policy="hold_current",
+    )
+    _s1ch, _m1ch, st1ch, mt1ch, sb1ch, mb1ch = _coupled_backends(initial_temp_k=300.0)
+    after_1ch = threading.Event()
+    al_entered_1ch = threading.Event()
+    al_release_1ch = threading.Event()
+    state_1ch = {"armed": False, "fired": False}
+    orig_mq_1ch = mt1ch.query
+    orig_exec_1ch = sb1ch.execute_inner_sweep
+    orig_stb_1ch = st1ch.read_stb
+
+    def _mq_1ch(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1ch["armed"] and not state_1ch["fired"] and c == "ALARMST? A":
+            state_1ch["fired"] = True
+            al_entered_1ch.set()
+            al_release_1ch.wait(timeout=3.0)
+            return "1,0"
+        return orig_mq_1ch(cmd)
+
+    def _exec_1ch(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1ch["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1ch() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert al_entered_1ch.wait(timeout=2.0) is True
+            return orig_stb_1ch()
+
+        st1ch.read_stb = _stb_1ch  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1ch(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_1ch.set()
+            return out
+        finally:
+            st1ch.read_stb = orig_stb_1ch  # type: ignore[method-assign]
+
+    def _wait_1ch(self: ThermalMonitor, *args, **kwargs):
+        if after_1ch.is_set():
+            al_release_1ch.set()
+        return orig_wait_1a(self, *args, **kwargs)
+
+    mt1ch.query = _mq_1ch  # type: ignore[method-assign]
+    sb1ch.execute_inner_sweep = _exec_1ch  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", _wait_1ch)
+    try:
+        res_1ch = SweepEngine(sb1ch, thermal_backend=mb1ch).run(
+            plan_1c_hist, tmp_path / "alarm_late_hist"
+        )
+        assert al_entered_1ch.is_set() is True
+    finally:
+        al_release_1ch.set()
+        mt1ch.query = orig_mq_1ch  # type: ignore[method-assign]
+        sb1ch.execute_inner_sweep = orig_exec_1ch  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "wait_for_fresh_snapshot", orig_wait_1a)
+    df_1ch = RunStore.recover(res_1ch.run_dir).dataframe
+    assert bool(df_1ch["temp_A_valid"].all()) is True
+    assert bool((df_1ch["temp_A_alarm_high"] == False).all()) is True  # noqa: E712
+    assert bool(df_1ch["thermal_stabilized"].all()) is False
+    assert bool(df_1ch["thermal_drift_ok"].all()) is True
+
+    _s1cs, m1cs, st1cs, mt1cs, sb1cs, mb1cs = _coupled_backends(initial_temp_k=300.0)
+    m1cs.loops[1].heater_range = 2
+    after_1cs = threading.Event()
+    al_entered_1cs = threading.Event()
+    al_release_1cs = threading.Event()
+    state_1cs = {"armed": False, "fired": False}
+    orig_mq_1cs = mt1cs.query
+    orig_exec_1cs = sb1cs.execute_inner_sweep
+    orig_stb_1cs = st1cs.read_stb
+
+    def _mq_1cs(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1cs["armed"] and not state_1cs["fired"] and c == "ALARMST? A":
+            state_1cs["fired"] = True
+            al_entered_1cs.set()
+            al_release_1cs.wait(timeout=3.0)
+            return "1,0"
+        return orig_mq_1cs(cmd)
+
+    def _exec_1cs(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1cs["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1cs() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert al_entered_1cs.wait(timeout=2.0) is True
+            return orig_stb_1cs()
+
+        st1cs.read_stb = _stb_1cs  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1cs(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_1cs.set()
+            return out
+        finally:
+            st1cs.read_stb = orig_stb_1cs  # type: ignore[method-assign]
+
+    def _tm_verify_1cs(self: ThermalMonitor, *args, **kwargs):
+        if after_1cs.is_set():
+            al_release_1cs.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt1cs.query = _mq_1cs  # type: ignore[method-assign]
+    sb1cs.execute_inner_sweep = _exec_1cs  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_1cs)
+    try:
+        with pytest.raises(ThermalFaultError, match="alarm"):
+            SweepEngine(sb1cs, thermal_backend=mb1cs).run(plan_1b, tmp_path / "alarm_late_safe")
+        assert al_entered_1cs.is_set() is True
+    finally:
+        al_release_1cs.set()
+        mt1cs.query = orig_mq_1cs  # type: ignore[method-assign]
+        sb1cs.execute_inner_sweep = orig_exec_1cs  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    # Subcase 1d: Same-tick perf_counter_ns unit checks and ThermalReading.to_dict().
+    def _mk_r(
+        ch: str,
+        seq: int,
+        *,
+        temp_k: float = 300.0,
+        raw_status: int = 0,
+        alarm_high: bool = False,
+        k_ns: tuple[int, int] = (1_999_999_100, 1_999_999_200),
+        s_ns: tuple[int, int] = (1_999_999_300, 1_999_999_400),
+        a_ns: tuple[int, int] = (1_999_999_500, 1_999_999_600),
+    ) -> ThermalReading:
+        return ThermalReading(
+            channel=ch,
+            sensor_label=ch,
+            temperature_k=temp_k,
+            raw_status_code=raw_status,
+            status_flags=ThermalReadingStatusFlag(raw_status),
+            is_valid=(raw_status == 0),
+            units="K",
+            timestamp_utc="",
+            monotonic_s=2.0,
+            sequence_id=seq,
+            alarm_high=alarm_high,
+            completed_monotonic_s=2.0,
+            started_perf_ns=k_ns[0],
+            completed_perf_ns=k_ns[1],
+            status_started_monotonic_s=2.0,
+            status_completed_monotonic_s=2.0,
+            status_started_perf_ns=s_ns[0],
+            status_completed_perf_ns=s_ns[1],
+            alarm_started_monotonic_s=2.0,
+            alarm_completed_monotonic_s=2.0,
+            alarm_started_perf_ns=a_ns[0],
+            alarm_completed_perf_ns=a_ns[1],
+        )
+
+    def _mk_s(
+        seq: int,
+        readings: dict[str, ThermalReading],
+        observed_alarms: dict[str, tuple[bool, bool]] | None = None,
+    ) -> ThermalSnapshot:
+        return ThermalSnapshot(
+            captured_utc="",
+            captured_monotonic_s=2.0,
+            sequence_id=seq,
+            readings=readings,
+            control_loop=1,
+            control_channel="A",
+            setpoint_value=300.0,
+            setpoint_units="K",
+            ramp_enabled=False,
+            ramp_rate_k_per_min=0.0,
+            is_ramping=False,
+            heater_range=2,
+            heater_output_pct=15.0,
+            heater_status=HeaterStatus.NO_ERROR,
+            comm_ok=True,
+            observed_alarms=observed_alarms or {},
+            poll_started_monotonic_s=2.0,
+            poll_started_perf_ns=1_999_999_000,
+        )
+
+    th_one = dc_replace(plan_1b.thermal, monitor_channels=("A",))
+    th_two = dc_replace(plan_1b.thermal, monitor_channels=("A", "B"))
+    r_bad_pre = _mk_r("A", 1, raw_status=16)
+    r_post_good_st = _mk_r("A", 2, raw_status=0, s_ns=(1_999_999_900, 2_000_000_100))
+    in_st, post_st = _partition_curve_thermal_snapshots(
+        (_mk_s(2, {"A": r_post_good_st}),),
+        pre_snap=_mk_s(1, {"A": r_bad_pre}),
+        th=th_one,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert in_st == ()
+    assert [s.sequence_id for s in post_st] == [2]
+
+    r_alarm_pre = _mk_r("A", 3, alarm_high=True)
+    r_post_clear_al = _mk_r("A", 4, alarm_high=False, a_ns=(2_000_000_050, 2_000_000_100))
+    in_al, post_al = _partition_curve_thermal_snapshots(
+        (_mk_s(4, {"A": r_post_clear_al}),),
+        pre_snap=_mk_s(3, {"A": r_alarm_pre}, {"A": (True, False)}),
+        th=th_one,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert in_al == ()
+    assert [s.sequence_id for s in post_al] == [4]
+
+    # Two-channel poll: A wholly in-curve, B's ALARMST? post-cutoff with alarm ->
+    # projected in_curve keeps new A, restores prior B, strips B from observed_alarms;
+    # post_safety keeps raw B alarm.
+    pre_two = _mk_s(5, {"A": _mk_r("A", 5), "B": _mk_r("B", 5, temp_k=299.0)})
+    snap_two = _mk_s(
+        6,
+        {
+            "A": _mk_r("A", 6, temp_k=300.2),
+            "B": _mk_r("B", 6, temp_k=305.0, alarm_high=True, a_ns=(2_000_000_100, 2_000_000_200)),
+        },
+        {"B": (True, False)},
+    )
+    in_two, post_two = _partition_curve_thermal_snapshots(
+        (snap_two,),
+        pre_snap=pre_two,
+        th=th_two,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert len(in_two) == 1 and len(post_two) == 1
+    assert in_two[0].readings["A"].temperature_k == pytest.approx(300.2)
+    assert in_two[0].readings["B"].temperature_k == pytest.approx(299.0)
+    assert in_two[0].readings["B"].alarm_active is False
+    assert "B" not in in_two[0].observed_alarms
+    assert post_two[0].observed_alarms["B"] == (True, False)
+
+    # All three intervals finishing <= acq_end_perf_ns stay in in_curve only.
+    r_all_in = _mk_r("A", 7, a_ns=(1_999_999_800, 2_000_000_000))
+    in_all, post_all = _partition_curve_thermal_snapshots(
+        (_mk_s(7, {"A": r_all_in}),),
+        pre_snap=None,
+        th=th_one,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert [s.sequence_id for s in in_all] == [7]
+    assert post_all == ()
+    rd_dict = r_all_in.to_dict()
+    for key in (
+        "status_started_monotonic_s",
+        "status_completed_monotonic_s",
+        "status_started_perf_ns",
+        "status_completed_perf_ns",
+        "alarm_started_monotonic_s",
+        "alarm_completed_monotonic_s",
+        "alarm_started_perf_ns",
+        "alarm_completed_perf_ns",
+    ):
+        assert key in rd_dict

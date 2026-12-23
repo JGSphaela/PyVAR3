@@ -9,6 +9,7 @@ import pytest
 
 from pyvar3.exceptions import (
     DeviceNotConnectedError,
+    MeasurementAbortedError,
     ProtocolError,
     ResourceBusyError,
     ThermalConfigurationError,
@@ -16,6 +17,7 @@ from pyvar3.exceptions import (
 )
 from pyvar3.instruments import model335_commands as mc
 from pyvar3.instruments.model335 import Model335Backend, ThermalMonitor
+from pyvar3.instruments.safety import CancellationToken
 from pyvar3.sim.model335_emulator import Model335Emulator
 from pyvar3.sim.transport import FaultInjectionConfig, MockVisaTransport
 
@@ -2116,6 +2118,66 @@ def test_rereview_restore_safe_setpoint_blocks_sensor_alarm_invalid_reading_and_
             assert getattr(exc_info.value, "command_timed_out", False) is True
             assert getattr(exc_info.value, "write_indeterminate", False) is False
             assert mon.indeterminate_writes == ()
+        finally:
+            release.set()
+            backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)
+
+
+def test_rereview_verify_mapping_preempts_in_flight_without_indeterminate_writes() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        "sim://m335-verify-preempt", transport_factory=lambda _r, _t: tr
+    )
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        orig_verify = backend.verify_live_control_mapping
+
+        def _blocked_verify(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=3.0)
+            return orig_verify(*args, **kwargs)
+
+        backend.verify_live_control_mapping = _blocked_verify  # type: ignore[method-assign]
+        tok = CancellationToken()
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+        mon.start()
+        try:
+            def _abort_when_running() -> None:
+                assert entered.wait(timeout=2.0) is True
+                tok.request_active_abort("Operator abort during OUTMODE?")
+
+            aborter = threading.Thread(target=_abort_when_running, daemon=True)
+            aborter.start()
+
+            def _guard() -> None:
+                if tok.is_active_abort:
+                    raise MeasurementAbortedError(
+                        "Aborted during readback", mode=tok.mode.value
+                    )
+
+            t0 = time.monotonic()
+            with pytest.raises(MeasurementAbortedError, match="Aborted during readback"):
+                mon.verify_live_control_mapping(
+                    1,
+                    "A",
+                    timeout_s=5.0,
+                    pre_exec_check=_guard,
+                    cancel_token=tok,
+                    active_abort_only=True,
+                )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.5
+            assert release.is_set() is False
+            assert entered.is_set() is True
+            assert mon.indeterminate_writes == ()
+            aborter.join(timeout=2.0)
         finally:
             release.set()
             backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]

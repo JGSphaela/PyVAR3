@@ -22,6 +22,7 @@ from pyvar3.experiment.plan import (
     ConstantBias,
     ExperimentPlan,
     InnerSweepAxis,
+    OuterVoltageAxis,
     ProtectionPolicy,
     TerminalMapping,
     ThermalPlanConfig,
@@ -2253,3 +2254,295 @@ def test_rereview_controlled_sweep_aborts_on_control_input_remap_at_acquisition_
         assert not bool(rec.dataframe["thermal_stabilized"].fillna(False).any())
     if "thermal_drift_ok" in rec.dataframe.columns:
         assert not bool(rec.dataframe["thermal_drift_ok"].fillna(False).any())
+
+
+def test_rereview_post_curve_mapping_check_terminal_shutdown_and_nonterminal_abort_preemption(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    # Case A: Terminal curve shuts down SMU outputs BEFORE entering verify_live_control_mapping.
+    plan_a = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    _sa, ma, sta, _mta, sba, mba = _coupled_backends(initial_temp_k=300.0)
+    ma.loops[1].heater_range = 2
+    tok_a = CancellationToken()
+    after_sweep_a = threading.Event()
+    entry_a = threading.Event()
+    release_a = threading.Event()
+    seen_a: dict[str, object] = {}
+    orig_exec_a = sba.execute_inner_sweep
+    orig_va = mba.verify_live_control_mapping
+
+    def _exec_a(*args, **kwargs):
+        out = orig_exec_a(*args, **kwargs)
+        after_sweep_a.set()
+        return out
+
+    def _va(*args, **kwargs):
+        if after_sweep_a.is_set() and not entry_a.is_set():
+            writes = [c.strip() for op, c in sta.history if op == "WRITE"]
+            xe_idxs = [i for i, c in enumerate(writes) if c == "XE"]
+            seen_a["after_sweep"] = True
+            seen_a["outputs_may_be_energized"] = sba.outputs_may_be_energized
+            seen_a["cl_after_xe"] = bool(xe_idxs) and "CL" in writes[xe_idxs[-1] + 1 :]
+            entry_a.set()
+            release_a.wait(timeout=3.0)
+        return orig_va(*args, **kwargs)
+
+    sba.execute_inner_sweep = _exec_a  # type: ignore[method-assign]
+    mba.verify_live_control_mapping = _va  # type: ignore[method-assign]
+    err_a: list[BaseException] = []
+
+    def _run_a() -> None:
+        try:
+            SweepEngine(sba, thermal_backend=mba).run(
+                plan_a, tmp_path / "terminal_sd", cancel_token=tok_a
+            )
+        except BaseException as exc:
+            err_a.append(exc)
+
+    t_a = threading.Thread(target=_run_a, daemon=True)
+    t_a.start()
+    try:
+        assert entry_a.wait(timeout=5.0) is True
+        assert seen_a["after_sweep"] is True
+        assert seen_a["outputs_may_be_energized"] is False
+        assert seen_a["cl_after_xe"] is True
+        tok_a.request_active_abort("Abort during terminal OUTMODE?")
+    finally:
+        release_a.set()
+        t_a.join(timeout=3.0)
+        sba.execute_inner_sweep = orig_exec_a  # type: ignore[method-assign]
+        mba.verify_live_control_mapping = orig_va  # type: ignore[method-assign]
+
+    assert not t_a.is_alive()
+    assert len(err_a) == 1 and isinstance(err_a[0], MeasurementAbortedError)
+    assert ma.loops[1].heater_range == 0
+    run_dir_a = getattr(err_a[0], "run_dir", None)
+    assert run_dir_a is not None
+    status_a = json.loads((Path(run_dir_a) / "status.json").read_text(encoding="utf-8"))
+    assert status_a["state"] == "ABORTED"
+    rec_a = RunStore.recover(run_dir_a)
+    if "thermal_stabilized" in rec_a.dataframe.columns:
+        assert not bool(rec_a.dataframe["thermal_stabilized"].fillna(False).any())
+    if "thermal_drift_ok" in rec_a.dataframe.columns:
+        assert not bool(rec_a.dataframe["thermal_drift_ok"].fillna(False).any())
+
+    # Case B: Nonterminal curve (2 outer bias steps) preempts in-flight verify_live_control_mapping
+    # and de-energizes SMU BEFORE the held OUTMODE? query is released.
+    base_b = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    plan_b = dc_replace(
+        base_b,
+        constant_biases=tuple(b for b in base_b.constant_biases if b.role != "Drain"),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Drain",
+                values_v=(0.4, 0.8),
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+    )
+    _sb, mb, stb, _mtb, sbb, mbb = _coupled_backends(initial_temp_k=300.0)
+    mb.loops[1].heater_range = 2
+    tok_b = CancellationToken()
+    after_sweep_b = threading.Event()
+    entry_b = threading.Event()
+    release_b = threading.Event()
+    smu_sd_done_b = threading.Event()
+    seen_b: dict[str, object] = {}
+    orig_exec_b = sbb.execute_inner_sweep
+    orig_vb = mbb.verify_live_control_mapping
+    orig_sd_b = sbb.verified_safe_shutdown
+
+    def _exec_b(*args, **kwargs):
+        out = orig_exec_b(*args, **kwargs)
+        after_sweep_b.set()
+        return out
+
+    def _vb(*args, **kwargs):
+        if after_sweep_b.is_set() and not entry_b.is_set():
+            seen_b["outputs_may_be_energized_at_entry"] = sbb.outputs_may_be_energized
+            entry_b.set()
+            release_b.wait(timeout=3.0)
+        return orig_vb(*args, **kwargs)
+
+    def _sd_spy_b(*args, **kwargs):
+        rep = orig_sd_b(*args, **kwargs)
+        if entry_b.is_set():
+            smu_sd_done_b.set()
+        return rep
+
+    sbb.execute_inner_sweep = _exec_b  # type: ignore[method-assign]
+    mbb.verify_live_control_mapping = _vb  # type: ignore[method-assign]
+    sbb.verified_safe_shutdown = _sd_spy_b  # type: ignore[method-assign]
+    err_b: list[BaseException] = []
+
+    def _run_b() -> None:
+        try:
+            SweepEngine(sbb, thermal_backend=mbb).run(
+                plan_b, tmp_path / "nonterminal_preempt", cancel_token=tok_b
+            )
+        except BaseException as exc:
+            err_b.append(exc)
+
+    t_b = threading.Thread(target=_run_b, daemon=True)
+    t_b.start()
+    try:
+        assert entry_b.wait(timeout=5.0) is True
+        assert seen_b["outputs_may_be_energized_at_entry"] is True
+        tok_b.request_active_abort("Abort during nonterminal OUTMODE?")
+        # SMU outputs MUST be de-energized BEFORE releasing the held OUTMODE? readback.
+        assert smu_sd_done_b.wait(timeout=2.0) is True
+        writes_b = [c.strip() for op, c in stb.history if op == "WRITE"]
+        xe_idxs_b = [i for i, c in enumerate(writes_b) if c == "XE"]
+        assert sbb.outputs_may_be_energized is False
+        assert bool(xe_idxs_b) and "CL" in writes_b[xe_idxs_b[-1] + 1 :]
+        assert release_b.is_set() is False
+    finally:
+        release_b.set()
+        t_b.join(timeout=3.0)
+        sbb.execute_inner_sweep = orig_exec_b  # type: ignore[method-assign]
+        mbb.verify_live_control_mapping = orig_vb  # type: ignore[method-assign]
+        sbb.verified_safe_shutdown = orig_sd_b  # type: ignore[method-assign]
+
+    assert not t_b.is_alive()
+    assert len(err_b) == 1 and isinstance(err_b[0], MeasurementAbortedError)
+    assert mb.loops[1].heater_range == 0
+    th_rep_b = getattr(err_b[0], "thermal_shutdown_report", None)
+    assert th_rep_b is not None and th_rep_b.confirmed is True
+    assert sum(1 for op, c in stb.history if op == "WRITE" and c.strip() == "XE") == 1
+    run_dir_b = getattr(err_b[0], "run_dir", None)
+    assert run_dir_b is not None
+    rec_b = RunStore.recover(run_dir_b)
+    if "thermal_stabilized" in rec_b.dataframe.columns:
+        assert not bool(rec_b.dataframe["thermal_stabilized"].fillna(False).any())
+    if "thermal_drift_ok" in rec_b.dataframe.columns:
+        assert not bool(rec_b.dataframe["thermal_drift_ok"].fillna(False).any())
+
+
+def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_or_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.instruments import model335_commands as mc
+    from pyvar3.instruments.model335 import ThermalMonitor
+
+    orig_tm_verify = ThermalMonitor.verify_live_control_mapping
+
+    def _run_with_post_verify_injection(*, two_curves: bool, inject_mode: str, sub: str):
+        base = _thermal_plan(
+            setpoints_k=(300.0,), drift_policy="fail", abort_policy="disable_heater"
+        )
+        plan = (
+            dc_replace(
+                base,
+                constant_biases=tuple(b for b in base.constant_biases if b.role != "Drain"),
+                outer_axes=(
+                    OuterVoltageAxis(
+                        role="Drain",
+                        values_v=(0.4, 0.8),
+                        source_range_code=11,
+                        current_compliance_a=0.01,
+                    ),
+                ),
+            )
+            if two_curves
+            else base
+        )
+        _s, m, st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+        m.loops[1].heater_range = 2
+        lock = threading.Lock()
+        poll_state = {"count": 0, "target": None}
+        synced = threading.Event()
+        injected = {"done": False}
+        orig_poll = mb.poll_once
+
+        def _wrapped_poll(*args, **kwargs):
+            snap = orig_poll(*args, **kwargs)
+            with lock:
+                poll_state["count"] += 1
+                if poll_state["target"] is not None and poll_state["count"] >= poll_state["target"]:
+                    synced.set()
+            return snap
+
+        def _wrapped_tm_verify(
+            self: ThermalMonitor,
+            loop: int,
+            expected_channel: str,
+            *,
+            require_closed_loop: bool = True,
+            timeout_s: float = 10.0,
+            pre_exec_check=None,
+            cancel_token=None,
+            active_abort_only: bool = False,
+        ):
+            # Inject only during SweepEngine's post-curve check (active_abort_only=True),
+            # keeping the poller thread free to publish snapshots while verification waits.
+            if active_abort_only and not injected["done"]:
+                injected["done"] = True
+                if inject_mode == "drift":
+                    m.set_drift_offset(8.0)
+                else:
+                    m.set_heater_status(1, mc.HeaterStatus.SHORT)
+                with lock:
+                    poll_state["target"] = poll_state["count"] + 2
+                    synced.clear()
+                assert synced.wait(timeout=2.0) is True
+            return orig_tm_verify(
+                self,
+                loop,
+                expected_channel,
+                require_closed_loop=require_closed_loop,
+                timeout_s=timeout_s,
+                pre_exec_check=pre_exec_check,
+                cancel_token=cancel_token,
+                active_abort_only=active_abort_only,
+            )
+
+        mb.poll_once = _wrapped_poll  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _wrapped_tm_verify)
+        try:
+            res = SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / sub)
+            return res, None, m, st
+        except BaseException as exc:
+            return None, exc, m, st
+        finally:
+            mb.poll_once = orig_poll  # type: ignore[method-assign]
+            monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    # Case A: Single curve with post-curve drift during verify_live_control_mapping -> COMPLETED.
+    res_a, exc_a, _ma, _sta = _run_with_post_verify_injection(
+        two_curves=False, inject_mode="drift", sub="case_a_single_drift"
+    )
+    assert exc_a is None and res_a is not None
+    assert res_a.final_state == "COMPLETED"
+    df_a = RunStore.recover(res_a.run_dir).dataframe
+    assert float(df_a["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df_a["thermal_drift_ok"].all()) is True
+    assert bool(df_a["thermal_stabilized"].all()) is True
+
+    # Case B: Two curves; post-curve drift during curve 0 verify leaves curve 0 intact,
+    # curve 1 fails on pre-check with ThermalFaultError (XE count == 1).
+    res_b, exc_b, _mb, stb = _run_with_post_verify_injection(
+        two_curves=True, inject_mode="drift", sub="case_b_two_curves_drift"
+    )
+    assert res_b is None and isinstance(exc_b, ThermalFaultError)
+    assert sum(1 for op, c in stb.history if op == "WRITE" and c.strip() == "XE") == 1
+    df_b = RunStore.recover(getattr(exc_b, "run_dir")).dataframe
+    assert float(df_b["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df_b["thermal_drift_ok"].all()) is True
+    assert bool(df_b["thermal_stabilized"].all()) is True
+
+    # Case C: Two curves; heater SHORT arriving during curve 0 verify aborts safely
+    # with heater disabled while preserving curve 0's 300 K reading.
+    res_c, exc_c, mc_emu, stc = _run_with_post_verify_injection(
+        two_curves=True, inject_mode="heater_short", sub="case_c_heater_short"
+    )
+    assert res_c is None and isinstance(exc_c, ThermalFaultError)
+    assert sum(1 for op, c in stc.history if op == "WRITE" and c.strip() == "XE") == 1
+    assert mc_emu.loops[1].heater_range == 0
+    df_c = RunStore.recover(getattr(exc_c, "run_dir")).dataframe
+    assert float(df_c["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)

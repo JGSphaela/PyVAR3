@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -417,6 +417,54 @@ def wait_for_stabilization(
     wake = threading.Event()
     unsub = cancel_token._register_wake_event(wake) if cancel_token is not None else (lambda: None)
     last_reason = "no_samples"
+    norm_ch = control_channel.strip().upper()
+
+    def _consume_snapshot_batch(
+        batch: Sequence[ThermalSnapshot],
+        overflowed: bool,
+    ) -> tuple[ThermalSnapshot | None, StabilizationStepResult | None]:
+        nonlocal last_seq, last_reason
+        batch_snap: ThermalSnapshot | None = None
+        batch_step: StabilizationStepResult | None = None
+        if overflowed or (batch and batch[0].sequence_id != last_seq + 1):
+            gap_reason = (
+                "snapshot_history_overflow"
+                if overflowed
+                else "missing_snapshot_sequence"
+            )
+            gap_step = stabilizer.reset_dwell_for_gap(gap_reason)
+            last_reason = gap_step.reason
+            batch_step = gap_step
+        for idx, snap in enumerate(batch):
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise MeasurementAbortedError(
+                    f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                    f"({cancel_token.mode.value})",
+                    mode=cancel_token.mode.value,
+                )
+            if idx > 0 and snap.sequence_id != last_seq + 1:
+                gap_step = stabilizer.reset_dwell_for_gap("missing_snapshot_sequence")
+                last_reason = gap_step.reason
+            last_seq = snap.sequence_id
+            eval_now = (
+                time.monotonic() if idx == len(batch) - 1 else snap.captured_monotonic_s
+            )
+            step = stabilizer.evaluate(snap, now_s=eval_now)
+            last_reason = step.reason
+            batch_snap = snap
+            batch_step = step
+            if on_sample is not None:
+                on_sample(snap, step)
+
+            if fail_on_sensor_alarm and (
+                step.reason.startswith("invalid_sensor_status:")
+                or step.reason.startswith("temperature_alarm:")
+            ):
+                raise ThermalFaultError(
+                    f"Model 335 sensor {control_channel} alarm during stabilization: "
+                    f"{step.reason}"
+                )
+        return batch_snap, batch_step
 
     try:
         while True:
@@ -445,50 +493,13 @@ def wait_for_stabilization(
                 continue
 
             snaps, overflowed = monitor.get_snapshots_since(last_seq)
-            if overflowed or (snaps and snaps[0].sequence_id != last_seq + 1):
-                gap_reason = (
-                    "snapshot_history_overflow"
-                    if overflowed
-                    else "missing_snapshot_sequence"
-                )
-                gap_step = stabilizer.reset_dwell_for_gap(gap_reason)
-                last_reason = gap_step.reason
             if not snaps:
+                if overflowed:
+                    _consume_snapshot_batch(snaps, overflowed)
                 last_seq = max(last_seq, woke_snap.sequence_id)
                 continue
 
-            norm_ch = control_channel.strip().upper()
-            final_snap: ThermalSnapshot | None = None
-            final_step: StabilizationStepResult | None = None
-            for idx, snap in enumerate(snaps):
-                if cancel_token is not None and cancel_token.is_cancelled:
-                    raise MeasurementAbortedError(
-                        f"Thermal stabilization to {setpoint_k:g} K cancelled "
-                        f"({cancel_token.mode.value})",
-                        mode=cancel_token.mode.value,
-                    )
-                if idx > 0 and snap.sequence_id != last_seq + 1:
-                    gap_step = stabilizer.reset_dwell_for_gap("missing_snapshot_sequence")
-                    last_reason = gap_step.reason
-                last_seq = snap.sequence_id
-                eval_now = (
-                    time.monotonic() if idx == len(snaps) - 1 else snap.captured_monotonic_s
-                )
-                step = stabilizer.evaluate(snap, now_s=eval_now)
-                last_reason = step.reason
-                final_snap = snap
-                final_step = step
-                if on_sample is not None:
-                    on_sample(snap, step)
-
-                if fail_on_sensor_alarm and (
-                    step.reason.startswith("invalid_sensor_status:")
-                    or step.reason.startswith("temperature_alarm:")
-                ):
-                    raise ThermalFaultError(
-                        f"Model 335 sensor {control_channel} alarm during stabilization: "
-                        f"{step.reason}"
-                    )
+            final_snap, final_step = _consume_snapshot_batch(snaps, overflowed)
 
             if final_step is not None and final_step.stabilized and final_snap is not None:
                 reading = final_snap.readings[norm_ch]
@@ -520,15 +531,15 @@ def wait_for_stabilization(
                                 )
 
                         try:
-                            if (
-                                "pre_exec_check"
-                                in inspect.signature(
-                                    monitor.verify_live_control_mapping
-                                ).parameters
-                            ):
-                                verify_kwargs["pre_exec_check"] = _cancel_guard
+                            v_params = inspect.signature(
+                                monitor.verify_live_control_mapping
+                            ).parameters
                         except (TypeError, ValueError):
-                            pass
+                            v_params = {}
+                        if "pre_exec_check" in v_params:
+                            verify_kwargs["pre_exec_check"] = _cancel_guard
+                        if "cancel_token" in v_params:
+                            verify_kwargs["cancel_token"] = cancel_token
                     try:
                         monitor.verify_live_control_mapping(
                             monitor.control_loop,
@@ -553,6 +564,46 @@ def wait_for_stabilization(
                             f"({cancel_token.mode.value})",
                             mode=cancel_token.mode.value,
                         )
+                    if time.monotonic() >= deadline:
+                        raise ThermalTimeoutError(
+                            f"Thermal stabilization to {setpoint_k:g} K timed out after "
+                            f"{policy.timeout_s:.1f}s during live control mapping check "
+                            f"(last state={last_reason}, dwell_resets={stabilizer.dwell_resets})"
+                        )
+                    still_stabilized = True
+                    while True:
+                        post_snaps, post_overflowed = monitor.get_snapshots_since(last_seq)
+                        if not post_overflowed and not post_snaps:
+                            break
+                        drained_snap, drained_step = _consume_snapshot_batch(
+                            post_snaps, post_overflowed
+                        )
+                        if cancel_token is not None and cancel_token.is_cancelled:
+                            raise MeasurementAbortedError(
+                                f"Thermal stabilization to {setpoint_k:g} K cancelled "
+                                f"({cancel_token.mode.value})",
+                                mode=cancel_token.mode.value,
+                            )
+                        if time.monotonic() >= deadline:
+                            raise ThermalTimeoutError(
+                                f"Thermal stabilization to {setpoint_k:g} K timed out after "
+                                f"{policy.timeout_s:.1f}s during live control mapping check "
+                                f"(last state={last_reason}, "
+                                f"dwell_resets={stabilizer.dwell_resets})"
+                            )
+                        if (
+                            post_overflowed
+                            or drained_step is None
+                            or not drained_step.stabilized
+                            or drained_snap is None
+                        ):
+                            still_stabilized = False
+                            break
+                        final_snap = drained_snap
+                        final_step = drained_step
+                        reading = final_snap.readings[norm_ch]
+                    if not still_stabilized:
+                        continue
                     post_verify_now = time.monotonic()
                     if post_verify_now >= deadline:
                         raise ThermalTimeoutError(

@@ -547,3 +547,211 @@ def test_rereview_wait_for_stabilization_rechecks_deadline_and_sample_age_after_
     assert rep.dwell_resets >= 1
     assert rep.last_reset_reason is not None
     assert rep.last_reset_reason.startswith("stale_sample_after_mapping_check:")
+
+
+def test_rereview_wait_for_stabilization_drains_post_verify_snapshots_including_ramping() -> None:
+    import time
+    from dataclasses import replace as dc_replace
+
+    class _PostVerifyStub:
+        control_loop = 1
+
+        def __init__(self, inject_kind: str) -> None:
+            self._inject_kind = inject_kind
+            self._snaps: list[ThermalSnapshot] = []
+            self._seq = 0
+            self._last_t: float | None = None
+            self.verify_calls = 0
+
+        def _append(
+            self,
+            t_s: float,
+            temp_k: float = 100.0,
+            *,
+            is_ramping: bool = False,
+            alarm_high: bool = False,
+        ) -> ThermalSnapshot:
+            self._seq += 1
+            s = _snap(
+                self._seq,
+                t_s,
+                temp_k,
+                is_ramping=is_ramping,
+                alarm_high=alarm_high,
+            )
+            self._snaps.append(s)
+            self._last_t = t_s
+            return s
+
+        def _push_burst(self) -> ThermalSnapshot:
+            now_s = time.monotonic()
+            if self._last_t is None or (now_s - 0.04) > self._last_t:
+                for offset_s in (-0.04, -0.02, 0.0):
+                    self._append(now_s + offset_s, 100.0)
+            else:
+                self._append(max(now_s, self._last_t + 0.02), 100.0)
+            return self._snaps[-1]
+
+        def get_latest_snapshot(self) -> ThermalSnapshot | None:
+            return self._snaps[-1] if self._snaps else None
+
+        def wait_for_fresh_snapshot(
+            self,
+            *,
+            after_sequence_id: int,
+            timeout_s: float,
+            wake_event: threading.Event | None = None,
+        ) -> ThermalSnapshot | None:
+            if wake_event is not None and wake_event.is_set():
+                return None
+            if self._snaps and self._snaps[-1].sequence_id > after_sequence_id:
+                return self._snaps[-1]
+            return self._push_burst()
+
+        def get_snapshots_since(self, after_sequence_id: int) -> tuple[list[ThermalSnapshot], bool]:
+            return ([s for s in self._snaps if s.sequence_id > after_sequence_id], False)
+
+        def verify_live_control_mapping(
+            self,
+            loop: int,
+            expected_channel: str,
+            *,
+            require_closed_loop: bool = True,
+            timeout_s: float = 10.0,
+        ) -> tuple[OutputControlMode, str | None]:
+            self.verify_calls += 1
+            if self.verify_calls == 1:
+                next_t = max(
+                    time.monotonic(),
+                    (self._last_t + 0.02) if self._last_t is not None else time.monotonic(),
+                )
+                if self._inject_kind == "ramping":
+                    self._append(next_t, 100.0, is_ramping=True)
+                elif self._inject_kind == "drift":
+                    self._append(next_t, 105.0)
+                elif self._inject_kind == "alarm":
+                    self._append(next_t, 100.0, alarm_high=True)
+            return (OutputControlMode.CLOSED_LOOP_PID, expected_channel)
+
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.5,
+        max_slope_k_per_min=10.0,
+        slope_window_s=0.30,
+        min_slope_samples=2,
+        min_slope_span_s=0.01,
+        dwell_s=0.01,
+        timeout_s=3.0,
+        max_sample_age_s=0.50,
+        require_ramp_complete=True,
+        max_consecutive_comm_errors=3,
+    )
+
+    # Case A: Stub monitor emits is_ramping=True during verification #1.
+    stub_ramp = _PostVerifyStub("ramping")
+    seen_reasons_a: list[str] = []
+    rep_a = wait_for_stabilization(
+        stub_ramp,
+        100.0,
+        pol,
+        control_channel="A",
+        on_sample=lambda _s, st: seen_reasons_a.append(st.reason),
+    )
+    assert rep_a.stabilized is True
+    assert "ramp_in_progress" in seen_reasons_a
+    assert stub_ramp.verify_calls >= 2
+    assert rep_a.dwell_resets >= 1
+    assert rep_a.last_reset_reason == "ramp_in_progress"
+
+    # Case B: Real ThermalMonitor + Model335Emulator publishes is_ramping=True while
+    # verify_live_control_mapping is waiting to return.
+    emu = Model335Emulator(initial_temp_k=100.0, noise_sigma_k=0.0)
+    backend = Model335Backend(
+        "sim://m335-post-verify-ramp",
+        transport_factory=lambda _r, _t: MockVisaTransport(emu),
+    )
+    backend.connect()
+    backend.discover_inventory()
+    mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.01)
+    orig_poll = backend.poll_once
+    orig_mon_verify = mon.verify_live_control_mapping
+    in_verify = threading.Event()
+    ramp_published = threading.Event()
+    ramp_state = {"emitted": False, "published_seq": None, "verify_calls": 0}
+    seen_b: list[tuple[int, str]] = []
+
+    def _poll_with_ramp(*args, **kwargs):
+        snap = orig_poll(*args, **kwargs)
+        if ramp_state["emitted"] and not ramp_published.is_set():
+            ramp_published.set()
+        if in_verify.is_set() and not ramp_state["emitted"]:
+            ramp_state["emitted"] = True
+            return dc_replace(snap, is_ramping=True)
+        return snap
+
+    def _verify_spy(*args, **kwargs):
+        ramp_state["verify_calls"] += 1
+        res = orig_mon_verify(*args, **kwargs)
+        if ramp_state["verify_calls"] == 1:
+            in_verify.set()
+            assert ramp_published.wait(timeout=2.0) is True
+        return res
+
+    backend.poll_once = _poll_with_ramp  # type: ignore[method-assign]
+    mon.verify_live_control_mapping = _verify_spy  # type: ignore[method-assign]
+    mon.start()
+    try:
+        assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
+        pol_b = ThermalStabilizationPolicy(
+            tolerance_k=0.5,
+            max_slope_k_per_min=10.0,
+            slope_window_s=0.50,
+            min_slope_samples=2,
+            min_slope_span_s=0.02,
+            dwell_s=0.06,
+            timeout_s=3.0,
+            max_sample_age_s=1.0,
+            require_ramp_complete=True,
+            max_consecutive_comm_errors=3,
+        )
+        rep_b = wait_for_stabilization(
+            mon,
+            100.0,
+            pol_b,
+            control_channel="A",
+            on_sample=lambda s, st: seen_b.append((s.sequence_id, st.reason)),
+        )
+        assert rep_b.stabilized is True
+        assert any(r == "ramp_in_progress" for _, r in seen_b)
+        assert ramp_state["verify_calls"] >= 2
+        assert rep_b.dwell_resets >= 1
+        assert rep_b.last_reset_reason == "ramp_in_progress"
+    finally:
+        backend.poll_once = orig_poll  # type: ignore[method-assign]
+        mon.verify_live_control_mapping = orig_mon_verify  # type: ignore[method-assign]
+        mon.stop(timeout_s=2.0)
+        backend.close()
+
+    # Case C: Post-verification drift resets dwell and recovers; alarm raises ThermalFaultError.
+    stub_drift = _PostVerifyStub("drift")
+    seen_drift: list[str] = []
+    rep_drift = wait_for_stabilization(
+        stub_drift,
+        100.0,
+        pol,
+        control_channel="A",
+        on_sample=lambda _s, st: seen_drift.append(st.reason),
+    )
+    assert rep_drift.stabilized is True
+    assert "tolerance_exceeded" in seen_drift
+    assert stub_drift.verify_calls >= 2
+    assert rep_drift.dwell_resets >= 1
+
+    stub_alarm = _PostVerifyStub("alarm")
+    with pytest.raises(ThermalFaultError, match="temperature_alarm"):
+        wait_for_stabilization(
+            stub_alarm,
+            100.0,
+            pol,
+            control_channel="A",
+            fail_on_sensor_alarm=True,
+        )

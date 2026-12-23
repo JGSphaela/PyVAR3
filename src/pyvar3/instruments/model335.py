@@ -268,11 +268,13 @@ class _QueuedThermalCommand:
         *,
         pre_exec_check: Callable[[], None] | None = None,
         generation_token: object | None = None,
+        wake_event: threading.Event | None = None,
     ) -> None:
         self.name = name
         self.fn = fn
         self.pre_exec_check = pre_exec_check
         self.generation_token = generation_token
+        self.wake_event = wake_event
         self.lock = threading.Lock()
         self.state: str = "PENDING"
         self.done = threading.Event()
@@ -2031,63 +2033,84 @@ class ThermalMonitor:
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
         is_write: bool = True,
+        cancel_token: Any | None = None,
+        active_abort_only: bool = False,
     ) -> Any:
         self.backend._assert_run_lease_owner(f"ThermalMonitor.{name}")
         cmd: _QueuedThermalCommand | None = None
-        with self._lifecycle_lock:
-            th = self._thread
-            stop_ev = self._active_stop_event
-            tok = self._active_token
-            cmd_q = self._cmd_queue
-            if th is not None and th.is_alive():
-                if stop_ev is not None and stop_ev.is_set():
-                    raise ThermalFaultError(
-                        f"Model 335 poller thread is stopping; refusing command {name!r}"
-                    )
-                cmd = _QueuedThermalCommand(
-                    name,
-                    fn,
-                    pre_exec_check=pre_exec_check,
-                    generation_token=tok,
-                )
-                cmd_q.put(cmd)
-        if cmd is None:
-            if pre_exec_check is not None:
-                pre_exec_check()
-            return fn()
-        with self._cond:
-            self._cond.notify_all()
-        deadline = time.monotonic() + timeout_s
+        wait_ev: threading.Event | None = None
+        unreg_wake: Callable[[], None] | None = None
+        if cancel_token is not None and hasattr(cancel_token, "_register_wake_event"):
+            wait_ev = threading.Event()
+            unreg_wake = cancel_token._register_wake_event(
+                wait_ev, active_abort_only=active_abort_only
+            )
         try:
-            while not cmd.done.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    break
-                if pre_exec_check is not None:
-                    try:
-                        pre_exec_check()
-                    except BaseException as guard_exc:
-                        with cmd.lock:
-                            if cmd.state == "PENDING":
-                                cmd.state = "CANCELLED"
-                                cmd.error = guard_exc
-                                raise
-                cmd.done.wait(timeout=min(0.05, rem))
-        except BaseException as inter_exc:
-            with cmd.lock:
-                if cmd.state == "PENDING":
-                    cmd.state = "CANCELLED"
-                elif cmd.state == "RUNNING":
-                    cmd.state = "TIMED_OUT_IN_FLIGHT"
-                    if is_write:
-                        msg = (
-                            f"Interrupted ({type(inter_exc).__name__}) waiting for Model 335 "
-                            f"control command {name!r} while already in flight; hardware state "
-                            "is indeterminate"
+            with self._lifecycle_lock:
+                th = self._thread
+                stop_ev = self._active_stop_event
+                tok = self._active_token
+                cmd_q = self._cmd_queue
+                if th is not None and th.is_alive():
+                    if stop_ev is not None and stop_ev.is_set():
+                        raise ThermalFaultError(
+                            f"Model 335 poller thread is stopping; refusing command {name!r}"
                         )
-                        with self._cond:
-                            self._indeterminate_writes.append(msg)
-            raise
+                    cmd = _QueuedThermalCommand(
+                        name,
+                        fn,
+                        pre_exec_check=pre_exec_check,
+                        generation_token=tok,
+                        wake_event=wait_ev,
+                    )
+                    cmd_q.put(cmd)
+            if cmd is None:
+                if pre_exec_check is not None:
+                    pre_exec_check()
+                return fn()
+            with self._cond:
+                self._cond.notify_all()
+            deadline = time.monotonic() + timeout_s
+            try:
+                while not cmd.done.is_set():
+                    if pre_exec_check is not None:
+                        try:
+                            pre_exec_check()
+                        except BaseException as guard_exc:
+                            with cmd.lock:
+                                if cmd.state == "PENDING":
+                                    cmd.state = "CANCELLED"
+                                    cmd.error = guard_exc
+                                    raise
+                                if cmd.state == "RUNNING" and not is_write:
+                                    cmd.state = "TIMED_OUT_IN_FLIGHT"
+                                    cmd.error = guard_exc
+                                    raise
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    if wait_ev is not None and not wait_ev.is_set():
+                        wait_ev.wait(timeout=min(0.05, rem))
+                    else:
+                        cmd.done.wait(timeout=min(0.02, rem))
+            except BaseException as inter_exc:
+                with cmd.lock:
+                    if cmd.state == "PENDING":
+                        cmd.state = "CANCELLED"
+                    elif cmd.state == "RUNNING":
+                        cmd.state = "TIMED_OUT_IN_FLIGHT"
+                        if is_write:
+                            msg = (
+                                f"Interrupted ({type(inter_exc).__name__}) waiting for Model 335 "
+                                f"control command {name!r} while already in flight; hardware state "
+                                "is indeterminate"
+                            )
+                            with self._cond:
+                                self._indeterminate_writes.append(msg)
+                raise
+        finally:
+            if unreg_wake is not None:
+                unreg_wake()
         with cmd.lock:
             if cmd.state == "COMPLETED":
                 if cmd.error is not None:
@@ -2212,6 +2235,8 @@ class ThermalMonitor:
         require_closed_loop: bool = True,
         timeout_s: float = 10.0,
         pre_exec_check: Callable[[], None] | None = None,
+        cancel_token: Any | None = None,
+        active_abort_only: bool = False,
     ) -> tuple[mc.OutputControlMode, str | None]:
         return self._run_command(
             f"OUTMODE? {loop}",
@@ -2223,6 +2248,8 @@ class ThermalMonitor:
             timeout_s=timeout_s,
             pre_exec_check=pre_exec_check,
             is_write=False,
+            cancel_token=cancel_token,
+            active_abort_only=active_abort_only,
         )
 
     def apply_abort_policy(
@@ -2273,6 +2300,8 @@ class ThermalMonitor:
                         "poller generation"
                     )
                     cmd.done.set()
+                    if cmd.wake_event is not None:
+                        cmd.wake_event.set()
                     continue
                 if cancel_pending or (stop_event is not None and stop_event.is_set()):
                     cmd.state = "CANCELLED"
@@ -2280,6 +2309,8 @@ class ThermalMonitor:
                         f"ThermalMonitor stopped before executing queued command {cmd.name!r}"
                     )
                     cmd.done.set()
+                    if cmd.wake_event is not None:
+                        cmd.wake_event.set()
                     continue
                 cmd.state = "RUNNING"
             res: Any = None
@@ -2295,6 +2326,8 @@ class ThermalMonitor:
                 cmd.error = err
                 cmd.state = "COMPLETED"
                 cmd.done.set()
+                if cmd.wake_event is not None:
+                    cmd.wake_event.set()
 
     def _publish_snapshot(self, snap: ThermalSnapshot) -> None:
         with self._cond:

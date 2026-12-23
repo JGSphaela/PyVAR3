@@ -45,7 +45,11 @@ from pyvar3.instruments.model335 import (
     ThermalShutdownReport,
     ThermalSnapshot,
 )
-from pyvar3.instruments.model335_commands import HeaterStatus, OutputControlMode
+from pyvar3.instruments.model335_commands import (
+    HeaterStatus,
+    OutputControlMode,
+    ThermalReadingStatusFlag,
+)
 from pyvar3.instruments.resource_id import is_sim_resource
 from pyvar3.instruments.safety import (
     CancellationToken,
@@ -160,13 +164,21 @@ def _snapshot_to_thermal_context(
             fresh = age_s <= th.max_chunk_sample_age_s
             eff_valid = bool(r.is_valid and r.raw_status_code == 0 and fresh)
             temp_val = r.temperature_k if eff_valid else None
+            if r.alarm_known:
+                al_hi: bool | None = bool(r.alarm_high)
+                al_lo: bool | None = bool(r.alarm_low)
+                al_act: bool | None = bool(r.alarm_active)
+            else:
+                al_hi = None
+                al_lo = None
+                al_act = None
             readings_out[ch] = {
                 "temperature_k": temp_val,
                 "status_code": f"{r.raw_status_code:03d}",
                 "is_valid": eff_valid,
-                "alarm_high": bool(r.alarm_high),
-                "alarm_low": bool(r.alarm_low),
-                "alarm_active": bool(r.alarm_active),
+                "alarm_high": al_hi,
+                "alarm_low": al_lo,
+                "alarm_active": al_act,
                 "age_s": round(age_s, 6),
                 "timestamp_utc": r.timestamp_utc,
                 "monotonic_s": r.monotonic_s,
@@ -417,13 +429,13 @@ def _interval_relation_to_boundary(
     return "spanning"
 
 
-def _reading_is_in_curve(
+def _reading_field_in_curve(
     r: ThermalReading,
     *,
     acq_end_s: float,
     acq_end_perf_ns: int | None,
-) -> bool:
-    """Return True only when KRDG?, RDGST?, and ALARMST? all completed <= acq_end."""
+) -> tuple[bool, bool, bool]:
+    """Return ``(krdg_in, rdgst_in, alarmst_in)`` against ``acq_end``."""
     intervals = (
         (
             r.monotonic_s,
@@ -444,10 +456,10 @@ def _reading_is_in_curve(
             r.alarm_completed_perf_ns,
         ),
     )
+    results: list[bool] = []
     for idx, (s_mono, s_perf, d_mono, d_perf) in enumerate(intervals):
         if s_mono is None and s_perf is None and d_mono is None and d_perf is None:
-            if idx == 0:
-                return False
+            results.append(idx != 0)
             continue
         eff_s_mono = s_mono if s_mono is not None else r.monotonic_s
         rel = _interval_relation_to_boundary(
@@ -458,9 +470,20 @@ def _reading_is_in_curve(
             boundary_mono_s=acq_end_s,
             boundary_perf_ns=acq_end_perf_ns,
         )
-        if rel != "in_curve":
-            return False
-    return True
+        results.append(rel == "in_curve")
+    return (results[0], results[1], results[2])
+
+
+def _reading_is_in_curve(
+    r: ThermalReading,
+    *,
+    acq_end_s: float,
+    acq_end_perf_ns: int | None,
+) -> bool:
+    """Return True only when KRDG?, RDGST?, and ALARMST? all completed <= acq_end."""
+    return all(
+        _reading_field_in_curve(r, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns)
+    )
 
 
 def _heater_output_is_in_curve(
@@ -545,20 +568,92 @@ def _partition_curve_thermal_snapshots(
         )
         if not snap.comm_ok:
             if snap_in_curve:
-                in_curve.append(snap)
+                dropped_alarms: set[str] = set()
+                for ch in snap.observed_alarms:
+                    iv = snap.observed_alarm_intervals.get(ch)
+                    if iv is None or all(v is None for v in iv):
+                        continue
+                    al_s_mono, al_s_perf, al_d_mono, al_d_perf = iv
+                    eff_al_s_mono = al_s_mono if al_s_mono is not None else s_start
+                    if (
+                        _interval_relation_to_boundary(
+                            eff_al_s_mono,
+                            al_s_perf,
+                            al_d_mono,
+                            al_d_perf,
+                            boundary_mono_s=acq_end_s,
+                            boundary_perf_ns=acq_end_perf_ns,
+                        )
+                        != "in_curve"
+                    ):
+                        dropped_alarms.add(ch)
+                if dropped_alarms:
+                    in_curve.append(
+                        replace(
+                            snap,
+                            observed_alarms={
+                                ch: al
+                                for ch, al in snap.observed_alarms.items()
+                                if ch not in dropped_alarms
+                            },
+                            observed_alarm_intervals={
+                                ch: iv
+                                for ch, iv in snap.observed_alarm_intervals.items()
+                                if ch not in dropped_alarms
+                            },
+                        )
+                    )
+                else:
+                    in_curve.append(snap)
                 post_safety.append(snap)
             else:
                 post_safety.append(snap)
             continue
 
         in_ch_readings: dict[str, ThermalReading] = {}
+        projected_err_readings: dict[str, ThermalReading] = {}
         not_in_ch_readings: dict[str, ThermalReading] = {}
+        strip_obs_alarm_channels: set[str] = set()
         for ch in th.monitor_channels:
             if ch not in snap.readings:
                 continue
             r = snap.readings[ch]
-            if _reading_is_in_curve(r, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns):
+            k_in, s_in, a_in = _reading_field_in_curve(
+                r, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns
+            )
+            if k_in and s_in and a_in:
                 in_ch_readings[ch] = r
+                continue
+            has_in_curve_bad_status = (s_in and r.raw_status_code != 0) or (
+                k_in and s_in and not r.is_valid
+            )
+            has_in_curve_alarm = a_in and r.alarm_active
+            if has_in_curve_bad_status or has_in_curve_alarm:
+                r_kwargs: dict[str, Any] = {}
+                if not k_in:
+                    r_kwargs["temperature_k"] = math.nan
+                    r_kwargs["is_valid"] = False
+                    r_kwargs["completed_monotonic_s"] = None
+                    r_kwargs["started_perf_ns"] = None
+                    r_kwargs["completed_perf_ns"] = None
+                if not s_in:
+                    r_kwargs["raw_status_code"] = 0
+                    r_kwargs["status_flags"] = ThermalReadingStatusFlag(0)
+                    r_kwargs["is_valid"] = False
+                    r_kwargs["status_started_monotonic_s"] = None
+                    r_kwargs["status_completed_monotonic_s"] = None
+                    r_kwargs["status_started_perf_ns"] = None
+                    r_kwargs["status_completed_perf_ns"] = None
+                if not a_in:
+                    r_kwargs["alarm_high"] = False
+                    r_kwargs["alarm_low"] = False
+                    r_kwargs["alarm_known"] = False
+                    r_kwargs["alarm_started_monotonic_s"] = None
+                    r_kwargs["alarm_completed_monotonic_s"] = None
+                    r_kwargs["alarm_started_perf_ns"] = None
+                    r_kwargs["alarm_completed_perf_ns"] = None
+                    strip_obs_alarm_channels.add(ch)
+                projected_err_readings[ch] = replace(r, **r_kwargs)
             else:
                 not_in_ch_readings[ch] = r
 
@@ -579,11 +674,12 @@ def _partition_curve_thermal_snapshots(
         missing_in_curve = (
             any(ch not in snap.readings for ch in th.monitor_channels) and snap_in_curve
         )
-        if not in_ch_readings and not missing_in_curve:
+        if not in_ch_readings and not projected_err_readings and not missing_in_curve:
             post_safety.append(snap)
         else:
             latest_in_curve_readings.update(in_ch_readings)
-            needs_reading_proj = bool(not_in_ch_readings)
+            latest_in_curve_readings.update(projected_err_readings)
+            needs_reading_proj = bool(not_in_ch_readings or projected_err_readings)
             needs_htr_proj = snap.heater_output_pct is not None and not htr_in_curve
             if not needs_reading_proj and not needs_htr_proj:
                 in_curve.append(snap)
@@ -591,17 +687,27 @@ def _partition_curve_thermal_snapshots(
                 repl_kwargs: dict[str, Any] = {}
                 if needs_reading_proj:
                     projected_readings: dict[str, ThermalReading] = dict(in_ch_readings)
+                    projected_readings.update(projected_err_readings)
                     for ch in not_in_ch_readings:
                         if ch in latest_in_curve_readings:
                             projected_readings[ch] = latest_in_curve_readings[ch]
                     repl_kwargs["readings"] = projected_readings
+                    dropped_obs_chs = set(not_in_ch_readings) | strip_obs_alarm_channels
                     if snap.observed_alarms and any(
-                        ch in snap.observed_alarms for ch in not_in_ch_readings
+                        ch in snap.observed_alarms for ch in dropped_obs_chs
                     ):
                         repl_kwargs["observed_alarms"] = {
                             ch: al
                             for ch, al in snap.observed_alarms.items()
-                            if ch not in not_in_ch_readings
+                            if ch not in dropped_obs_chs
+                        }
+                    if snap.observed_alarm_intervals and any(
+                        ch in snap.observed_alarm_intervals for ch in dropped_obs_chs
+                    ):
+                        repl_kwargs["observed_alarm_intervals"] = {
+                            ch: iv
+                            for ch, iv in snap.observed_alarm_intervals.items()
+                            if ch not in dropped_obs_chs
                         }
                 if needs_htr_proj:
                     repl_kwargs["heater_output_pct"] = latest_htr_pct

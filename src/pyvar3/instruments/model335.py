@@ -153,6 +153,7 @@ class ThermalReading:
     alarm_completed_monotonic_s: float | None = None
     alarm_started_perf_ns: int | None = None
     alarm_completed_perf_ns: int | None = None
+    alarm_known: bool = True
 
     @property
     def alarm_active(self) -> bool:
@@ -184,6 +185,7 @@ class ThermalReading:
             "alarm_completed_monotonic_s": self.alarm_completed_monotonic_s,
             "alarm_started_perf_ns": self.alarm_started_perf_ns,
             "alarm_completed_perf_ns": self.alarm_completed_perf_ns,
+            "alarm_known": self.alarm_known,
             "sequence_id": self.sequence_id,
         }
 
@@ -212,6 +214,9 @@ class ThermalSnapshot:
     observed_alarms: Mapping[str, tuple[bool, bool]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    observed_alarm_intervals: Mapping[
+        str, tuple[float | None, int | None, float | None, int | None]
+    ] = field(default_factory=lambda: MappingProxyType({}))
     control_mode: mc.OutputControlMode | None = None
     observed_control_mapping: tuple[mc.OutputControlMode, str | None] | None = None
     poll_started_monotonic_s: float | None = None
@@ -225,6 +230,11 @@ class ThermalSnapshot:
         object.__setattr__(self, "readings", MappingProxyType(dict(self.readings)))
         object.__setattr__(
             self, "observed_alarms", MappingProxyType(dict(self.observed_alarms))
+        )
+        object.__setattr__(
+            self,
+            "observed_alarm_intervals",
+            MappingProxyType(dict(self.observed_alarm_intervals)),
         )
 
     def live_control_mapping(
@@ -281,6 +291,17 @@ class ThermalSnapshot:
             "observed_alarms": {
                 ch: {"alarm_high": bool(hi), "alarm_low": bool(lo)}
                 for ch, (hi, lo) in sorted(self.observed_alarms.items())
+            },
+            "observed_alarm_intervals": {
+                ch: {
+                    "started_monotonic_s": s_m,
+                    "started_perf_ns": s_p,
+                    "completed_monotonic_s": d_m,
+                    "completed_perf_ns": d_p,
+                }
+                for ch, (s_m, s_p, d_m, d_p) in sorted(
+                    self.observed_alarm_intervals.items()
+                )
             },
         }
 
@@ -403,6 +424,9 @@ class Model335Backend:
         self._heater_evidence_epoch: int = 0
         self._inventory_epoch: int = 0
         self._last_poll_observed_alarms: dict[str, tuple[bool, bool]] = {}
+        self._last_poll_observed_alarm_intervals: dict[
+            str, tuple[float, int, float, int]
+        ] = {}
         self._last_poll_observed_control_mapping: (
             tuple[mc.OutputControlMode, str | None] | None
         ) = None
@@ -536,6 +560,14 @@ class Model335Backend:
         with self._io_lock:
             obs = dict(self._last_poll_observed_alarms)
             self._last_poll_observed_alarms.clear()
+            return obs
+
+    def _pop_last_poll_observed_alarm_intervals(
+        self,
+    ) -> dict[str, tuple[float, int, float, int]]:
+        with self._io_lock:
+            obs = dict(self._last_poll_observed_alarm_intervals)
+            self._last_poll_observed_alarm_intervals.clear()
             return obs
 
     def _pop_last_poll_observed_control_mapping(
@@ -1538,6 +1570,7 @@ class Model335Backend:
             self._last_poll_started_monotonic_s = poll_start_s
             self._last_poll_started_perf_ns = poll_start_perf_ns
             self._last_poll_observed_alarms = {}
+            self._last_poll_observed_alarm_intervals = {}
             self._last_poll_observed_control_mapping = None
             readings: dict[str, ThermalReading] = {}
 
@@ -1570,6 +1603,12 @@ class Model335Backend:
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
                 if alarm_high or alarm_low:
                     self._last_poll_observed_alarms[ch] = (alarm_high, alarm_low)
+                    self._last_poll_observed_alarm_intervals[ch] = (
+                        al_start_s,
+                        al_start_perf_ns,
+                        al_done_s,
+                        al_done_perf_ns,
+                    )
                 code, flags, st_ok = mc.parse_reading_status(raw_st)
                 temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
                 valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
@@ -1650,7 +1689,9 @@ class Model335Backend:
                 setp_units = inv.inputs[ctrl_ch].units.name
 
             observed_alarms = dict(self._last_poll_observed_alarms)
+            observed_alarm_intervals = dict(self._last_poll_observed_alarm_intervals)
             self._last_poll_observed_alarms.clear()
+            self._last_poll_observed_alarm_intervals.clear()
             self._last_poll_observed_control_mapping = None
             self._last_poll_started_monotonic_s = None
             self._last_poll_started_perf_ns = None
@@ -1674,6 +1715,7 @@ class Model335Backend:
                 last_error=None,
                 consecutive_comm_errors=0,
                 observed_alarms=observed_alarms,
+                observed_alarm_intervals=observed_alarm_intervals,
                 control_mode=ctrl_mode,
                 observed_control_mapping=(ctrl_mode, ctrl_ch),
                 poll_started_monotonic_s=poll_start_s,
@@ -2616,6 +2658,9 @@ class ThermalMonitor:
                     self._consecutive_comm_errors += 1
                     self._seq += 1
                     obs_alarms = self.backend._pop_last_poll_observed_alarms()
+                    obs_alarm_intervals = (
+                        self.backend._pop_last_poll_observed_alarm_intervals()
+                    )
                     obs_mapping = self.backend._pop_last_poll_observed_control_mapping()
                     obs_poll_start = self.backend._pop_last_poll_started_monotonic_s()
                     obs_poll_perf = self.backend._pop_last_poll_started_perf_ns()
@@ -2644,6 +2689,7 @@ class ThermalMonitor:
                         last_error=str(exc),
                         consecutive_comm_errors=self._consecutive_comm_errors,
                         observed_alarms=obs_alarms,
+                        observed_alarm_intervals=obs_alarm_intervals,
                         control_mode=err_ctrl_mode,
                         observed_control_mapping=obs_mapping,
                         poll_started_monotonic_s=(

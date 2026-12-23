@@ -2540,18 +2540,25 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
         "sim://m335-immutable-snap", transport_factory=lambda _r, _t: tr
     )
     seen_cb: list[ThermalSnapshot] = []
+    cb_called = threading.Event()
+
+    def _on_snap(snap: ThermalSnapshot) -> None:
+        seen_cb.append(snap)
+        cb_called.set()
+
     with backend:
         backend.discover_inventory(query_heater_status=True)
         mon = ThermalMonitor(
             backend,
             monitor_channels=("A", "B"),
             poll_interval_s=0.02,
-            on_snapshot=seen_cb.append,
+            on_snapshot=_on_snap,
         )
         mon.start()
         try:
             s_wait = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
             assert s_wait is not None
+            assert cb_called.wait(timeout=2.0) is True
             s_latest = mon.get_latest_snapshot()
             assert s_latest is not None
             snaps, _ovf = mon.get_snapshots_since(0)
@@ -2561,6 +2568,7 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
             for candidate in (s_wait, s_latest, snaps[0], snaps_if[0], seen_cb[0]):
                 assert set(candidate.readings.keys()) == {"A", "B"}
                 assert candidate.observed_alarms.get("A") == (True, False)
+                assert "A" in candidate.observed_alarm_intervals
                 with pytest.raises((TypeError, AttributeError)):
                     candidate.readings.pop("B")  # type: ignore[attr-defined]
                 with pytest.raises(TypeError):
@@ -2571,10 +2579,15 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
                     candidate.observed_alarms["B"] = (True, False)  # type: ignore[index]
                 with pytest.raises(TypeError):
                     del candidate.observed_alarms["A"]  # type: ignore[attr-defined]
+                with pytest.raises(TypeError):
+                    candidate.observed_alarm_intervals["B"] = (1.0, 1, 1.0, 2)  # type: ignore[index]
+                with pytest.raises(TypeError):
+                    del candidate.observed_alarm_intervals["A"]  # type: ignore[attr-defined]
 
             # Caller-mutated dict passed to ThermalSnapshot constructor cannot leak in.
             src_readings = dict(s_latest.readings)
             src_alarms = dict(s_latest.observed_alarms)
+            src_alarm_ivs = dict(s_latest.observed_alarm_intervals)
             constructed = ThermalSnapshot(
                 captured_utc=s_latest.captured_utc,
                 captured_monotonic_s=s_latest.captured_monotonic_s,
@@ -2591,16 +2604,20 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
                 heater_output_pct=0.0,
                 heater_status=mc.HeaterStatus.NO_ERROR,
                 observed_alarms=src_alarms,
+                observed_alarm_intervals=src_alarm_ivs,
             )
             src_readings.pop("B")
             src_alarms["A"] = (False, False)
+            src_alarm_ivs.pop("A")
             assert set(constructed.readings.keys()) == {"A", "B"}
             assert constructed.observed_alarms["A"] == (True, False)
+            assert "A" in constructed.observed_alarm_intervals
 
             # to_dict() returns independent mutable plain dicts.
             d_copy = s_latest.to_dict()
             d_copy["readings"].pop("B")
             d_copy["observed_alarms"].pop("A")
+            d_copy["observed_alarm_intervals"].pop("A")
 
             # Stored history remains intact after all attempted mutations.
             after_latest = mon.get_latest_snapshot()
@@ -2609,5 +2626,6 @@ def test_rereview_thermal_snapshot_nested_mappings_are_immutable() -> None:
             assert after_latest is not None and set(after_latest.readings.keys()) == {"A", "B"}
             assert set(target.readings.keys()) == {"A", "B"}
             assert target.observed_alarms["A"] == (True, False)
+            assert "A" in target.observed_alarm_intervals
         finally:
             mon.stop(timeout_s=2.0)

@@ -16,6 +16,7 @@ from typing import Any
 
 from pyvar3.exceptions import (
     DeviceNotConnectedError,
+    MeasurementAbortedError,
     ProtocolError,
     ResourceBusyError,
     ThermalConfigurationError,
@@ -140,6 +141,7 @@ class ThermalReading:
     sequence_id: int
     alarm_high: bool = False
     alarm_low: bool = False
+    completed_monotonic_s: float | None = None
 
     @property
     def alarm_active(self) -> bool:
@@ -160,6 +162,7 @@ class ThermalReading:
             "units": self.units,
             "timestamp_utc": self.timestamp_utc,
             "monotonic_s": self.monotonic_s,
+            "completed_monotonic_s": self.completed_monotonic_s,
             "sequence_id": self.sequence_id,
         }
 
@@ -187,11 +190,24 @@ class ThermalSnapshot:
     consecutive_comm_errors: int = 0
     observed_alarms: dict[str, tuple[bool, bool]] = field(default_factory=dict)
     control_mode: mc.OutputControlMode | None = None
+    observed_control_mapping: tuple[mc.OutputControlMode, str | None] | None = None
+    poll_started_monotonic_s: float | None = None
+
+    def live_control_mapping(
+        self,
+    ) -> tuple[mc.OutputControlMode | None, str | None] | None:
+        """Return affirmatively observed (mode, channel), or None if unreadable."""
+        if self.observed_control_mapping is not None:
+            return self.observed_control_mapping
+        if self.comm_ok:
+            return (self.control_mode, self.control_channel)
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "captured_utc": self.captured_utc,
             "captured_monotonic_s": self.captured_monotonic_s,
+            "poll_started_monotonic_s": self.poll_started_monotonic_s,
             "sequence_id": self.sequence_id,
             "readings": {ch: r.to_dict() for ch, r in sorted(self.readings.items())},
             "control_loop": self.control_loop,
@@ -201,6 +217,15 @@ class ThermalSnapshot:
             ),
             "control_mode": (
                 self.control_mode.name if self.control_mode is not None else None
+            ),
+            "observed_control_mapping": (
+                None
+                if self.observed_control_mapping is None
+                else {
+                    "control_mode_code": int(self.observed_control_mapping[0]),
+                    "control_mode": self.observed_control_mapping[0].name,
+                    "control_channel": self.observed_control_mapping[1],
+                }
             ),
             "setpoint_value": self.setpoint_value,
             "setpoint_units": self.setpoint_units,
@@ -339,6 +364,10 @@ class Model335Backend:
         self._heater_evidence_epoch: int = 0
         self._inventory_epoch: int = 0
         self._last_poll_observed_alarms: dict[str, tuple[bool, bool]] = {}
+        self._last_poll_observed_control_mapping: (
+            tuple[mc.OutputControlMode, str | None] | None
+        ) = None
+        self._last_poll_started_monotonic_s: float | None = None
 
     def _clear_verified_heater_cache(self, *, clear_inventory: bool = False) -> None:
         with self._verified_cache_lock:
@@ -467,6 +496,20 @@ class Model335Backend:
         with self._io_lock:
             obs = dict(self._last_poll_observed_alarms)
             self._last_poll_observed_alarms.clear()
+            return obs
+
+    def _pop_last_poll_observed_control_mapping(
+        self,
+    ) -> tuple[mc.OutputControlMode, str | None] | None:
+        with self._io_lock:
+            obs = self._last_poll_observed_control_mapping
+            self._last_poll_observed_control_mapping = None
+            return obs
+
+    def _pop_last_poll_started_monotonic_s(self) -> float | None:
+        with self._io_lock:
+            obs = self._last_poll_started_monotonic_s
+            self._last_poll_started_monotonic_s = None
             return obs
 
     def _authorize_monitor_tid(self, tid: int) -> None:
@@ -1425,7 +1468,10 @@ class Model335Backend:
             pinned = self.session.transport
             self._sequence_id += 1
             seq = self._sequence_id
+            poll_start_s = time.monotonic()
+            self._last_poll_started_monotonic_s = poll_start_s
             self._last_poll_observed_alarms = {}
+            self._last_poll_observed_control_mapping = None
             readings: dict[str, ThermalReading] = {}
 
             for raw_ch in monitor_channels:
@@ -1434,6 +1480,7 @@ class Model335Backend:
                 mono_s = time.monotonic()
                 utc_s = datetime.now(timezone.utc).isoformat()
                 raw_k = self._query(mc.cmd_kelvin_reading(ch), transport=pinned)
+                krdg_done_s = time.monotonic()
                 raw_st = self._query(mc.cmd_reading_status(ch), transport=pinned)
                 raw_al = self._query(mc.cmd_query_alarm_status(ch), transport=pinned)
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
@@ -1455,6 +1502,7 @@ class Model335Backend:
                     sequence_id=seq,
                     alarm_high=alarm_high,
                     alarm_low=alarm_low,
+                    completed_monotonic_s=krdg_done_s,
                 )
 
             ctrl_mode, ctrl_in, _pu = mc.parse_outmode(
@@ -1471,6 +1519,7 @@ class Model335Backend:
                 ctrl_ch = "B"
             else:
                 ctrl_ch = None
+            self._last_poll_observed_control_mapping = (ctrl_mode, ctrl_ch)
 
             setp_val = mc.parse_float_reading(
                 self._query(mc.cmd_query_setpoint(lp), transport=pinned), label=f"SETP? {lp}"
@@ -1503,6 +1552,8 @@ class Model335Backend:
 
             observed_alarms = dict(self._last_poll_observed_alarms)
             self._last_poll_observed_alarms.clear()
+            self._last_poll_observed_control_mapping = None
+            self._last_poll_started_monotonic_s = None
 
             return ThermalSnapshot(
                 captured_utc=datetime.now(timezone.utc).isoformat(),
@@ -1524,6 +1575,8 @@ class Model335Backend:
                 consecutive_comm_errors=0,
                 observed_alarms=observed_alarms,
                 control_mode=ctrl_mode,
+                observed_control_mapping=(ctrl_mode, ctrl_ch),
+                poll_started_monotonic_s=poll_start_s,
             )
 
     def apply_abort_policy(
@@ -1871,6 +1924,7 @@ class ThermalMonitor:
         self._deferred_close_generation: int | None = None
         self._cmd_queue: queue.Queue[_QueuedThermalCommand] = queue.Queue()
         self._thread: threading.Thread | None = None
+        self._in_flight_poll_started_monotonic_s: float | None = None
 
     @property
     def is_running(self) -> bool:
@@ -1989,6 +2043,15 @@ class ThermalMonitor:
             overflowed = self._history_evicted_before_seq > after_sequence_id
             return snaps, overflowed
 
+    def get_snapshots_since_with_in_flight(
+        self, after_sequence_id: int
+    ) -> tuple[tuple[ThermalSnapshot, ...], bool, float | None]:
+        """Atomically return ``(snapshots, overflowed, in_flight_poll_started_monotonic_s)``."""
+        with self._cond:
+            snaps = tuple(s for s in self._history if s.sequence_id > after_sequence_id)
+            overflowed = self._history_evicted_before_seq > after_sequence_id
+            return snaps, overflowed, self._in_flight_poll_started_monotonic_s
+
     def get_latest_reading(self, channel: str) -> ThermalReading | None:
         """Return latest cached immutable reading for ``channel`` WITHOUT transport I/O."""
         ch = mc.normalize_channel(channel)
@@ -2037,6 +2100,41 @@ class ThermalMonitor:
         active_abort_only: bool = False,
     ) -> Any:
         self.backend._assert_run_lease_owner(f"ThermalMonitor.{name}")
+
+        def _check_cancel_token() -> None:
+            if cancel_token is None:
+                return
+            tripped = (
+                bool(getattr(cancel_token, "is_active_abort", False))
+                if active_abort_only
+                else bool(getattr(cancel_token, "is_cancelled", False))
+            )
+            if tripped:
+                mode_obj = getattr(cancel_token, "mode", None)
+                mode_str = (
+                    str(mode_obj.value)
+                    if hasattr(mode_obj, "value")
+                    else (str(mode_obj) if mode_obj is not None else "CANCELLED")
+                )
+                raise MeasurementAbortedError(
+                    f"Model 335 command {name!r} cancelled ({mode_str})",
+                    mode=mode_str,
+                )
+
+        eff_pre_exec: Callable[[], None] | None
+        if pre_exec_check is not None or cancel_token is not None:
+            def _combined_pre_exec() -> None:
+                if pre_exec_check is not None:
+                    pre_exec_check()
+                _check_cancel_token()
+
+            eff_pre_exec = _combined_pre_exec
+        else:
+            eff_pre_exec = None
+
+        if eff_pre_exec is not None:
+            eff_pre_exec()
+
         cmd: _QueuedThermalCommand | None = None
         wait_ev: threading.Event | None = None
         unreg_wake: Callable[[], None] | None = None
@@ -2059,23 +2157,23 @@ class ThermalMonitor:
                     cmd = _QueuedThermalCommand(
                         name,
                         fn,
-                        pre_exec_check=pre_exec_check,
+                        pre_exec_check=eff_pre_exec,
                         generation_token=tok,
                         wake_event=wait_ev,
                     )
                     cmd_q.put(cmd)
             if cmd is None:
-                if pre_exec_check is not None:
-                    pre_exec_check()
+                if eff_pre_exec is not None:
+                    eff_pre_exec()
                 return fn()
             with self._cond:
                 self._cond.notify_all()
             deadline = time.monotonic() + timeout_s
             try:
                 while not cmd.done.is_set():
-                    if pre_exec_check is not None:
+                    if eff_pre_exec is not None:
                         try:
-                            pre_exec_check()
+                            eff_pre_exec()
                         except BaseException as guard_exc:
                             with cmd.lock:
                                 if cmd.state == "PENDING":
@@ -2115,6 +2213,8 @@ class ThermalMonitor:
             if cmd.state == "COMPLETED":
                 if cmd.error is not None:
                     raise cmd.error
+                if not is_write and eff_pre_exec is not None:
+                    eff_pre_exec()
                 return cmd.result
             if cmd.state == "PENDING":
                 cmd.state = "CANCELLED"
@@ -2338,6 +2438,7 @@ class ThermalMonitor:
                 )
             self._history.append(snap)
             self._latest = snap
+            self._in_flight_poll_started_monotonic_s = None
             self._cond.notify_all()
         cb = self._on_snapshot
         if cb is not None:
@@ -2363,6 +2464,9 @@ class ThermalMonitor:
                 if stop_ev.is_set():
                     break
 
+                poll_start_loop = time.monotonic()
+                with self._cond:
+                    self._in_flight_poll_started_monotonic_s = poll_start_loop
                 try:
                     snap = self.backend.poll_once(
                         monitor_channels=self.monitor_channels,
@@ -2381,15 +2485,21 @@ class ThermalMonitor:
                     self._consecutive_comm_errors += 1
                     self._seq += 1
                     obs_alarms = self.backend._pop_last_poll_observed_alarms()
+                    obs_mapping = self.backend._pop_last_poll_observed_control_mapping()
+                    obs_poll_start = self.backend._pop_last_poll_started_monotonic_s()
                     prev_snap = self._latest
-                    ctrl_ch = prev_snap.control_channel if prev_snap else None
+                    if obs_mapping is not None:
+                        err_ctrl_mode, err_ctrl_ch = obs_mapping
+                    else:
+                        err_ctrl_ch = prev_snap.control_channel if prev_snap else None
+                        err_ctrl_mode = prev_snap.control_mode if prev_snap else None
                     err_snap = ThermalSnapshot(
                         captured_utc=datetime.now(timezone.utc).isoformat(),
                         captured_monotonic_s=time.monotonic(),
                         sequence_id=self._seq,
                         readings={},
                         control_loop=self.control_loop,
-                        control_channel=ctrl_ch,
+                        control_channel=err_ctrl_ch,
                         setpoint_value=prev_snap.setpoint_value if prev_snap else None,
                         setpoint_units=prev_snap.setpoint_units if prev_snap else None,
                         ramp_enabled=prev_snap.ramp_enabled if prev_snap else None,
@@ -2402,9 +2512,16 @@ class ThermalMonitor:
                         last_error=str(exc),
                         consecutive_comm_errors=self._consecutive_comm_errors,
                         observed_alarms=obs_alarms,
-                        control_mode=prev_snap.control_mode if prev_snap else None,
+                        control_mode=err_ctrl_mode,
+                        observed_control_mapping=obs_mapping,
+                        poll_started_monotonic_s=(
+                            obs_poll_start if obs_poll_start is not None else poll_start_loop
+                        ),
                     )
                     self._publish_snapshot(err_snap)
+                finally:
+                    with self._cond:
+                        self._in_flight_poll_started_monotonic_s = None
 
                 deadline = cycle_t0 + self.poll_interval_s
                 while not stop_ev.is_set():

@@ -148,6 +148,29 @@ class ThermalStabilizer:
                 f"{snapshot.heater_status.name}"
             )
 
+        obs_map = snapshot.live_control_mapping()
+        if obs_map is not None:
+            obs_mode, obs_ch = obs_map
+            if obs_ch != self.control_channel:
+                ch_reason = (
+                    f"control_channel_mismatch:live={obs_ch or 'NONE'},"
+                    f"expected={self.control_channel}"
+                )
+                self._reset_dwell(ch_reason, clear_window=True)
+                self._last_sample_s = None
+                raise ThermalFaultError(
+                    f"Model 335 loop {snapshot.control_loop} control input changed to "
+                    f"{obs_ch or 'NONE'}, expected {self.control_channel}"
+                )
+            if obs_mode is not None and obs_mode != OutputControlMode.CLOSED_LOOP_PID:
+                mode_reason = f"control_mode_mismatch:{obs_mode.name}"
+                self._reset_dwell(mode_reason, clear_window=True)
+                self._last_sample_s = None
+                raise ThermalFaultError(
+                    f"Model 335 loop {snapshot.control_loop} control mode changed to "
+                    f"{obs_mode.name}, expected CLOSED_LOOP_PID"
+                )
+
         if not snapshot.comm_ok:
             obs_alarm = snapshot.observed_alarms.get(self.control_channel)
             if obs_alarm is not None and (obs_alarm[0] or obs_alarm[1]):
@@ -172,30 +195,6 @@ class ThermalStabilizer:
                 slope_k_per_min=None,
                 dwell_elapsed_s=0.0,
                 dwell_resets=self._dwell_resets,
-            )
-
-        if snapshot.control_channel != self.control_channel:
-            ch_reason = (
-                f"control_channel_mismatch:live={snapshot.control_channel or 'NONE'},"
-                f"expected={self.control_channel}"
-            )
-            self._reset_dwell(ch_reason, clear_window=True)
-            self._last_sample_s = None
-            raise ThermalFaultError(
-                f"Model 335 loop {snapshot.control_loop} control input changed to "
-                f"{snapshot.control_channel or 'NONE'}, expected {self.control_channel}"
-            )
-
-        if (
-            snapshot.control_mode is not None
-            and snapshot.control_mode != OutputControlMode.CLOSED_LOOP_PID
-        ):
-            mode_reason = f"control_mode_mismatch:{snapshot.control_mode.name}"
-            self._reset_dwell(mode_reason, clear_window=True)
-            self._last_sample_s = None
-            raise ThermalFaultError(
-                f"Model 335 loop {snapshot.control_loop} control mode changed to "
-                f"{snapshot.control_mode.name}, expected CLOSED_LOOP_PID"
             )
 
         reading = snapshot.readings.get(self.control_channel)

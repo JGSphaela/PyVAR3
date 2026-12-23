@@ -199,19 +199,21 @@ def test_coupled_controlled_sweep_smu_off_between_temps_and_recovery(tmp_path: P
 
 def _install_sync_drift_after_sweep(
     smu_backend: E5270BBackend,
+    smu_tr: MockVisaTransport,
     m_emu: Model335Emulator,
     m_backend: Model335Backend,
     offset_k: float,
     *,
     once: bool = False,
 ) -> dict[str, bool]:
-    """Inject drift synchronously as ``execute_inner_sweep`` returns and wait for polls."""
+    """Inject drift during ``execute_inner_sweep`` (before ``acq_end_s``) and wait for polls."""
     lock = threading.Lock()
     state = {"polls": 0, "target": None}
     fired = {"done": False, "cleared": False}
     synced = threading.Event()
     orig_poll = m_backend.poll_once
     orig_exec = smu_backend.execute_inner_sweep
+    orig_read_stb = smu_tr.read_stb
 
     def _wrapped_poll(*args, **kwargs):
         snap = orig_poll(*args, **kwargs)
@@ -222,18 +224,31 @@ def _install_sync_drift_after_sweep(
         return snap
 
     def _wrapped_exec(*args, **kwargs):
-        outcome = orig_exec(*args, **kwargs)
-        if not once or not fired["done"]:
-            fired["done"] = True
-            m_emu.set_drift_offset(offset_k)
-            with lock:
-                # Wait for 2 completed polls after injection so ThermalMonitor has
-                # already published the drifted snapshot before post_snap reads it.
-                state["target"] = state["polls"] + 2
-                synced.clear()
-            if not synced.wait(timeout=2.0):
-                raise TimeoutError("Timed out waiting for ThermalMonitor to poll injected drift")
-        return outcome
+        if once and fired["done"]:
+            return orig_exec(*args, **kwargs)
+        injected_here = {"done": False}
+
+        def _wrapped_stb() -> int:
+            if not injected_here["done"]:
+                injected_here["done"] = True
+                fired["done"] = True
+                m_emu.set_drift_offset(offset_k)
+                with lock:
+                    # Wait for 2 completed polls while XE is still in flight so the
+                    # drifted reading timestamps strictly inside [acq_start_s, acq_end_s].
+                    state["target"] = state["polls"] + 2
+                    synced.clear()
+                if not synced.wait(timeout=2.0):
+                    raise TimeoutError(
+                        "Timed out waiting for ThermalMonitor to poll injected drift"
+                    )
+            return orig_read_stb()
+
+        smu_tr.read_stb = _wrapped_stb  # type: ignore[method-assign]
+        try:
+            return orig_exec(*args, **kwargs)
+        finally:
+            smu_tr.read_stb = orig_read_stb  # type: ignore[method-assign]
 
     m_backend.poll_once = _wrapped_poll  # type: ignore[method-assign]
     smu_backend.execute_inner_sweep = _wrapped_exec  # type: ignore[method-assign]
@@ -243,9 +258,9 @@ def _install_sync_drift_after_sweep(
 def test_drift_policies_fail_mark_invalid_and_pause_and_restabilize(tmp_path: Path) -> None:
     # 1. mark_invalid marks thermal_drift_ok=False and completes.
     p_mark = _thermal_plan(setpoints_k=(300.0,), drift_policy="mark_invalid", tolerance_k=0.2)
-    _s1, m1, _st1, _mt1, sb1, mb1 = _coupled_backends()
+    _s1, m1, st1, _mt1, sb1, mb1 = _coupled_backends()
     m1.set_drift_offset(0.0)
-    _install_sync_drift_after_sweep(sb1, m1, mb1, 5.0)
+    _install_sync_drift_after_sweep(sb1, st1, m1, mb1, 5.0)
     res_mark = SweepEngine(sb1, thermal_backend=mb1).run(p_mark, tmp_path / "mark")
     assert res_mark.final_state == "COMPLETED"
     rec_mark = RunStore.recover(res_mark.run_dir)
@@ -254,8 +269,8 @@ def test_drift_policies_fail_mark_invalid_and_pause_and_restabilize(tmp_path: Pa
 
     # 2. fail policy raises ThermalFaultError after electrical safe shutdown.
     p_fail = _thermal_plan(setpoints_k=(300.0,), drift_policy="fail", tolerance_k=0.2)
-    _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends()
-    _install_sync_drift_after_sweep(sb2, m2, mb2, 5.0)
+    _s2, m2, st2, _mt2, sb2, mb2 = _coupled_backends()
+    _install_sync_drift_after_sweep(sb2, st2, m2, mb2, 5.0)
 
     with pytest.raises(ThermalFaultError, match="drift"):
         SweepEngine(sb2, thermal_backend=mb2).run(p_fail, tmp_path / "fail")
@@ -268,7 +283,7 @@ def test_drift_policies_fail_mark_invalid_and_pause_and_restabilize(tmp_path: Pa
         dwell_s=0.06,
     )
     _s3, m3, st3, _mt3, sb3, mb3 = _coupled_backends()
-    fired = _install_sync_drift_after_sweep(sb3, m3, mb3, 3.0, once=True)
+    fired = _install_sync_drift_after_sweep(sb3, st3, m3, mb3, 3.0, once=True)
     orig_write = st3.write
 
     def _clear_on_pause_cl(cmd: str) -> None:
@@ -518,13 +533,14 @@ def test_latched_heater_fault_and_in_flight_excursion_caught(tmp_path: Path) -> 
     # 2. Transient in-flight drift excursion that resolves before post-check is still caught!
     for policy in ("fail", "mark_invalid"):
         p_tr = _thermal_plan(setpoints_k=(300.0,), drift_policy=policy, tolerance_k=0.2)
-        _s2, m2, _st2, _mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+        _s2, m2, st2, _mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
         excursion_done = threading.Event()
         recovered_done = threading.Event()
         lock = threading.Lock()
         phase = {"state": "idle", "count": 0}
         orig_p2 = mb2.poll_once
         orig_e2 = sb2.execute_inner_sweep
+        orig_stb2 = st2.read_stb
 
         def _poll_transient(*args, _p=orig_p2, _ph=phase, _lk=lock, _ev1=excursion_done,
                             _ev2=recovered_done, **kwargs):
@@ -540,22 +556,33 @@ def test_latched_heater_fault_and_in_flight_excursion_caught(tmp_path: Path) -> 
                         _ev2.set()
             return snap
 
-        def _exec_transient(*args, _e=orig_e2, _m=m2, _ph=phase, _lk=lock, _ev1=excursion_done,
+        def _exec_transient(*args, _e=orig_e2, _st=st2, _orig_stb=orig_stb2, _m=m2,
+                            _ph=phase, _lk=lock, _ev1=excursion_done,
                             _ev2=recovered_done, **kwargs):
-            out = _e(*args, **kwargs)
-            with _lk:
-                _ph["state"] = "spike"
-                _ph["count"] = 0
-                _ev1.clear()
-            _m.set_drift_offset(5.0)
-            assert _ev1.wait(timeout=2.0)
-            with _lk:
-                _ph["state"] = "recover"
-                _ph["count"] = 0
-                _ev2.clear()
-            _m.set_drift_offset(0.0)
-            assert _ev2.wait(timeout=2.0)
-            return out
+            done = {"ran": False}
+
+            def _stb_transient() -> int:
+                if not done["ran"]:
+                    done["ran"] = True
+                    with _lk:
+                        _ph["state"] = "spike"
+                        _ph["count"] = 0
+                        _ev1.clear()
+                    _m.set_drift_offset(5.0)
+                    assert _ev1.wait(timeout=2.0)
+                    with _lk:
+                        _ph["state"] = "recover"
+                        _ph["count"] = 0
+                        _ev2.clear()
+                    _m.set_drift_offset(0.0)
+                    assert _ev2.wait(timeout=2.0)
+                return _orig_stb()
+
+            _st.read_stb = _stb_transient  # type: ignore[method-assign]
+            try:
+                return _e(*args, **kwargs)
+            finally:
+                _st.read_stb = _orig_stb  # type: ignore[method-assign]
 
         mb2.poll_once = _poll_transient  # type: ignore[method-assign]
         sb2.execute_inner_sweep = _exec_transient  # type: ignore[method-assign]
@@ -2457,8 +2484,15 @@ def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_o
         lock = threading.Lock()
         poll_state = {"count": 0, "target": None}
         synced = threading.Event()
+        after_sweep = threading.Event()
         injected = {"done": False}
+        orig_exec = sb.execute_inner_sweep
         orig_poll = mb.poll_once
+
+        def _wrapped_exec(*args, **kwargs):
+            out = orig_exec(*args, **kwargs)
+            after_sweep.set()
+            return out
 
         def _wrapped_poll(*args, **kwargs):
             snap = orig_poll(*args, **kwargs)
@@ -2479,9 +2513,9 @@ def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_o
             cancel_token=None,
             active_abort_only: bool = False,
         ):
-            # Inject only during SweepEngine's post-curve check (active_abort_only=True),
+            # Inject only during SweepEngine's post-curve check (after execute_inner_sweep),
             # keeping the poller thread free to publish snapshots while verification waits.
-            if active_abort_only and not injected["done"]:
+            if after_sweep.is_set() and not injected["done"]:
                 injected["done"] = True
                 if inject_mode == "drift":
                     m.set_drift_offset(8.0)
@@ -2502,6 +2536,7 @@ def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_o
                 active_abort_only=active_abort_only,
             )
 
+        sb.execute_inner_sweep = _wrapped_exec  # type: ignore[method-assign]
         mb.poll_once = _wrapped_poll  # type: ignore[method-assign]
         monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _wrapped_tm_verify)
         try:
@@ -2510,6 +2545,7 @@ def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_o
         except BaseException as exc:
             return None, exc, m, st
         finally:
+            sb.execute_inner_sweep = orig_exec  # type: ignore[method-assign]
             mb.poll_once = orig_poll  # type: ignore[method-assign]
             monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
 
@@ -2546,3 +2582,392 @@ def test_rereview_post_curve_verification_snapshot_does_not_replace_curve_temp_o
     assert mc_emu.loops[1].heater_range == 0
     df_c = RunStore.recover(getattr(exc_c, "run_dir")).dataframe
     assert float(df_c["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+
+
+@pytest.mark.parametrize("missing_policy", ("fail", "mark_invalid"))
+def test_rereview_partial_poll_remap_aborts_in_flight_sweep_while_unreadable_does_not(
+    tmp_path: Path,
+    missing_policy: str,
+) -> None:
+    from pyvar3.instruments import model335_commands as mc
+
+    plan = _thermal_plan(
+        setpoints_k=(300.0,),
+        missing_policy=missing_policy,
+        drift_policy="mark_invalid",
+        abort_policy="disable_heater",
+    )
+    _s, m, st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m.loops[1].heater_range = 2
+    fail_cmd: dict[str, str | None] = {"name": None, "count": 0, "limit": 999}
+    remapped_polls_done = threading.Event()
+    orig_mq = mt.query
+    orig_read_stb = st.read_stb
+    orig_exec = sb.execute_inner_sweep
+
+    def _mq(cmd: str) -> str:
+        c = cmd.strip()
+        target = fail_cmd["name"]
+        if target is not None and c == target and int(fail_cmd["count"]) < int(fail_cmd["limit"]):
+            fail_cmd["count"] = int(fail_cmd["count"]) + 1
+            if int(fail_cmd["count"]) >= 2:
+                remapped_polls_done.set()
+            raise TimeoutError(f"simulated partial-poll timeout on {c}")
+        return orig_mq(cmd)
+
+    def _exec_remap(schema, cancel_token=None, *, on_xe_in_flight=None):
+        wake_ab = threading.Event()
+        unreg = (
+            cancel_token._register_wake_event(wake_ab, active_abort_only=True)
+            if cancel_token is not None
+            else (lambda: None)
+        )
+        m.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+        fail_cmd["name"] = "SETP? 1"
+        fail_cmd["count"] = 0
+        fail_cmd["limit"] = 999
+        remapped_polls_done.clear()
+
+        def _delayed_stb() -> int:
+            # Hold sweep completion briefly so partial-poll remap runs in-flight.
+            if not wake_ab.is_set():
+                wake_ab.wait(timeout=1.5)
+            return orig_read_stb()
+
+        st.read_stb = _delayed_stb  # type: ignore[method-assign]
+        try:
+            return orig_exec(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+        finally:
+            unreg()
+            st.read_stb = orig_read_stb  # type: ignore[method-assign]
+
+    mt.query = _mq  # type: ignore[method-assign]
+    sb.execute_inner_sweep = _exec_remap  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError, match="control input changed to B"):
+        SweepEngine(sb, thermal_backend=mb).run(
+            plan, tmp_path / f"partial_remap_{missing_policy}"
+        )
+    assert int(fail_cmd["count"]) >= 1
+    assert m.loops[1].heater_range == 0
+
+    if missing_policy == "mark_invalid":
+        # Control: unreadable OUTMODE? itself (no affirmative remap) must NOT raise remap fault.
+        _s2, m2, st2, mt2, sb2, mb2 = _coupled_backends(initial_temp_k=300.0)
+        m2.loops[1].heater_range = 2
+        unreadable_done = threading.Event()
+        fail_u: dict[str, int | bool] = {"armed": False, "count": 0}
+        orig_mq2 = mt2.query
+        orig_stb2 = st2.read_stb
+        orig_exec2 = sb2.execute_inner_sweep
+
+        def _mq2(cmd: str) -> str:
+            if fail_u["armed"] and cmd.strip() == "OUTMODE? 1" and int(fail_u["count"]) < 2:
+                fail_u["count"] = int(fail_u["count"]) + 1
+                if int(fail_u["count"]) >= 2:
+                    unreadable_done.set()
+                raise TimeoutError("simulated unreadable OUTMODE?")
+            return orig_mq2(cmd)
+
+        def _exec_u(schema, cancel_token=None, *, on_xe_in_flight=None):
+            fail_u["armed"] = True
+
+            def _stb2() -> int:
+                unreadable_done.wait(timeout=1.5)
+                return orig_stb2()
+
+            st2.read_stb = _stb2  # type: ignore[method-assign]
+            try:
+                return orig_exec2(
+                    schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight
+                )
+            finally:
+                st2.read_stb = orig_stb2  # type: ignore[method-assign]
+
+        mt2.query = _mq2  # type: ignore[method-assign]
+        sb2.execute_inner_sweep = _exec_u  # type: ignore[method-assign]
+        res_u = SweepEngine(sb2, thermal_backend=mb2).run(
+            plan, tmp_path / "partial_unreadable_control"
+        )
+        assert res_u.final_state == "COMPLETED"
+        assert fail_u["count"] == 2
+
+
+def test_rereview_stop_after_curve_preempts_post_curve_read_deenergizes_and_preserves_curve(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    base = _thermal_plan(setpoints_k=(300.0,), abort_policy="disable_heater")
+    plan = dc_replace(
+        base,
+        constant_biases=tuple(b for b in base.constant_biases if b.role != "Drain"),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Drain",
+                values_v=(0.4, 0.8),
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+    )
+    _s, m, st, _mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m.loops[1].heater_range = 2
+    tok = CancellationToken()
+    after_sweep = threading.Event()
+    entry = threading.Event()
+    release = threading.Event()
+    smu_sd_done = threading.Event()
+    seen: dict[str, object] = {}
+    orig_exec = sb.execute_inner_sweep
+    orig_v = mb.verify_live_control_mapping
+    orig_sd = sb.verified_safe_shutdown
+
+    def _exec(*args, **kwargs):
+        out = orig_exec(*args, **kwargs)
+        seen["expected_pts"] = out.expected_points
+        after_sweep.set()
+        return out
+
+    def _v(*args, **kwargs):
+        if after_sweep.is_set() and not entry.is_set():
+            seen["outputs_may_be_energized_at_entry"] = sb.outputs_may_be_energized
+            entry.set()
+            release.wait(timeout=3.0)
+        return orig_v(*args, **kwargs)
+
+    def _sd_spy(*args, **kwargs):
+        rep = orig_sd(*args, **kwargs)
+        if entry.is_set():
+            smu_sd_done.set()
+        return rep
+
+    sb.execute_inner_sweep = _exec  # type: ignore[method-assign]
+    mb.verify_live_control_mapping = _v  # type: ignore[method-assign]
+    sb.verified_safe_shutdown = _sd_spy  # type: ignore[method-assign]
+    err: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            SweepEngine(sb, thermal_backend=mb).run(
+                plan, tmp_path / "stop_after_curve_preempt", cancel_token=tok
+            )
+        except BaseException as exc:
+            err.append(exc)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    try:
+        assert entry.wait(timeout=5.0) is True
+        assert seen["outputs_may_be_energized_at_entry"] is True
+        tok.request_stop_after_curve("Graceful stop during post-curve OUTMODE?")
+        assert smu_sd_done.wait(timeout=2.0) is True
+        writes = [c.strip() for op, c in st.history if op == "WRITE"]
+        xe_idxs = [i for i, c in enumerate(writes) if c == "XE"]
+        assert sb.outputs_may_be_energized is False
+        assert bool(xe_idxs) and "CL" in writes[xe_idxs[-1] + 1 :]
+        assert release.is_set() is False
+    finally:
+        release.set()
+        th.join(timeout=3.0)
+        sb.execute_inner_sweep = orig_exec  # type: ignore[method-assign]
+        mb.verify_live_control_mapping = orig_v  # type: ignore[method-assign]
+        sb.verified_safe_shutdown = orig_sd  # type: ignore[method-assign]
+
+    assert not th.is_alive()
+    assert len(err) == 1 and isinstance(err[0], MeasurementAbortedError)
+    assert err[0].mode == "STOP_AFTER_CURVE"
+    assert m.loops[1].heater_range == 0
+    assert sum(1 for op, c in st.history if op == "WRITE" and c.strip() == "XE") == 1
+    run_dir = getattr(err[0], "run_dir", None)
+    assert run_dir is not None
+    status = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["completed_chunks"] == 1
+    rec = RunStore.recover(run_dir)
+    assert len(rec.dataframe) == int(seen["expected_pts"])
+    if "thermal_stabilized" in rec.dataframe.columns:
+        assert not bool(rec.dataframe["thermal_stabilized"].fillna(False).any())
+    if "thermal_drift_ok" in rec.dataframe.columns:
+        assert not bool(rec.dataframe["thermal_drift_ok"].fillna(False).any())
+
+
+def test_rereview_acq_time_classification_catches_late_drift_and_ignores_post_curve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.engine.sweep_engine import _partition_curve_thermal_snapshots
+    from pyvar3.instruments.model335 import ThermalMonitor, ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    orig_tm_verify = ThermalMonitor.verify_live_control_mapping
+
+    # Case A: Late-publishing 308 K reading measured DURING XE (r.monotonic_s <= acq_end_s)
+    # blocks on SETP? until after execute_inner_sweep returns -> MUST fail with ThermalFaultError.
+    plan_a = _thermal_plan(
+        setpoints_k=(300.0,), drift_policy="fail", abort_policy="disable_heater"
+    )
+    _sa, ma, sta, mta, sba, mba = _coupled_backends(initial_temp_k=300.0)
+    ma.loops[1].heater_range = 2
+    in_sweep_a = threading.Event()
+    after_sweep_a = threading.Event()
+    setp_entered_a = threading.Event()
+    setp_release_a = threading.Event()
+    hold_once_a = {"armed": False, "fired": False}
+    orig_exec_a = sba.execute_inner_sweep
+    orig_stb_a = sta.read_stb
+    orig_mq_a = mta.query
+
+    def _mq_a(cmd: str) -> str:
+        c = cmd.strip()
+        if hold_once_a["armed"] and not hold_once_a["fired"] and c == "SETP? 1":
+            hold_once_a["fired"] = True
+            setp_entered_a.set()
+            setp_release_a.wait(timeout=3.0)
+        return orig_mq_a(cmd)
+
+    def _exec_a(schema, cancel_token=None, *, on_xe_in_flight=None):
+        in_sweep_a.set()
+        ma.set_drift_offset(8.0)
+        hold_once_a["armed"] = True
+
+        def _stb_a() -> int:
+            setp_entered_a.wait(timeout=2.0)
+            return orig_stb_a()
+
+        sta.read_stb = _stb_a  # type: ignore[method-assign]
+        try:
+            out = orig_exec_a(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_sweep_a.set()
+            return out
+        finally:
+            sta.read_stb = orig_stb_a  # type: ignore[method-assign]
+
+    def _tm_verify_a(self: ThermalMonitor, *args, **kwargs):
+        if after_sweep_a.is_set():
+            setp_release_a.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mta.query = _mq_a  # type: ignore[method-assign]
+    sba.execute_inner_sweep = _exec_a  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_a)
+    try:
+        with pytest.raises(ThermalFaultError, match="drifted"):
+            SweepEngine(sba, thermal_backend=mba).run(plan_a, tmp_path / "case_a_late_in_curve")
+        assert setp_entered_a.is_set() is True
+    finally:
+        setp_release_a.set()
+        mta.query = orig_mq_a  # type: ignore[method-assign]
+        sba.execute_inner_sweep = orig_exec_a  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    # Case B: Fresh 308 K reading measured AFTER acq_end_s that publishes BEFORE post-curve cut
+    # MUST NOT invalidate curve 0; curve 1 fails pre-check (XE count == 1).
+    base_b = _thermal_plan(
+        setpoints_k=(300.0,), drift_policy="fail", abort_policy="disable_heater"
+    )
+    plan_b = dc_replace(
+        base_b,
+        constant_biases=tuple(b for b in base_b.constant_biases if b.role != "Drain"),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Drain",
+                values_v=(0.4, 0.8),
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+    )
+    _sb, mb, stb, _mtb, sbb, mbb = _coupled_backends(initial_temp_k=300.0)
+    mb.loops[1].heater_range = 2
+    lock_b = threading.Lock()
+    polls_b = {"n": 0, "target": None}
+    synced_b = threading.Event()
+    orig_poll_b = mbb.poll_once
+    orig_exec_b = sbb.execute_inner_sweep
+
+    def _poll_b(*args, **kwargs):
+        snap = orig_poll_b(*args, **kwargs)
+        with lock_b:
+            polls_b["n"] += 1
+            if polls_b["target"] is not None and polls_b["n"] >= polls_b["target"]:
+                synced_b.set()
+        return snap
+
+    def _exec_b(*args, **kwargs):
+        out = orig_exec_b(*args, **kwargs)
+        # acq_end_s is already recorded; drift and let 2 polls publish BEFORE returning.
+        mb.set_drift_offset(8.0)
+        with lock_b:
+            polls_b["target"] = polls_b["n"] + 2
+            synced_b.clear()
+        assert synced_b.wait(timeout=2.0) is True
+        return out
+
+    mbb.poll_once = _poll_b  # type: ignore[method-assign]
+    sbb.execute_inner_sweep = _exec_b  # type: ignore[method-assign]
+    with pytest.raises(ThermalFaultError) as exc_b_info:
+        SweepEngine(sbb, thermal_backend=mbb).run(plan_b, tmp_path / "case_b_early_post_curve")
+    assert sum(1 for op, c in stb.history if op == "WRITE" and c.strip() == "XE") == 1
+    df_b = RunStore.recover(getattr(exc_b_info.value, "run_dir")).dataframe
+    assert float(df_b["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df_b["thermal_drift_ok"].all()) is True
+    assert bool(df_b["thermal_stabilized"].all()) is True
+
+    # Case C: Partition helper handles mixed-channel snapshots and failed in-curve vs post polls.
+    def _mk_r(ch: str, t_s: float, temp_k: float, seq: int) -> ThermalReading:
+        return ThermalReading(
+            channel=ch,
+            sensor_label=ch,
+            temperature_k=temp_k,
+            raw_status_code=0,
+            status_flags=ThermalReadingStatusFlag(0),
+            is_valid=True,
+            units="K",
+            timestamp_utc="",
+            monotonic_s=t_s,
+            sequence_id=seq,
+        )
+
+    def _mk_s(
+        seq: int,
+        readings: dict[str, ThermalReading],
+        *,
+        comm_ok: bool = True,
+        start_s: float,
+        end_s: float,
+    ) -> ThermalSnapshot:
+        return ThermalSnapshot(
+            captured_utc="",
+            captured_monotonic_s=end_s,
+            sequence_id=seq,
+            readings=readings,
+            control_loop=1,
+            control_channel="A",
+            setpoint_value=300.0,
+            setpoint_units="K",
+            ramp_enabled=False,
+            ramp_rate_k_per_min=0.0,
+            is_ramping=False,
+            heater_range=2,
+            heater_output_pct=10.0,
+            heater_status=HeaterStatus.NO_ERROR,
+            comm_ok=comm_ok,
+            poll_started_monotonic_s=start_s,
+        )
+
+    th_dual = dc_replace(plan_a.thermal, monitor_channels=("A", "B"))
+    pre = _mk_s(1, {"A": _mk_r("A", 1.0, 300.0, 1), "B": _mk_r("B", 1.1, 290.0, 1)},
+                start_s=1.0, end_s=1.2)
+    mixed = _mk_s(2, {"A": _mk_r("A", 1.9, 301.0, 2), "B": _mk_r("B", 2.3, 350.0, 2)},
+                  start_s=1.8, end_s=2.4)
+    fail_in = _mk_s(3, {}, comm_ok=False, start_s=1.95, end_s=2.5)
+    fail_post = _mk_s(4, {}, comm_ok=False, start_s=2.2, end_s=2.6)
+    in_c, post_c = _partition_curve_thermal_snapshots(
+        (mixed, fail_in, fail_post), pre_snap=pre, th=th_dual, acq_end_s=2.0
+    )
+    assert [s.sequence_id for s in in_c] == [2, 3]
+    assert in_c[0].readings["A"].temperature_k == 301.0
+    assert in_c[0].readings["B"].temperature_k == 290.0
+    assert [s.sequence_id for s in post_c] == [2, 3, 4]
+    assert post_c[0].readings["B"].temperature_k == 350.0

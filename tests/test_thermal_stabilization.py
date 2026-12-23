@@ -755,3 +755,47 @@ def test_rereview_wait_for_stabilization_drains_post_verify_snapshots_including_
             control_channel="A",
             fail_on_sensor_alarm=True,
         )
+
+
+def test_rereview_stabilizer_raises_on_partial_poll_affirmative_remap_not_unreadable() -> None:
+    from dataclasses import replace as dc_replace
+
+    pol = ThermalStabilizationPolicy(
+        tolerance_k=0.5,
+        max_slope_k_per_min=1.0,
+        slope_window_s=1.0,
+        min_slope_samples=2,
+        dwell_s=0.1,
+        max_sample_age_s=2.0,
+        timeout_s=5.0,
+    )
+    stab = ThermalStabilizer(100.0, pol, control_channel="A")
+    remapped_ch = dc_replace(
+        _snap(1, 1.0, 100.0, comm_ok=False, consec_errs=1, control_channel="B"),
+        observed_control_mapping=(OutputControlMode.CLOSED_LOOP_PID, "B"),
+    )
+    with pytest.raises(ThermalFaultError, match="control input changed to B"):
+        stab.evaluate(remapped_ch, now_s=1.0)
+
+    remapped_mode = dc_replace(
+        _snap(
+            2,
+            2.0,
+            100.0,
+            comm_ok=False,
+            consec_errs=1,
+            control_channel="A",
+            control_mode=OutputControlMode.OPEN_LOOP,
+        ),
+        observed_control_mapping=(OutputControlMode.OPEN_LOOP, "A"),
+    )
+    with pytest.raises(ThermalFaultError, match="control mode changed to OPEN_LOOP"):
+        stab.evaluate(remapped_mode, now_s=2.0)
+
+    unreadable = dc_replace(
+        _snap(3, 3.0, 100.0, comm_ok=False, consec_errs=1, control_channel="B"),
+        observed_control_mapping=None,
+    )
+    step = stab.evaluate(unreadable, now_s=3.0)
+    assert step.stabilized is False
+    assert step.reason.startswith("comm_error:")

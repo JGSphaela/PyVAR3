@@ -2182,3 +2182,160 @@ def test_rereview_verify_mapping_preempts_in_flight_without_indeterminate_writes
             release.set()
             backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
             mon.stop(timeout_s=2.0)
+
+
+def test_rereview_partial_poll_preserves_observed_mapping_and_unreadable_stays_none() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    fail_mode: dict[str, str | None] = {"cmd": None}
+
+    def _q(cmd: str) -> str:
+        c = cmd.strip()
+        if fail_mode["cmd"] is not None and c == fail_mode["cmd"]:
+            raise TimeoutError(f"simulated timeout on {c}")
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend(
+        "sim://m335-partial-poll-map", transport_factory=lambda _r, _t: tr
+    )
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+        mon.start()
+        try:
+            s0 = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
+            assert s0 is not None and s0.comm_ok is True
+            assert s0.control_channel == "A"
+            assert s0.observed_control_mapping == (mc.OutputControlMode.CLOSED_LOOP_PID, "A")
+            assert s0.live_control_mapping() == (mc.OutputControlMode.CLOSED_LOOP_PID, "A")
+
+            # OUTMODE? succeeds (reports remap to B), then SETP? times out.
+            fail_mode["cmd"] = "SETP? 1"
+            emu.set_outmode(1, mc.OutputControlMode.CLOSED_LOOP_PID, mc.ControlInputChannel.B)
+            s1 = mon.wait_for_fresh_snapshot(after_sequence_id=s0.sequence_id, timeout_s=2.0)
+            assert s1 is not None and s1.comm_ok is False
+            assert s1.control_channel == "B"
+            assert s1.observed_control_mapping == (mc.OutputControlMode.CLOSED_LOOP_PID, "B")
+            assert s1.live_control_mapping() == (mc.OutputControlMode.CLOSED_LOOP_PID, "B")
+
+            # OUTMODE? succeeds (reports OPEN_LOOP, NONE), then SETP? times out.
+            emu.set_outmode(1, mc.OutputControlMode.OPEN_LOOP, mc.ControlInputChannel.NONE)
+            s2 = mon.wait_for_fresh_snapshot(after_sequence_id=s1.sequence_id, timeout_s=2.0)
+            assert s2 is not None and s2.comm_ok is False
+            assert s2.control_channel is None
+            assert s2.control_mode == mc.OutputControlMode.OPEN_LOOP
+            assert s2.observed_control_mapping == (mc.OutputControlMode.OPEN_LOOP, None)
+            assert s2.live_control_mapping() == (mc.OutputControlMode.OPEN_LOOP, None)
+
+            # OUTMODE? itself times out: mapping must stay unreadable (None), not mismatch.
+            fail_mode["cmd"] = "OUTMODE? 1"
+            s3 = mon.wait_for_fresh_snapshot(after_sequence_id=s2.sequence_id, timeout_s=2.0)
+            assert s3 is not None and s3.comm_ok is False
+            assert s3.observed_control_mapping is None
+            assert s3.live_control_mapping() is None
+        finally:
+            mon.stop(timeout_s=2.0)
+
+
+def test_rereview_verify_live_control_mapping_honors_cancel_token_without_guard() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        "sim://m335-verify-tok-only", transport_factory=lambda _r, _t: tr
+    )
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        orig_verify = backend.verify_live_control_mapping
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+        mon.start()
+        try:
+            # Case 1: Pre-cancelled token never executes backend readback.
+            called_pre = {"n": 0}
+
+            def _count_verify(*args, **kwargs):
+                called_pre["n"] += 1
+                return orig_verify(*args, **kwargs)
+
+            backend.verify_live_control_mapping = _count_verify  # type: ignore[method-assign]
+            tok_pre = CancellationToken()
+            tok_pre.request_stop_after_curve("already cancelled")
+            with pytest.raises(MeasurementAbortedError) as exc_pre:
+                mon.verify_live_control_mapping(1, "A", timeout_s=2.0, cancel_token=tok_pre)
+            assert exc_pre.value.mode == "STOP_AFTER_CURVE"
+            assert called_pre["n"] == 0
+
+            # Case 2: Held read with default active_abort_only=False honors STOP_AFTER_CURVE.
+            entered1 = threading.Event()
+            release1 = threading.Event()
+
+            def _held1(*args, **kwargs):
+                entered1.set()
+                release1.wait(timeout=3.0)
+                return orig_verify(*args, **kwargs)
+
+            backend.verify_live_control_mapping = _held1  # type: ignore[method-assign]
+            tok1 = CancellationToken()
+
+            def _stop1() -> None:
+                assert entered1.wait(timeout=2.0) is True
+                tok1.request_stop_after_curve("stop during readback")
+
+            th1 = threading.Thread(target=_stop1, daemon=True)
+            th1.start()
+            t0 = time.monotonic()
+            with pytest.raises(MeasurementAbortedError) as exc1:
+                mon.verify_live_control_mapping(1, "A", timeout_s=5.0, cancel_token=tok1)
+            assert time.monotonic() - t0 < 0.5
+            assert exc1.value.mode == "STOP_AFTER_CURVE"
+            assert release1.is_set() is False
+            assert mon.indeterminate_writes == ()
+            release1.set()
+            th1.join(timeout=2.0)
+
+            # Case 3: Held read with active_abort_only=True ignores STOP_AFTER_CURVE until abort.
+            entered2 = threading.Event()
+            release2 = threading.Event()
+
+            def _held2(*args, **kwargs):
+                entered2.set()
+                release2.wait(timeout=3.0)
+                return orig_verify(*args, **kwargs)
+
+            backend.verify_live_control_mapping = _held2  # type: ignore[method-assign]
+            tok2 = CancellationToken()
+
+            def _escalate2() -> None:
+                assert entered2.wait(timeout=2.0) is True
+                tok2.request_stop_after_curve("graceful ignored")
+                time.sleep(0.08)
+                tok2.request_active_abort("escalate abort")
+
+            th2 = threading.Thread(target=_escalate2, daemon=True)
+            th2.start()
+            t1 = time.monotonic()
+            with pytest.raises(MeasurementAbortedError) as exc2:
+                mon.verify_live_control_mapping(
+                    1,
+                    "A",
+                    timeout_s=5.0,
+                    cancel_token=tok2,
+                    active_abort_only=True,
+                )
+            elapsed2 = time.monotonic() - t1
+            assert 0.06 <= elapsed2 < 0.8
+            assert exc2.value.mode == "ACTIVE_ABORT"
+            assert release2.is_set() is False
+            assert mon.indeterminate_writes == ()
+            release2.set()
+            th2.join(timeout=2.0)
+        finally:
+            backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)

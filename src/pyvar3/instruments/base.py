@@ -237,6 +237,8 @@ class SweepExecutionOutcome:
     instrument_errors: tuple[int, ...] = field(default_factory=tuple)
     acquisition_s: float = 0.0
     readback_parse_s: float = 0.0
+    acquisition_start_monotonic_s: float | None = None
+    acquisition_end_monotonic_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1797,6 +1799,7 @@ class SMUInstrumentBackend(ABC):
         self._reset_abort_tracking()
 
         def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
+            now_c = time.monotonic()
             return SweepExecutionOutcome(
                 parsed=parse_sweep_response("", parse_schema, raw_bytes=b""),
                 aborted_by_user=True,
@@ -1807,6 +1810,8 @@ class SMUInstrumentBackend(ABC):
                 abort_readback_error=None,
                 abort_latency_s=0.0,
                 abort_escalated_to_device_clear=False,
+                acquisition_start_monotonic_s=now_c,
+                acquisition_end_monotonic_s=now_c,
             )
 
         if token.is_cancelled:
@@ -2069,6 +2074,8 @@ class SMUInstrumentBackend(ABC):
                     abort_escalated_to_device_clear=self._last_abort_escalated,
                     acquisition_s=abort_acquisition_s,
                     readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+                    acquisition_start_monotonic_s=start_t,
+                    acquisition_end_monotonic_s=readback_t0,
                 )
 
             try:
@@ -2184,6 +2191,8 @@ class SMUInstrumentBackend(ABC):
                 instrument_errors=readback.instrument_errors,
                 acquisition_s=abort_acquisition_s,
                 readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+                acquisition_start_monotonic_s=start_t,
+                acquisition_end_monotonic_s=readback_t0,
             )
 
         # Normal XE completion (or WM 2 auto-abort code 227): keep _unresolved_operation
@@ -2471,6 +2480,8 @@ class SMUInstrumentBackend(ABC):
             instrument_errors=tuple(all_codes),
             acquisition_s=acquisition_s,
             readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+            acquisition_start_monotonic_s=start_t,
+            acquisition_end_monotonic_s=readback_t0,
         )
 
     def _interrupt_active_operation(self) -> None:

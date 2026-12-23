@@ -197,6 +197,10 @@ class ThermalSnapshot:
     observed_control_mapping: tuple[mc.OutputControlMode, str | None] | None = None
     poll_started_monotonic_s: float | None = None
     poll_started_perf_ns: int | None = None
+    heater_output_started_monotonic_s: float | None = None
+    heater_output_completed_monotonic_s: float | None = None
+    heater_output_started_perf_ns: int | None = None
+    heater_output_completed_perf_ns: int | None = None
 
     def live_control_mapping(
         self,
@@ -214,6 +218,10 @@ class ThermalSnapshot:
             "captured_monotonic_s": self.captured_monotonic_s,
             "poll_started_monotonic_s": self.poll_started_monotonic_s,
             "poll_started_perf_ns": self.poll_started_perf_ns,
+            "heater_output_started_monotonic_s": self.heater_output_started_monotonic_s,
+            "heater_output_completed_monotonic_s": self.heater_output_completed_monotonic_s,
+            "heater_output_started_perf_ns": self.heater_output_started_perf_ns,
+            "heater_output_completed_perf_ns": self.heater_output_completed_perf_ns,
             "sequence_id": self.sequence_id,
             "readings": {ch: r.to_dict() for ch, r in sorted(self.readings.items())},
             "control_loop": self.control_loop,
@@ -664,13 +672,14 @@ class Model335Backend:
             if rem > 0.0:
                 time.sleep(rem)
 
-    def _query(
+    def _query_timed(
         self,
         command: str,
         *,
         transport: VisaTransport | None = None,
         pre_query_check: Callable[[], None] | None = None,
-    ) -> str:
+    ) -> tuple[str, float, int, float, int, str]:
+        """Execute a paced query and return wire start/end timestamps after pacing."""
         with self._io_lock:
             if transport is None:
                 if not self.session.is_open:
@@ -687,11 +696,28 @@ class Model335Backend:
             eff_transport.timeout_ms = deadline_s * 1000.0
             if pre_query_check is not None:
                 pre_query_check()
+            start_utc = datetime.now(timezone.utc).isoformat()
+            start_mono = time.monotonic()
+            start_perf_ns = time.perf_counter_ns()
             try:
-                return eff_transport.query(command).strip()
+                reply = eff_transport.query(command).strip()
+                done_mono = time.monotonic()
+                done_perf_ns = time.perf_counter_ns()
             finally:
                 if self._is_serial_transport:
                     self._next_serial_tx_monotonic = time.monotonic() + self._serial_min_gap_s
+            return (reply, start_mono, start_perf_ns, done_mono, done_perf_ns, start_utc)
+
+    def _query(
+        self,
+        command: str,
+        *,
+        transport: VisaTransport | None = None,
+        pre_query_check: Callable[[], None] | None = None,
+    ) -> str:
+        return self._query_timed(
+            command, transport=transport, pre_query_check=pre_query_check
+        )[0]
 
     def _write(
         self,
@@ -1481,6 +1507,7 @@ class Model335Backend:
             pinned = self.session.transport
             self._sequence_id += 1
             seq = self._sequence_id
+            self._wait_serial_post_gap_locked()
             poll_start_s = time.monotonic()
             poll_start_perf_ns = time.perf_counter_ns()
             self._last_poll_started_monotonic_s = poll_start_s
@@ -1491,13 +1518,14 @@ class Model335Backend:
 
             for raw_ch in monitor_channels:
                 ch = mc.normalize_channel(raw_ch)
-                # Timestamp conservatively before KRDG? so slow status queries never mask age.
-                mono_s = time.monotonic()
-                mono_perf_ns = time.perf_counter_ns()
-                utc_s = datetime.now(timezone.utc).isoformat()
-                raw_k = self._query(mc.cmd_kelvin_reading(ch), transport=pinned)
-                krdg_done_s = time.monotonic()
-                krdg_done_perf_ns = time.perf_counter_ns()
+                (
+                    raw_k,
+                    mono_s,
+                    mono_perf_ns,
+                    krdg_done_s,
+                    krdg_done_perf_ns,
+                    utc_s,
+                ) = self._query_timed(mc.cmd_kelvin_reading(ch), transport=pinned)
                 raw_st = self._query(mc.cmd_reading_status(ch), transport=pinned)
                 raw_al = self._query(mc.cmd_query_alarm_status(ch), transport=pinned)
                 alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
@@ -1552,10 +1580,15 @@ class Model335Backend:
             h_rng = mc.parse_heater_range(
                 self._query(mc.cmd_query_range(lp), transport=pinned)
             )
-            h_pct = mc.parse_float_reading(
-                self._query(mc.cmd_query_heater_output(lp), transport=pinned),
-                label=f"HTR? {lp}",
-            )
+            (
+                raw_htr,
+                htr_start_s,
+                htr_start_perf_ns,
+                htr_done_s,
+                htr_done_perf_ns,
+                _htr_utc,
+            ) = self._query_timed(mc.cmd_query_heater_output(lp), transport=pinned)
+            h_pct = mc.parse_float_reading(raw_htr, label=f"HTR? {lp}")
             h_st = mc.parse_heater_status(
                 self._query(mc.cmd_query_heater_status(lp), transport=pinned)
             )
@@ -1598,6 +1631,10 @@ class Model335Backend:
                 observed_control_mapping=(ctrl_mode, ctrl_ch),
                 poll_started_monotonic_s=poll_start_s,
                 poll_started_perf_ns=poll_start_perf_ns,
+                heater_output_started_monotonic_s=htr_start_s,
+                heater_output_completed_monotonic_s=htr_done_s,
+                heater_output_started_perf_ns=htr_start_perf_ns,
+                heater_output_completed_perf_ns=htr_done_perf_ns,
             )
 
     def apply_abort_policy(
@@ -2192,6 +2229,11 @@ class ThermalMonitor:
             if cmd is None:
                 if eff_pre_exec is not None:
                     eff_pre_exec()
+                if not is_write or cancel_token is not None:
+                    raise ThermalFaultError(
+                        f"ThermalMonitor poller is not running; start() is required for "
+                        f"bounded/cancellable command {name!r}"
+                    )
                 return fn()
             with self._cond:
                 self._cond.notify_all()
@@ -2365,6 +2407,12 @@ class ThermalMonitor:
         cancel_token: Any | None = None,
         active_abort_only: bool = False,
     ) -> tuple[mc.OutputControlMode, str | None]:
+        """Verify live loop mapping via the running poller.
+
+        Requires a running poller (``start()``) for bounded/cancellable readback;
+        raises ``ThermalFaultError`` if stopped, or ``MeasurementAbortedError`` if
+        ``cancel_token`` is already tripped.
+        """
         return self._run_command(
             f"OUTMODE? {loop}",
             lambda: self.backend.verify_live_control_mapping(

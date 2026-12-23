@@ -16,6 +16,7 @@ from pyvar3.exceptions import (
     SafetyViolationError,
     ThermalConfigurationError,
     ThermalFaultError,
+    ThermalStaleReadingError,
 )
 from pyvar3.experiment.plan import (
     AcquisitionSettings,
@@ -3005,3 +3006,594 @@ def test_rereview_acq_time_classification_catches_late_drift_and_ignores_post_cu
     )
     assert [s.sequence_id for s in in_st] == [6]
     assert [s.sequence_id for s in post_st] == [5]
+
+
+def test_rereview_boundary_spanning_and_paced_krdg_not_certified_in_curve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import math
+    import time
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.engine.sweep_engine import _partition_curve_thermal_snapshots
+    from pyvar3.instruments.model335 import ThermalMonitor, ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    orig_tm_verify = ThermalMonitor.verify_live_control_mapping
+
+    # Subcase 1a: Serial pacing pushes KRDG? A past acq_end on a stale window;
+    # the post-cutoff 300 K reading MUST NOT rescue freshness/drift qualification.
+    plan_1a = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="mark_invalid",
+        missing_policy="mark_invalid",
+        abort_policy="disable_heater",
+        max_chunk_sample_age_s=0.14,
+    )
+    _s1a, m1a, st1a, mt1a, sb1a, mb1a = _coupled_backends(initial_temp_k=300.0)
+    m1a.loops[1].heater_range = 2
+    after_1a = threading.Event()
+    pacing_entered_1a = threading.Event()
+    pacing_done_1a = {"armed": False, "fired": False}
+    krdg_tx_ns_1a: list[int] = []
+    acq_end_ns_1a: list[int] = []
+    orig_wait_1a = mb1a._wait_serial_post_gap_locked
+    orig_mq_1a = mt1a.query
+    orig_exec_1a = sb1a.execute_inner_sweep
+    orig_stb_1a = st1a.read_stb
+
+    def _wait_1a() -> None:
+        if pacing_done_1a["armed"] and not pacing_done_1a["fired"]:
+            pacing_done_1a["fired"] = True
+            pacing_entered_1a.set()
+            after_1a.wait(timeout=3.0)
+            time.sleep(0.03)
+            return
+        orig_wait_1a()
+
+    def _mq_1a(cmd: str) -> str:
+        if pacing_done_1a["fired"] and not krdg_tx_ns_1a and cmd.strip() == "KRDG? A":
+            krdg_tx_ns_1a.append(time.perf_counter_ns())
+        return orig_mq_1a(cmd)
+
+    def _exec_1a(schema, cancel_token=None, *, on_xe_in_flight=None):
+        mb1a._is_serial_transport = True
+        mb1a._serial_min_gap_s = 0.05
+        pacing_done_1a["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1a() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                pacing_entered_1a.wait(timeout=2.0)
+                time.sleep(0.18)  # Ensure pre_snap exceeds max_chunk_sample_age_s=0.14s.
+            return orig_stb_1a()
+
+        st1a.read_stb = _stb_1a  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1a(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            if out.acquisition_end_perf_ns is not None:
+                acq_end_ns_1a.append(out.acquisition_end_perf_ns)
+            after_1a.set()
+            return out
+        finally:
+            st1a.read_stb = orig_stb_1a  # type: ignore[method-assign]
+
+    mb1a._wait_serial_post_gap_locked = _wait_1a  # type: ignore[method-assign]
+    mt1a.query = _mq_1a  # type: ignore[method-assign]
+    sb1a.execute_inner_sweep = _exec_1a  # type: ignore[method-assign]
+    try:
+        res_1a = SweepEngine(sb1a, thermal_backend=mb1a).run(plan_1a, tmp_path / "case_1a_paced")
+    finally:
+        after_1a.set()
+        mb1a._wait_serial_post_gap_locked = orig_wait_1a  # type: ignore[method-assign]
+        mt1a.query = orig_mq_1a  # type: ignore[method-assign]
+        sb1a.execute_inner_sweep = orig_exec_1a  # type: ignore[method-assign]
+    assert pacing_entered_1a.is_set() is True
+    assert krdg_tx_ns_1a and acq_end_ns_1a and krdg_tx_ns_1a[0] > acq_end_ns_1a[0]
+    df_1a = RunStore.recover(res_1a.run_dir).dataframe
+    assert bool(df_1a["thermal_drift_ok"].any()) is False
+    assert bool(df_1a["temp_A_valid"].any()) is False
+    assert all(math.isnan(float(v)) for v in df_1a["meas_temp_A_K"])
+
+    # Subcase 1b: Serial pacing pushes KRDG? A past acq_end on a fresh stable 300 K curve;
+    # the post-pacing 308 K reading MUST NOT reject curve 0 (curve 1 fails pre-check).
+    base_1b = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="fail",
+        abort_policy="disable_heater",
+    )
+    plan_1b = dc_replace(
+        base_1b,
+        constant_biases=tuple(b for b in base_1b.constant_biases if b.role != "Drain"),
+        outer_axes=(
+            OuterVoltageAxis(
+                role="Drain",
+                values_v=(0.4, 0.8),
+                source_range_code=11,
+                current_compliance_a=0.01,
+            ),
+        ),
+    )
+    _s1b, m1b, st1b, mt1b, sb1b, mb1b = _coupled_backends(initial_temp_k=300.0)
+    m1b.loops[1].heater_range = 2
+    after_1b = threading.Event()
+    pacing_entered_1b = threading.Event()
+    pacing_state_1b = {"armed": False, "fired": False}
+    krdg_tx_ns_1b: list[int] = []
+    acq_end_ns_1b: list[int] = []
+    orig_wait_1b = mb1b._wait_serial_post_gap_locked
+    orig_mq_1b = mt1b.query
+    orig_exec_1b = sb1b.execute_inner_sweep
+    orig_stb_1b = st1b.read_stb
+
+    def _wait_1b() -> None:
+        if pacing_state_1b["armed"] and not pacing_state_1b["fired"]:
+            pacing_state_1b["fired"] = True
+            pacing_entered_1b.set()
+            after_1b.wait(timeout=3.0)
+            time.sleep(0.03)
+            return
+        orig_wait_1b()
+
+    def _mq_1b(cmd: str) -> str:
+        if pacing_state_1b["fired"] and not krdg_tx_ns_1b and cmd.strip() == "KRDG? A":
+            krdg_tx_ns_1b.append(time.perf_counter_ns())
+        return orig_mq_1b(cmd)
+
+    def _exec_1b(schema, cancel_token=None, *, on_xe_in_flight=None):
+        mb1b._is_serial_transport = True
+        mb1b._serial_min_gap_s = 0.05
+        pacing_state_1b["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1b() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                pacing_entered_1b.wait(timeout=2.0)
+            return orig_stb_1b()
+
+        st1b.read_stb = _stb_1b  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1b(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            if out.acquisition_end_perf_ns is not None:
+                acq_end_ns_1b.append(out.acquisition_end_perf_ns)
+            m1b.set_drift_offset(8.0)
+            after_1b.set()
+            return out
+        finally:
+            st1b.read_stb = orig_stb_1b  # type: ignore[method-assign]
+
+    mb1b._wait_serial_post_gap_locked = _wait_1b  # type: ignore[method-assign]
+    mt1b.query = _mq_1b  # type: ignore[method-assign]
+    sb1b.execute_inner_sweep = _exec_1b  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ThermalFaultError) as exc_1b:
+            SweepEngine(sb1b, thermal_backend=mb1b).run(plan_1b, tmp_path / "case_1b_paced_drift")
+    finally:
+        after_1b.set()
+        mb1b._wait_serial_post_gap_locked = orig_wait_1b  # type: ignore[method-assign]
+        mt1b.query = orig_mq_1b  # type: ignore[method-assign]
+        sb1b.execute_inner_sweep = orig_exec_1b  # type: ignore[method-assign]
+    assert pacing_entered_1b.is_set() is True
+    assert krdg_tx_ns_1b and acq_end_ns_1b and krdg_tx_ns_1b[0] > acq_end_ns_1b[0]
+    assert sum(1 for op, c in st1b.history if op == "WRITE" and c.strip() == "XE") == 1
+    df_1b = RunStore.recover(getattr(exc_1b.value, "run_dir")).dataframe
+    assert float(df_1b["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df_1b["thermal_drift_ok"].all()) is True
+    assert bool(df_1b["thermal_stabilized"].all()) is True
+
+    # Subcase 2a: Held KRDG? A crossing acq_end on a stale window MUST raise
+    # ThermalStaleReadingError when missing_data_policy="fail".
+    plan_2a = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="fail",
+        abort_policy="disable_heater",
+        max_chunk_sample_age_s=0.14,
+    )
+    _s2a, m2a, st2a, mt2a, sb2a, mb2a = _coupled_backends(initial_temp_k=300.0)
+    m2a.loops[1].heater_range = 2
+    after_2a = threading.Event()
+    krdg_entered_2a = threading.Event()
+    krdg_release_2a = threading.Event()
+    span_state_2a = {"armed": False, "fired": False}
+    orig_mq_2a = mt2a.query
+    orig_exec_2a = sb2a.execute_inner_sweep
+    orig_stb_2a = st2a.read_stb
+
+    def _mq_2a(cmd: str) -> str:
+        if span_state_2a["armed"] and not span_state_2a["fired"] and cmd.strip() == "KRDG? A":
+            span_state_2a["fired"] = True
+            krdg_entered_2a.set()
+            krdg_release_2a.wait(timeout=3.0)
+        return orig_mq_2a(cmd)
+
+    def _exec_2a(schema, cancel_token=None, *, on_xe_in_flight=None):
+        span_state_2a["armed"] = True
+        held = {"ran": False}
+
+        def _stb_2a() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                krdg_entered_2a.wait(timeout=2.0)
+                time.sleep(0.18)
+            return orig_stb_2a()
+
+        st2a.read_stb = _stb_2a  # type: ignore[method-assign]
+        try:
+            out = orig_exec_2a(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_2a.set()
+            return out
+        finally:
+            st2a.read_stb = orig_stb_2a  # type: ignore[method-assign]
+
+    def _tm_verify_2a(self: ThermalMonitor, *args, **kwargs):
+        if after_2a.is_set():
+            krdg_release_2a.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt2a.query = _mq_2a  # type: ignore[method-assign]
+    sb2a.execute_inner_sweep = _exec_2a  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_2a)
+    try:
+        with pytest.raises(ThermalStaleReadingError):
+            SweepEngine(sb2a, thermal_backend=mb2a).run(plan_2a, tmp_path / "case_2a_span_stale")
+        assert krdg_entered_2a.is_set() is True
+    finally:
+        krdg_release_2a.set()
+        mt2a.query = orig_mq_2a  # type: ignore[method-assign]
+        sb2a.execute_inner_sweep = orig_exec_2a  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    # Subcase 2b: Held KRDG? A crossing acq_end returning 308 K MUST NOT reject a 300 K curve.
+    _s2b, m2b, st2b, mt2b, sb2b, mb2b = _coupled_backends(initial_temp_k=300.0)
+    m2b.loops[1].heater_range = 2
+    after_2b = threading.Event()
+    krdg_entered_2b = threading.Event()
+    krdg_release_2b = threading.Event()
+    span_state_2b = {"armed": False, "fired": False}
+    orig_mq_2b = mt2b.query
+    orig_exec_2b = sb2b.execute_inner_sweep
+    orig_stb_2b = st2b.read_stb
+
+    def _mq_2b(cmd: str) -> str:
+        if span_state_2b["armed"] and not span_state_2b["fired"] and cmd.strip() == "KRDG? A":
+            span_state_2b["fired"] = True
+            krdg_entered_2b.set()
+            krdg_release_2b.wait(timeout=3.0)
+        return orig_mq_2b(cmd)
+
+    def _exec_2b(schema, cancel_token=None, *, on_xe_in_flight=None):
+        span_state_2b["armed"] = True
+        held = {"ran": False}
+
+        def _stb_2b() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                krdg_entered_2b.wait(timeout=2.0)
+            return orig_stb_2b()
+
+        st2b.read_stb = _stb_2b  # type: ignore[method-assign]
+        try:
+            out = orig_exec_2b(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            m2b.set_drift_offset(8.0)
+            after_2b.set()
+            return out
+        finally:
+            st2b.read_stb = orig_stb_2b  # type: ignore[method-assign]
+
+    def _tm_verify_2b(self: ThermalMonitor, *args, **kwargs):
+        if after_2b.is_set():
+            krdg_release_2b.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt2b.query = _mq_2b  # type: ignore[method-assign]
+    sb2b.execute_inner_sweep = _exec_2b  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_2b)
+    try:
+        with pytest.raises(ThermalFaultError) as exc_2b:
+            SweepEngine(sb2b, thermal_backend=mb2b).run(plan_1b, tmp_path / "case_2b_span_drift")
+        assert krdg_entered_2b.is_set() is True
+    finally:
+        krdg_release_2b.set()
+        mt2b.query = orig_mq_2b  # type: ignore[method-assign]
+        sb2b.execute_inner_sweep = orig_exec_2b  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+    assert sum(1 for op, c in st2b.history if op == "WRITE" and c.strip() == "XE") == 1
+    df_2b = RunStore.recover(getattr(exc_2b.value, "run_dir")).dataframe
+    assert float(df_2b["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df_2b["thermal_drift_ok"].all()) is True
+    assert bool(df_2b["thermal_stabilized"].all()) is True
+
+    # Subcase 2c: Safety observation in a boundary-spanning poll MUST still abort via post_safety.
+    plan_2c = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="fail",
+        abort_policy="disable_heater",
+    )
+    _s2c, m2c, st2c, mt2c, sb2c, mb2c = _coupled_backends(initial_temp_k=300.0)
+    m2c.loops[1].heater_range = 2
+    after_2c = threading.Event()
+    krdg_entered_2c = threading.Event()
+    krdg_release_2c = threading.Event()
+    span_state_2c = {"armed": False, "fired": False}
+    orig_mq_2c = mt2c.query
+    orig_exec_2c = sb2c.execute_inner_sweep
+    orig_stb_2c = st2c.read_stb
+
+    def _mq_2c(cmd: str) -> str:
+        c = cmd.strip()
+        if span_state_2c["armed"] and not span_state_2c["fired"] and c == "KRDG? A":
+            span_state_2c["fired"] = True
+            krdg_entered_2c.set()
+            krdg_release_2c.wait(timeout=3.0)
+        if span_state_2c["fired"] and c == "ALARMST? A":
+            return "1,0"
+        return orig_mq_2c(cmd)
+
+    def _exec_2c(schema, cancel_token=None, *, on_xe_in_flight=None):
+        span_state_2c["armed"] = True
+        held = {"ran": False}
+
+        def _stb_2c() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                krdg_entered_2c.wait(timeout=2.0)
+            return orig_stb_2c()
+
+        st2c.read_stb = _stb_2c  # type: ignore[method-assign]
+        try:
+            out = orig_exec_2c(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_2c.set()
+            return out
+        finally:
+            st2c.read_stb = orig_stb_2c  # type: ignore[method-assign]
+
+    def _tm_verify_2c(self: ThermalMonitor, *args, **kwargs):
+        if after_2c.is_set():
+            krdg_release_2c.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt2c.query = _mq_2c  # type: ignore[method-assign]
+    sb2c.execute_inner_sweep = _exec_2c  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify_2c)
+    try:
+        with pytest.raises(ThermalFaultError, match="alarm"):
+            SweepEngine(sb2c, thermal_backend=mb2c).run(plan_2c, tmp_path / "case_2c_span_alarm")
+        assert krdg_entered_2c.is_set() is True
+    finally:
+        krdg_release_2c.set()
+        mt2c.query = orig_mq_2c  # type: ignore[method-assign]
+        sb2c.execute_inner_sweep = orig_exec_2c  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    # Subcase 3: Unit-level same-tick perf_counter_ns spanning read stays out of in_curve.
+    th_single = dc_replace(plan_2c.thermal, monitor_channels=("A",))
+    spanning_snap = ThermalSnapshot(
+        captured_utc="",
+        captured_monotonic_s=2.0,
+        sequence_id=9,
+        readings={
+            "A": ThermalReading(
+                channel="A",
+                sensor_label="A",
+                temperature_k=308.0,
+                raw_status_code=0,
+                status_flags=ThermalReadingStatusFlag(0),
+                is_valid=True,
+                units="K",
+                timestamp_utc="",
+                monotonic_s=2.0,
+                sequence_id=9,
+                completed_monotonic_s=2.0,
+                started_perf_ns=1_999_999_500,
+                completed_perf_ns=2_000_000_500,
+            )
+        },
+        control_loop=1,
+        control_channel="A",
+        setpoint_value=300.0,
+        setpoint_units="K",
+        ramp_enabled=False,
+        ramp_rate_k_per_min=0.0,
+        is_ramping=False,
+        heater_range=2,
+        heater_output_pct=15.0,
+        heater_status=HeaterStatus.NO_ERROR,
+        comm_ok=True,
+        poll_started_monotonic_s=2.0,
+        poll_started_perf_ns=1_999_999_400,
+    )
+    in_sp, post_sp = _partition_curve_thermal_snapshots(
+        (spanning_snap,),
+        pre_snap=None,
+        th=th_single,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert in_sp == ()
+    assert [s.sequence_id for s in post_sp] == [9]
+
+
+def test_rereview_late_heater_output_excluded_from_historical_curve_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import math
+    from dataclasses import replace as dc_replace
+
+    from pyvar3.engine.sweep_engine import (
+        _partition_curve_thermal_snapshots,
+        _snapshot_to_thermal_context,
+    )
+    from pyvar3.instruments.model335 import ThermalMonitor, ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    orig_tm_verify = ThermalMonitor.verify_live_control_mapping
+    plan = _thermal_plan(
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="fail",
+        abort_policy="disable_heater",
+    )
+    _s, m_emu, st, mt, sb, mb = _coupled_backends(initial_temp_k=300.0)
+    m_emu.loops[1].heater_range = 2
+    after_sweep = threading.Event()
+    htr_entered = threading.Event()
+    htr_release = threading.Event()
+    htr_state = {"armed": False, "fired": False}
+    orig_mq = mt.query
+    orig_exec = sb.execute_inner_sweep
+    orig_stb = st.read_stb
+
+    def _mq(cmd: str) -> str:
+        c = cmd.strip()
+        if c == "HTR? 1":
+            if htr_state["armed"] and not htr_state["fired"]:
+                htr_state["fired"] = True
+                htr_entered.set()
+                htr_release.wait(timeout=3.0)
+                return "90.0"
+            return "90.0" if after_sweep.is_set() else "18.5"
+        return orig_mq(cmd)
+
+    def _exec(schema, cancel_token=None, *, on_xe_in_flight=None):
+        htr_state["armed"] = True
+        held = {"ran": False}
+
+        def _stb() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                htr_entered.wait(timeout=2.0)
+            return orig_stb()
+
+        st.read_stb = _stb  # type: ignore[method-assign]
+        try:
+            out = orig_exec(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            after_sweep.set()
+            return out
+        finally:
+            st.read_stb = orig_stb  # type: ignore[method-assign]
+
+    def _tm_verify(self: ThermalMonitor, *args, **kwargs):
+        if after_sweep.is_set():
+            htr_release.set()
+        return orig_tm_verify(self, *args, **kwargs)
+
+    mt.query = _mq  # type: ignore[method-assign]
+    sb.execute_inner_sweep = _exec  # type: ignore[method-assign]
+    monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", _tm_verify)
+    try:
+        res = SweepEngine(sb, thermal_backend=mb).run(plan, tmp_path / "late_htr")
+        assert htr_entered.is_set() is True
+    finally:
+        htr_release.set()
+        mt.query = orig_mq  # type: ignore[method-assign]
+        sb.execute_inner_sweep = orig_exec  # type: ignore[method-assign]
+        monkeypatch.setattr(ThermalMonitor, "verify_live_control_mapping", orig_tm_verify)
+
+    df = RunStore.recover(res.run_dir).dataframe
+    assert float(df["heater_output_pct"].iloc[-1]) == pytest.approx(18.5)
+    assert float(df["meas_temp_A_K"].iloc[-1]) == pytest.approx(300.0, abs=0.5)
+    assert bool(df["thermal_drift_ok"].all()) is True
+
+    # Unit checks: without fresh in-window duty, projected heater_output_pct is None/NaN;
+    # when HTR? completes <= acq_end on the same monotonic tick, exact duty is retained.
+    th_single = dc_replace(plan.thermal, monitor_channels=("A",))
+
+    def _mk_snap(seq: int, htr_pct: float, h_start_ns: int, h_done_ns: int) -> ThermalSnapshot:
+        return ThermalSnapshot(
+            captured_utc="",
+            captured_monotonic_s=2.0,
+            sequence_id=seq,
+            readings={
+                "A": ThermalReading(
+                    channel="A",
+                    sensor_label="A",
+                    temperature_k=300.0,
+                    raw_status_code=0,
+                    status_flags=ThermalReadingStatusFlag(0),
+                    is_valid=True,
+                    units="K",
+                    timestamp_utc="",
+                    monotonic_s=2.0,
+                    sequence_id=seq,
+                    completed_monotonic_s=2.0,
+                    started_perf_ns=1_999_999_100,
+                    completed_perf_ns=1_999_999_200,
+                )
+            },
+            control_loop=1,
+            control_channel="A",
+            setpoint_value=300.0,
+            setpoint_units="K",
+            ramp_enabled=False,
+            ramp_rate_k_per_min=0.0,
+            is_ramping=False,
+            heater_range=2,
+            heater_output_pct=htr_pct,
+            heater_status=HeaterStatus.NO_ERROR,
+            comm_ok=True,
+            poll_started_monotonic_s=2.0,
+            poll_started_perf_ns=1_999_999_000,
+            heater_output_started_monotonic_s=2.0,
+            heater_output_completed_monotonic_s=2.0,
+            heater_output_started_perf_ns=h_start_ns,
+            heater_output_completed_perf_ns=h_done_ns,
+        )
+
+    late_htr_snap = _mk_snap(10, 90.0, 2_000_000_100, 2_000_000_200)
+    in_none, post_none = _partition_curve_thermal_snapshots(
+        (late_htr_snap,),
+        pre_snap=None,
+        th=th_single,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert len(in_none) == 1 and in_none[0].heater_output_pct is None
+    assert _snapshot_to_thermal_context(
+        in_none[0], th=th_single, setpoint_k=300.0, stabilized=True, drift_ok=True, now_s=2.0
+    )["heater_output_pct"] is None
+    assert len(post_none) == 1 and post_none[0].heater_output_pct == pytest.approx(90.0)
+
+    # Stale pre_snap duty must also NOT be carried forward.
+    stale_pre = dc_replace(
+        _mk_snap(9, 12.0, 1_900_000_000, 1_900_000_100),
+        heater_output_started_monotonic_s=0.0,
+        heater_output_completed_monotonic_s=0.0,
+    )
+    th_tight = dc_replace(th_single, max_chunk_sample_age_s=1.0)
+    in_stale, _ = _partition_curve_thermal_snapshots(
+        (late_htr_snap,),
+        pre_snap=stale_pre,
+        th=th_tight,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert in_stale[0].heater_output_pct is None
+    assert math.isnan(
+        float(
+            _snapshot_to_thermal_context(
+                stale_pre,
+                th=th_tight,
+                setpoint_k=300.0,
+                stabilized=True,
+                drift_ok=True,
+                now_s=2.0,
+            )["heater_output_pct"]
+            or math.nan
+        )
+    )
+
+    in_window_htr = _mk_snap(11, 42.5, 1_999_999_500, 1_999_999_900)
+    in_ok, post_ok = _partition_curve_thermal_snapshots(
+        (in_window_htr,),
+        pre_snap=None,
+        th=th_single,
+        acq_end_s=2.0,
+        acq_end_perf_ns=2_000_000_000,
+    )
+    assert len(in_ok) == 1 and in_ok[0].heater_output_pct == pytest.approx(42.5)
+    assert post_ok == ()

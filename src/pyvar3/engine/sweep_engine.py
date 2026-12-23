@@ -195,11 +195,16 @@ def _snapshot_to_thermal_context(
                 "timestamp_utc": "",
                 "monotonic_s": None,
             }
+    htr_pct: float | None = None
+    if snap is not None and snap.comm_ok and snap.heater_output_pct is not None:
+        htr_mono = snap.heater_output_started_monotonic_s
+        if htr_mono is None or max(0.0, now_s - htr_mono) <= th.max_chunk_sample_age_s:
+            htr_pct = snap.heater_output_pct
     return {
         "channels": list(th.monitor_channels),
         "set_temperature_k": setpoint_k,
         "readings": readings_out,
-        "heater_output_pct": snap.heater_output_pct if (snap and snap.comm_ok) else None,
+        "heater_output_pct": htr_pct,
         "thermal_stabilized": bool(stabilized),
         "thermal_drift_ok": bool(drift_ok),
     }
@@ -382,6 +387,66 @@ def _ts_le_boundary(
     return sample_mono_s <= boundary_mono_s
 
 
+def _interval_relation_to_boundary(
+    start_mono_s: float,
+    start_perf_ns: int | None,
+    done_mono_s: float | None,
+    done_perf_ns: int | None,
+    *,
+    boundary_mono_s: float,
+    boundary_perf_ns: int | None,
+) -> str:
+    """Classify a query interval against ``boundary`` as in_curve, spanning, or post_curve."""
+    if not _ts_le_boundary(
+        start_mono_s,
+        start_perf_ns,
+        boundary_mono_s=boundary_mono_s,
+        boundary_perf_ns=boundary_perf_ns,
+    ):
+        return "post_curve"
+    if done_mono_s is None and done_perf_ns is None:
+        return "in_curve"
+    eff_done_mono = done_mono_s if done_mono_s is not None else start_mono_s
+    if _ts_le_boundary(
+        eff_done_mono,
+        done_perf_ns,
+        boundary_mono_s=boundary_mono_s,
+        boundary_perf_ns=boundary_perf_ns,
+    ):
+        return "in_curve"
+    return "spanning"
+
+
+def _heater_output_is_in_curve(
+    snap: ThermalSnapshot | None,
+    *,
+    acq_end_s: float,
+    acq_end_perf_ns: int | None,
+) -> tuple[bool, float | None]:
+    """Return ``(is_definitely_in_curve, start_mono_s)`` for ``snap.heater_output_pct``."""
+    if snap is None or not snap.comm_ok or snap.heater_output_pct is None:
+        return (False, None)
+    if (
+        snap.heater_output_started_monotonic_s is not None
+        or snap.heater_output_started_perf_ns is not None
+    ):
+        start_mono = (
+            snap.heater_output_started_monotonic_s
+            if snap.heater_output_started_monotonic_s is not None
+            else snap.captured_monotonic_s
+        )
+        rel = _interval_relation_to_boundary(
+            start_mono,
+            snap.heater_output_started_perf_ns,
+            snap.heater_output_completed_monotonic_s,
+            snap.heater_output_completed_perf_ns,
+            boundary_mono_s=acq_end_s,
+            boundary_perf_ns=acq_end_perf_ns,
+        )
+        return (rel == "in_curve", start_mono)
+    return (snap.captured_monotonic_s <= acq_end_s, snap.captured_monotonic_s)
+
+
 def _partition_curve_thermal_snapshots(
     snaps: Sequence[ThermalSnapshot],
     *,
@@ -390,13 +455,33 @@ def _partition_curve_thermal_snapshots(
     acq_end_s: float,
     acq_end_perf_ns: int | None = None,
 ) -> tuple[tuple[ThermalSnapshot, ...], tuple[ThermalSnapshot, ...]]:
-    """Split snapshots into (in_curve_snaps, post_curve_safety_snaps) by acquisition time."""
+    """Split snapshots into (in_curve_snaps, post_curve_safety_snaps) by acquisition interval."""
     latest_in_curve_readings: dict[str, ThermalReading] = {}
     if pre_snap is not None and pre_snap.comm_ok:
         for ch in th.monitor_channels:
             pre_r = pre_snap.readings.get(ch)
             if pre_r is not None:
                 latest_in_curve_readings[ch] = pre_r
+
+    latest_htr_pct: float | None = None
+    latest_htr_start_mono: float | None = None
+    latest_htr_done_mono: float | None = None
+    latest_htr_start_perf_ns: int | None = None
+    latest_htr_done_perf_ns: int | None = None
+    pre_htr_in_curve, pre_htr_mono = _heater_output_is_in_curve(
+        pre_snap, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns
+    )
+    if (
+        pre_snap is not None
+        and pre_htr_in_curve
+        and pre_htr_mono is not None
+        and max(0.0, acq_end_s - pre_htr_mono) <= th.max_chunk_sample_age_s
+    ):
+        latest_htr_pct = pre_snap.heater_output_pct
+        latest_htr_start_mono = pre_snap.heater_output_started_monotonic_s
+        latest_htr_done_mono = pre_snap.heater_output_completed_monotonic_s
+        latest_htr_start_perf_ns = pre_snap.heater_output_started_perf_ns
+        latest_htr_done_perf_ns = pre_snap.heater_output_completed_perf_ns
 
     in_curve: list[ThermalSnapshot] = []
     post_safety: list[ThermalSnapshot] = []
@@ -420,38 +505,66 @@ def _partition_curve_thermal_snapshots(
                 post_safety.append(snap)
             continue
 
-        in_ch_readings = {
-            ch: snap.readings[ch]
-            for ch in th.monitor_channels
-            if ch in snap.readings
-            and _ts_le_boundary(
-                snap.readings[ch].monotonic_s,
-                snap.readings[ch].started_perf_ns,
+        in_ch_readings: dict[str, ThermalReading] = {}
+        not_in_ch_readings: dict[str, ThermalReading] = {}
+        for ch in th.monitor_channels:
+            if ch not in snap.readings:
+                continue
+            r = snap.readings[ch]
+            rel = _interval_relation_to_boundary(
+                r.monotonic_s,
+                r.started_perf_ns,
+                r.completed_monotonic_s,
+                r.completed_perf_ns,
                 boundary_mono_s=acq_end_s,
                 boundary_perf_ns=acq_end_perf_ns,
             )
-        }
-        post_ch_readings = {
-            ch: snap.readings[ch]
-            for ch in th.monitor_channels
-            if ch in snap.readings and ch not in in_ch_readings
-        }
+            if rel == "in_curve":
+                in_ch_readings[ch] = r
+            else:
+                not_in_ch_readings[ch] = r
+
+        htr_in_curve, htr_mono = _heater_output_is_in_curve(
+            snap, acq_end_s=acq_end_s, acq_end_perf_ns=acq_end_perf_ns
+        )
+        if (
+            htr_in_curve
+            and htr_mono is not None
+            and max(0.0, acq_end_s - htr_mono) <= th.max_chunk_sample_age_s
+        ):
+            latest_htr_pct = snap.heater_output_pct
+            latest_htr_start_mono = snap.heater_output_started_monotonic_s
+            latest_htr_done_mono = snap.heater_output_completed_monotonic_s
+            latest_htr_start_perf_ns = snap.heater_output_started_perf_ns
+            latest_htr_done_perf_ns = snap.heater_output_completed_perf_ns
+
         missing_in_curve = (
             any(ch not in snap.readings for ch in th.monitor_channels) and snap_in_curve
         )
         if not in_ch_readings and not missing_in_curve:
             post_safety.append(snap)
-        elif not post_ch_readings:
-            latest_in_curve_readings.update(in_ch_readings)
-            in_curve.append(snap)
         else:
             latest_in_curve_readings.update(in_ch_readings)
-            projected_readings: dict[str, ThermalReading] = dict(in_ch_readings)
-            for ch in post_ch_readings:
-                if ch in latest_in_curve_readings:
-                    projected_readings[ch] = latest_in_curve_readings[ch]
-            in_curve.append(replace(snap, readings=projected_readings))
-            post_safety.append(snap)
+            needs_reading_proj = bool(not_in_ch_readings)
+            needs_htr_proj = snap.heater_output_pct is not None and not htr_in_curve
+            if not needs_reading_proj and not needs_htr_proj:
+                in_curve.append(snap)
+            else:
+                repl_kwargs: dict[str, Any] = {}
+                if needs_reading_proj:
+                    projected_readings: dict[str, ThermalReading] = dict(in_ch_readings)
+                    for ch in not_in_ch_readings:
+                        if ch in latest_in_curve_readings:
+                            projected_readings[ch] = latest_in_curve_readings[ch]
+                    repl_kwargs["readings"] = projected_readings
+                if needs_htr_proj:
+                    repl_kwargs["heater_output_pct"] = latest_htr_pct
+                    repl_kwargs["heater_output_started_monotonic_s"] = latest_htr_start_mono
+                    repl_kwargs["heater_output_completed_monotonic_s"] = latest_htr_done_mono
+                    repl_kwargs["heater_output_started_perf_ns"] = latest_htr_start_perf_ns
+                    repl_kwargs["heater_output_completed_perf_ns"] = latest_htr_done_perf_ns
+                in_curve.append(replace(snap, **repl_kwargs))
+                post_safety.append(snap)
 
     return tuple(in_curve), tuple(post_safety)
 

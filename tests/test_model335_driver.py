@@ -2340,3 +2340,102 @@ def test_rereview_verify_live_control_mapping_honors_cancel_token_without_guard(
         finally:
             backend.verify_live_control_mapping = orig_verify  # type: ignore[method-assign]
             mon.stop(timeout_s=2.0)
+
+
+def test_rereview_verify_live_control_mapping_requires_running_poller_and_honors_cancel() -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    orig_q = tr.query
+    hold_outmode = {"active": True, "calls": 0}
+    release = threading.Event()
+    entered = threading.Event()
+
+    def _q(cmd: str) -> str:
+        if hold_outmode["active"] and cmd.strip() == "OUTMODE? 1":
+            hold_outmode["calls"] += 1
+            entered.set()
+            release.wait(timeout=0.25)
+        return orig_q(cmd)
+
+    tr.query = _q  # type: ignore[method-assign]
+    backend = Model335Backend(
+        "sim://m335-no-poller-verify", transport_factory=lambda _r, _t: tr
+    )
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        backend.validate_control_mapping(
+            1, "A", setpoints_k=(300.0,), min_temp_k=2.0, max_temp_k=350.0
+        )
+        assert hold_outmode["calls"] >= 1
+        hold_outmode["calls"] = 0
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+
+        # Before start(): uncancelled call fails immediately without touching transport.
+        tok = CancellationToken()
+        t0 = time.monotonic()
+        with pytest.raises(ThermalFaultError, match="poller is not running"):
+            mon.verify_live_control_mapping(1, "A", timeout_s=0.04, cancel_token=tok)
+        assert time.monotonic() - t0 < 0.05
+        assert hold_outmode["calls"] == 0
+        assert mon.indeterminate_writes == ()
+
+        # Before start(): pre-cancelled tokens raise MeasurementAbortedError directly.
+        for req_fn, exp_mode in (
+            (lambda tk: tk.request_active_abort("pre-abort"), "ACTIVE_ABORT"),
+            (lambda tk: tk.request_stop_after_curve("pre-stop"), "STOP_AFTER_CURVE"),
+        ):
+            tok_c = CancellationToken()
+            req_fn(tok_c)
+            with pytest.raises(MeasurementAbortedError) as exc_c:
+                mon.verify_live_control_mapping(1, "A", timeout_s=0.04, cancel_token=tok_c)
+            assert exc_c.value.mode == exp_mode
+            assert hold_outmode["calls"] == 0
+
+        # While running: unblocked readback succeeds, and ACTIVE_ABORT cancels held readback.
+        hold_outmode["active"] = False
+        mon.start()
+        try:
+            assert mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0) is not None
+            assert mon.verify_live_control_mapping(1, "A", timeout_s=2.0) == (
+                mc.OutputControlMode.CLOSED_LOOP_PID,
+                "A",
+            )
+            hold_outmode["active"] = True
+            entered.clear()
+            release.clear()
+            tok_run = CancellationToken()
+
+            def _abort_in_flight() -> None:
+                assert entered.wait(timeout=2.0) is True
+                tok_run.request_active_abort("abort while running")
+
+            aborter = threading.Thread(target=_abort_in_flight, daemon=True)
+            aborter.start()
+            t_run = time.monotonic()
+            with pytest.raises(MeasurementAbortedError) as exc_run:
+                mon.verify_live_control_mapping(1, "A", timeout_s=2.0, cancel_token=tok_run)
+            assert time.monotonic() - t_run < 0.5
+            assert exc_run.value.mode == "ACTIVE_ABORT"
+            assert mon.indeterminate_writes == ()
+            release.set()
+            aborter.join(timeout=2.0)
+        finally:
+            release.set()
+            mon.stop(timeout_s=2.0)
+
+        # After stop(): fails immediately without invoking held OUTMODE? 1.
+        calls_after_run = hold_outmode["calls"]
+        tok_after = CancellationToken()
+        t_after = time.monotonic()
+        with pytest.raises(ThermalFaultError, match="poller is not running"):
+            mon.verify_live_control_mapping(1, "A", timeout_s=0.04, cancel_token=tok_after)
+        assert time.monotonic() - t_after < 0.05
+        assert hold_outmode["calls"] == calls_after_run
+        assert mon.indeterminate_writes == ()
+
+        tok_after_c = CancellationToken()
+        tok_after_c.request_active_abort("post-stop abort")
+        with pytest.raises(MeasurementAbortedError) as exc_after_c:
+            mon.verify_live_control_mapping(1, "A", timeout_s=0.04, cancel_token=tok_after_c)
+        assert exc_after_c.value.mode == "ACTIVE_ABORT"
+        assert hold_outmode["calls"] == calls_after_run

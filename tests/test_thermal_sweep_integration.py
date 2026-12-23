@@ -1586,7 +1586,14 @@ def test_rereview_live_revalidation_between_temperature_groups(
         elif mutation == "lower_tlimit":
             m.inputs["A"].tlimit_k = 305.0
 
-    with pytest.raises(ThermalConfigurationError):
+    # Background poller now queries live OUTMODE?, so remap_input can be caught either by
+    # the poller (ThermalFaultError) or by set_setpoint revalidation (ThermalConfigurationError).
+    expected_exc: type[Exception] | tuple[type[Exception], ...] = (
+        (ThermalConfigurationError, ThermalFaultError)
+        if mutation == "remap_input"
+        else ThermalConfigurationError
+    )
+    with pytest.raises(expected_exc):
         SweepEngine(sb, thermal_backend=mb).run(
             plan,
             tmp_path / f"live_reval_{mutation}",

@@ -1600,6 +1600,34 @@ class Model335Backend:
                     st_done_perf_ns,
                     _st_utc,
                 ) = self._query_timed(mc.cmd_reading_status(ch), transport=pinned)
+                code, flags, st_ok = mc.parse_reading_status(raw_st)
+                temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
+                valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
+                # Persist completed KRDG?/RDGST? before ALARMST? so an alarm query
+                # failure never drops definite excursion or invalid-status evidence.
+                provisional_reading = ThermalReading(
+                    channel=ch,
+                    sensor_label=labels.get(ch, f"cryostat_sensor_{ch}"),
+                    temperature_k=temp_val if valid else math.nan,
+                    raw_status_code=code,
+                    status_flags=flags,
+                    is_valid=valid,
+                    units="K",
+                    timestamp_utc=utc_s,
+                    monotonic_s=mono_s,
+                    sequence_id=seq,
+                    alarm_high=False,
+                    alarm_low=False,
+                    alarm_known=False,
+                    completed_monotonic_s=krdg_done_s,
+                    started_perf_ns=mono_perf_ns,
+                    completed_perf_ns=krdg_done_perf_ns,
+                    status_started_monotonic_s=st_start_s,
+                    status_completed_monotonic_s=st_done_s,
+                    status_started_perf_ns=st_start_perf_ns,
+                    status_completed_perf_ns=st_done_perf_ns,
+                )
+                self._last_poll_observed_readings[ch] = provisional_reading
                 (
                     raw_al,
                     al_start_s,
@@ -1617,29 +1645,11 @@ class Model335Backend:
                         al_done_s,
                         al_done_perf_ns,
                     )
-                code, flags, st_ok = mc.parse_reading_status(raw_st)
-                temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
-                valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
-                reading = ThermalReading(
-                    channel=ch,
-                    sensor_label=labels.get(ch, f"cryostat_sensor_{ch}"),
-                    temperature_k=temp_val if valid else math.nan,
-                    raw_status_code=code,
-                    status_flags=flags,
-                    is_valid=valid,
-                    units="K",
-                    timestamp_utc=utc_s,
-                    monotonic_s=mono_s,
-                    sequence_id=seq,
+                reading = replace(
+                    provisional_reading,
                     alarm_high=alarm_high,
                     alarm_low=alarm_low,
-                    completed_monotonic_s=krdg_done_s,
-                    started_perf_ns=mono_perf_ns,
-                    completed_perf_ns=krdg_done_perf_ns,
-                    status_started_monotonic_s=st_start_s,
-                    status_completed_monotonic_s=st_done_s,
-                    status_started_perf_ns=st_start_perf_ns,
-                    status_completed_perf_ns=st_done_perf_ns,
+                    alarm_known=True,
                     alarm_started_monotonic_s=al_start_s,
                     alarm_completed_monotonic_s=al_done_s,
                     alarm_started_perf_ns=al_start_perf_ns,

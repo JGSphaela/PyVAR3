@@ -2655,8 +2655,22 @@ def test_rereview_partial_poll_preserves_completed_readings_immutably() -> None:
         elif mode["fault"] == "alarm_a":
             if c == "KRDG? A":
                 return "309.0"
+            if c == "RDGST? A":
+                return "0"
             if c == "ALARMST? A":
                 raise TimeoutError("simulated ALARMST? timeout")
+        elif mode["fault"] == "alarm_a_bad_status":
+            if c == "KRDG? A":
+                return "309.0"
+            if c == "RDGST? A":
+                return "16"
+            if c == "ALARMST? A":
+                raise TimeoutError("simulated ALARMST? timeout")
+        elif mode["fault"] == "rdgst_a":
+            if c == "KRDG? A":
+                return "309.0"
+            if c == "RDGST? A":
+                raise TimeoutError("simulated RDGST? timeout")
         return orig_query(cmd)
 
     tr.query = _query  # type: ignore[method-assign]
@@ -2698,11 +2712,39 @@ def test_rereview_partial_poll_preserves_completed_readings_immutably() -> None:
             assert s2 is not None and s2.comm_ok is True
             assert set(s2.readings.keys()) == {"A", "B"}
 
-            # 4) Mid-channel failure on ALARMST? A -> A is not falsely marked completed.
+            # 4) ALARMST? A failure preserves completed KRDG?/RDGST? with alarm_known=False.
             mode["fault"] = "alarm_a"
             s3 = mon.wait_for_fresh_snapshot(after_sequence_id=s2.sequence_id, timeout_s=2.0)
             assert s3 is not None and s3.comm_ok is False
-            assert dict(s3.readings) == {}
+            assert set(s3.readings.keys()) == {"A"}
+            r_a3 = s3.readings["A"]
+            assert r_a3.temperature_k == pytest.approx(309.0)
+            assert r_a3.is_valid is True
+            assert r_a3.raw_status_code == 0
+            assert r_a3.alarm_known is False
+            assert r_a3.alarm_high is False
+            assert r_a3.alarm_low is False
+            assert r_a3.alarm_completed_monotonic_s is None
+            assert r_a3.sequence_id == s3.sequence_id
+            with pytest.raises(TypeError):
+                del s3.readings["A"]  # type: ignore[attr-defined]
+
+            # 5) ALARMST? A failure also preserves explicit invalid RDGST? status.
+            mode["fault"] = "alarm_a_bad_status"
+            s4 = mon.wait_for_fresh_snapshot(after_sequence_id=s3.sequence_id, timeout_s=2.0)
+            assert s4 is not None and s4.comm_ok is False
+            assert set(s4.readings.keys()) == {"A"}
+            r_a4 = s4.readings["A"]
+            assert r_a4.raw_status_code == 16
+            assert r_a4.is_valid is False
+            assert r_a4.alarm_known is False
+            assert r_a4.sequence_id == s4.sequence_id
+
+            # 6) Mid-channel failure on RDGST? A -> A is not falsely marked completed.
+            mode["fault"] = "rdgst_a"
+            s5 = mon.wait_for_fresh_snapshot(after_sequence_id=s4.sequence_id, timeout_s=2.0)
+            assert s5 is not None and s5.comm_ok is False
+            assert dict(s5.readings) == {}
         finally:
             tr.query = orig_query  # type: ignore[method-assign]
             mon.stop(timeout_s=2.0)

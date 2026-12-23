@@ -294,6 +294,21 @@ def _check_thermal_snapshot(
                     is_stale=False,
                     control_fault=ctrl_msg,
                 )
+    obs_drift_msg: str | None = None
+    if setpoint_k is not None:
+        ctrl_r = snap.readings.get(th.control_channel)
+        if (
+            ctrl_r is not None
+            and ctrl_r.is_valid
+            and ctrl_r.raw_status_code == 0
+            and math.isfinite(ctrl_r.temperature_k)
+            and abs(ctrl_r.temperature_k - setpoint_k) > th.stabilization.tolerance_k
+        ):
+            obs_drift_msg = (
+                f"Control sensor {th.control_channel}={ctrl_r.temperature_k:.3f} K drifted "
+                f"from setpoint {setpoint_k:.3f} K "
+                f"(tolerance ±{th.stabilization.tolerance_k:.3f} K)"
+            )
     if not snap.comm_ok:
         obs_alarm_msg: str | None = None
         for ch in th.monitor_channels:
@@ -311,21 +326,6 @@ def _check_thermal_snapshot(
                     f"(high={int(obs_al[0])}, low={int(obs_al[1])})"
                 )
                 break
-        obs_drift_msg: str | None = None
-        if setpoint_k is not None:
-            ctrl_r = snap.readings.get(th.control_channel)
-            if (
-                ctrl_r is not None
-                and ctrl_r.is_valid
-                and ctrl_r.raw_status_code == 0
-                and math.isfinite(ctrl_r.temperature_k)
-                and abs(ctrl_r.temperature_k - setpoint_k) > th.stabilization.tolerance_k
-            ):
-                obs_drift_msg = (
-                    f"Control sensor {th.control_channel}={ctrl_r.temperature_k:.3f} K drifted "
-                    f"from setpoint {setpoint_k:.3f} K "
-                    f"(tolerance ±{th.stabilization.tolerance_k:.3f} K)"
-                )
         return _ThermalCheckResult(
             heater_fault=None,
             fresh_and_valid=False,
@@ -346,6 +346,7 @@ def _check_thermal_snapshot(
                 drift_ok=False,
                 reason=f"Missing thermal reading for sensor {ch}",
                 is_stale=True,
+                drift_fault=obs_drift_msg,
             )
         if not r.is_valid or r.raw_status_code != 0:
             return _ThermalCheckResult(
@@ -354,6 +355,7 @@ def _check_thermal_snapshot(
                 drift_ok=False,
                 reason=f"Sensor {ch} invalid status {r.raw_status_code:03d}",
                 is_stale=False,
+                drift_fault=obs_drift_msg,
             )
         age_s = max(0.0, now_s - r.monotonic_s)
         if age_s > th.max_chunk_sample_age_s:
@@ -366,6 +368,7 @@ def _check_thermal_snapshot(
                     f"({th.max_chunk_sample_age_s:.2f}s)"
                 ),
                 is_stale=True,
+                drift_fault=obs_drift_msg,
             )
         if r.alarm_active and alarm_msg is None:
             alarm_msg = (
@@ -382,6 +385,7 @@ def _check_thermal_snapshot(
             reason=alarm_msg,
             is_stale=False,
             alarm_fault=alarm_msg,
+            drift_fault=obs_drift_msg,
         )
     if setpoint_k is not None:
         ctrl_r = snap.readings.get(th.control_channel)
@@ -393,17 +397,14 @@ def _check_thermal_snapshot(
                 reason=f"Missing control sensor {th.control_channel}",
                 is_stale=True,
             )
-        if abs(ctrl_r.temperature_k - setpoint_k) > th.stabilization.tolerance_k:
+        if obs_drift_msg is not None:
             return _ThermalCheckResult(
                 heater_fault=None,
                 fresh_and_valid=True,
                 drift_ok=False,
-                reason=(
-                    f"Control sensor {th.control_channel}={ctrl_r.temperature_k:.3f} K drifted "
-                    f"from setpoint {setpoint_k:.3f} K "
-                    f"(tolerance ±{th.stabilization.tolerance_k:.3f} K)"
-                ),
+                reason=obs_drift_msg,
                 is_stale=False,
+                drift_fault=obs_drift_msg,
             )
     if unknown_alarm_msg is not None:
         return _ThermalCheckResult(
@@ -412,6 +413,7 @@ def _check_thermal_snapshot(
             drift_ok=False,
             reason=unknown_alarm_msg,
             is_stale=False,
+            drift_fault=obs_drift_msg,
         )
     return _ThermalCheckResult(
         heater_fault=None,
@@ -493,6 +495,9 @@ def _reading_field_in_curve(
     )
     results: list[bool] = []
     for idx, (s_mono, s_perf, d_mono, d_perf) in enumerate(intervals):
+        if idx == 2 and not r.alarm_known:
+            results.append(False)
+            continue
         if s_mono is None and s_perf is None and d_mono is None and d_perf is None:
             results.append(idx != 0)
             continue
@@ -3897,117 +3902,122 @@ class SweepEngine:
                                                                 post_chk.alarm_fault
                                                             )
                                                         chunk_drift_ok = False
+                                                    has_confirmed_drift = (
+                                                        post_chk.drift_fault is not None
+                                                        or (
+                                                            post_chk.fresh_and_valid
+                                                            and not post_chk.drift_ok
+                                                        )
+                                                    )
+                                                    drift_exc_msg = (
+                                                        post_chk.drift_fault
+                                                        if post_chk.drift_fault is not None
+                                                        else post_chk.reason
+                                                    )
                                                     if (
-                                                        post_chk.fresh_and_valid
-                                                        and post_chk.alarm_fault is None
-                                                        and not post_chk.drift_ok
+                                                        post_chk.alarm_fault is None
+                                                        and has_confirmed_drift
                                                     ):
-                                                        if (
-                                                            th_cfg.drift_during_sweep_policy
-                                                            == "fail"
-                                                        ):
-                                                            post_th_exc = ThermalFaultError(
-                                                                post_chk.reason
-                                                                or "Thermal drift during sweep"
-                                                            )
-                                                            chunk_drift_ok = False
-                                                        elif (
-                                                            th_cfg.drift_during_sweep_policy
-                                                            == "pause_and_restabilize"
-                                                            and is_controlled_thermal
-                                                            and sp_k is not None
-                                                            and retries_left > 0
-                                                            and post_curve_safety_fault is None
-                                                            and (
-                                                                shutdown_report is None
-                                                                or shutdown_report.confirmed_safe
-                                                            )
-                                                        ):
-                                                            retries_left -= 1
+                                                        chunk_drift_ok = False
+                                                        if post_th_exc is None:
                                                             if (
-                                                                shutdown_report is None
-                                                                or self.backend
-                                                                .outputs_may_be_energized
+                                                                th_cfg.drift_during_sweep_policy
+                                                                == "fail"
                                                             ):
-                                                                pause_sd = (
-                                                                    _ensure_verified_shutdown(
-                                                                        "thermal_drift_pause"
-                                                                    )
+                                                                post_th_exc = ThermalFaultError(
+                                                                    drift_exc_msg
+                                                                    or "Thermal drift during sweep"
                                                                 )
-                                                                if not pause_sd.confirmed_safe:
-                                                                    shutdown_report = pause_sd
+                                                            elif (
+                                                                th_cfg.drift_during_sweep_policy
+                                                                == "pause_and_restabilize"
+                                                                and is_controlled_thermal
+                                                                and sp_k is not None
+                                                                and retries_left > 0
+                                                                and post_curve_safety_fault is None
+                                                                and (
+                                                                    shutdown_report is None
+                                                                    or shutdown_report
+                                                                    .confirmed_safe
+                                                                )
+                                                            ):
+                                                                retries_left -= 1
+                                                                if (
+                                                                    shutdown_report is None
+                                                                    or self.backend
+                                                                    .outputs_may_be_energized
+                                                                ):
+                                                                    pause_sd = (
+                                                                        _ensure_verified_shutdown(
+                                                                            "thermal_drift_pause"
+                                                                        )
+                                                                    )
+                                                                    if not pause_sd.confirmed_safe:
+                                                                        shutdown_report = pause_sd
+                                                                        group_failed_or_aborted = (
+                                                                            True
+                                                                        )
+                                                                        break
+                                                                shutdown_report = None
+                                                                shutdown_report_gen = None
+                                                                shutdown_attempts = 0
+                                                                tw0 = time.monotonic()
+                                                                try:
+                                                                    stab_rep = (
+                                                                        wait_for_stabilization(
+                                                                            thermal_monitor,
+                                                                            sp_k,
+                                                                            th_cfg.stabilization,
+                                                                            control_channel=(
+                                                                                th_cfg
+                                                                                .control_channel
+                                                                            ),
+                                                                            cancel_token=run_token,
+                                                                        )
+                                                                    )
+                                                                except (
+                                                                    MeasurementAbortedError
+                                                                ) as th_ab_exc:
+                                                                    t_thermal_wait_s += max(
+                                                                        0.0, time.monotonic() - tw0
+                                                                    )
+                                                                    th_f = (
+                                                                        _get_in_flight_thermal_fault()
+                                                                    )
+                                                                    if th_f is not None:
+                                                                        raise ThermalFaultError(
+                                                                            th_f
+                                                                        ) from th_ab_exc
+                                                                    aborted_flag = True
+                                                                    abort_mode = th_ab_exc.mode
                                                                     group_failed_or_aborted = True
                                                                     break
-                                                            shutdown_report = None
-                                                            shutdown_report_gen = None
-                                                            shutdown_attempts = 0
-                                                            tw0 = time.monotonic()
-                                                            try:
-                                                                stab_rep = wait_for_stabilization(
-                                                                    thermal_monitor,
-                                                                    sp_k,
-                                                                    th_cfg.stabilization,
-                                                                    control_channel=(
-                                                                        th_cfg.control_channel
-                                                                    ),
-                                                                    cancel_token=run_token,
-                                                                )
-                                                            except (
-                                                                MeasurementAbortedError
-                                                            ) as th_ab_exc:
                                                                 t_thermal_wait_s += max(
                                                                     0.0, time.monotonic() - tw0
                                                                 )
-                                                                th_f = (
-                                                                    _get_in_flight_thermal_fault()
+                                                                stabilization_reports.append(
+                                                                    stab_rep
                                                                 )
-                                                                if th_f is not None:
-                                                                    raise ThermalFaultError(
-                                                                        th_f
-                                                                    ) from th_ab_exc
-                                                                aborted_flag = True
-                                                                abort_mode = th_ab_exc.mode
-                                                                group_failed_or_aborted = True
-                                                                break
-                                                            t_thermal_wait_s += max(
-                                                                0.0, time.monotonic() - tw0
-                                                            )
-                                                            stabilization_reports.append(stab_rep)
-                                                            group_stabilized = stab_rep.stabilized
-                                                            if not _arm_smu_for_group(
-                                                                do_reset=False
-                                                            ):
-                                                                group_failed_or_aborted = True
-                                                                break
-                                                            smu_needs_full_dv = True
-                                                            continue
-                                                        elif (
-                                                            th_cfg.drift_during_sweep_policy
-                                                            == "pause_and_restabilize"
-                                                            and retries_left <= 0
-                                                        ):
-                                                            post_th_exc = ThermalFaultError(
-                                                                post_chk.reason
-                                                                or "Thermal drift persisted after "
-                                                                "max retries"
-                                                            )
-                                                            chunk_drift_ok = False
-                                                        else:
-                                                            chunk_drift_ok = False
-                                                    elif post_chk.drift_fault is not None:
-                                                        chunk_drift_ok = False
-                                                        if post_th_exc is None and (
-                                                            th_cfg.drift_during_sweep_policy
-                                                            == "fail"
-                                                            or (
+                                                                group_stabilized = (
+                                                                    stab_rep.stabilized
+                                                                )
+                                                                if not _arm_smu_for_group(
+                                                                    do_reset=False
+                                                                ):
+                                                                    group_failed_or_aborted = True
+                                                                    break
+                                                                smu_needs_full_dv = True
+                                                                continue
+                                                            elif (
                                                                 th_cfg.drift_during_sweep_policy
                                                                 == "pause_and_restabilize"
                                                                 and retries_left <= 0
-                                                            )
-                                                        ):
-                                                            post_th_exc = ThermalFaultError(
-                                                                post_chk.drift_fault
-                                                            )
+                                                            ):
+                                                                post_th_exc = ThermalFaultError(
+                                                                    drift_exc_msg
+                                                                    or "Thermal drift persisted "
+                                                                    "after max retries"
+                                                                )
 
                                                 if post_curve_safety_fault is not None:
                                                     if post_curve_control_fault:

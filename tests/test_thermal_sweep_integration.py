@@ -4887,3 +4887,544 @@ def test_rereview_in_curve_drift_late_alarm_and_partial_poll_drift_evidence(
     assert chk_unk.fresh_and_valid is False
     assert chk_unk.drift_ok is False
     assert chk_unk.reason is not None and "alarm status unknown" in chk_unk.reason
+
+
+def test_rereview_alarm_timeout_independent_drift_and_partial_poll_pause_retry(
+    tmp_path: Path,
+) -> None:
+    """Offline regressions for review 6483013593 (ALARMST? timeout, independent drift, retry)."""
+    from dataclasses import replace as dc_replace
+
+    import pandas as pd
+
+    from pyvar3.engine.sweep_engine import (
+        _check_thermal_snapshot,
+        _evaluate_thermal_window,
+        _reading_field_in_curve,
+    )
+    from pyvar3.instruments.model335 import (
+        ThermalMonitor,
+        ThermalReading,
+        ThermalSnapshot,
+    )
+    from pyvar3.instruments.model335_commands import ThermalReadingStatusFlag
+
+    orig_wait = ThermalMonitor.wait_for_fresh_snapshot
+
+    # Case 1a & 1b: In-curve KRDG? A=308 K + RDGST? A=0 followed by ALARMST? A TimeoutError.
+    for drift_pol, run_name in (
+        ("fail", "alarm_timeout_drift_fail"),
+        ("mark_invalid", "alarm_timeout_drift_mark"),
+    ):
+        plan_1 = _thermal_plan(
+            mode="controlled_sweep",
+            setpoints_k=(300.0,),
+            drift_policy=drift_pol,
+            missing_policy="mark_invalid",
+            abort_policy="hold_current",
+        )
+        _s1, m1, st1, mt1, sb1, mb1 = _coupled_backends(initial_temp_k=300.0)
+        m1.loops[1].heater_range = 2
+        after_1 = threading.Event()
+        ent_1 = threading.Event()
+        state_1 = {"armed": False, "cycle_hit": False}
+        orig_mq_1 = mt1.query
+        orig_exec_1 = sb1.execute_inner_sweep
+        orig_stb_1 = st1.read_stb
+
+        def _mq_1(
+            cmd: str,
+            _orig=orig_mq_1,
+            _st=state_1,
+            _ent=ent_1,
+            _after=after_1,
+        ) -> str:
+            c = cmd.strip()
+            if _st["armed"] and not _after.is_set():
+                if c == "KRDG? A":
+                    _st["cycle_hit"] = True
+                    return "308.0"
+                if c == "RDGST? A" and _st["cycle_hit"]:
+                    return "0"
+                if c == "ALARMST? A" and _st["cycle_hit"]:
+                    _ent.set()
+                    raise TimeoutError("simulated ALARMST? A timeout")
+            return _orig(cmd)
+
+        def _exec_1(
+            schema,
+            cancel_token=None,
+            *,
+            on_xe_in_flight=None,
+            _orig=orig_exec_1,
+            _orig_stb=orig_stb_1,
+            _st_dev=st1,
+            _st=state_1,
+            _ent=ent_1,
+            _after=after_1,
+        ):
+            _st["armed"] = True
+            held = {"ran": False}
+
+            def _stb_1() -> int:
+                if not held["ran"]:
+                    held["ran"] = True
+                    assert _ent.wait(timeout=2.0) is True
+                return _orig_stb()
+
+            _st_dev.read_stb = _stb_1  # type: ignore[method-assign]
+            try:
+                out = _orig(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+                _after.set()
+                return out
+            finally:
+                _st_dev.read_stb = _orig_stb  # type: ignore[method-assign]
+
+        mt1.query = _mq_1  # type: ignore[method-assign]
+        sb1.execute_inner_sweep = _exec_1  # type: ignore[method-assign]
+        if drift_pol == "fail":
+            with pytest.raises(ThermalFaultError, match="drifted"):
+                SweepEngine(sb1, thermal_backend=mb1).run(plan_1, tmp_path / run_name)
+        else:
+            res_1 = SweepEngine(sb1, thermal_backend=mb1).run(plan_1, tmp_path / run_name)
+            assert res_1.final_state == "COMPLETED"
+            df_1 = RunStore.recover(res_1.run_dir).dataframe
+            assert ((df_1["meas_temp_A_K"] - 308.0).abs() < 1e-6).all()
+            assert df_1["temp_A_valid"].all()
+            assert (df_1["temp_A_status"] == "000").all()
+            assert df_1["temp_A_alarm_high"].isna().all()
+            assert df_1["temp_A_alarm_low"].isna().all()
+            assert not bool(df_1["thermal_drift_ok"].any())
+
+    # Case 1c: Late-success clear ALARMST? control also raises drift under fail policy.
+    plan_1c = _thermal_plan(
+        mode="controlled_sweep",
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="mark_invalid",
+        abort_policy="hold_current",
+    )
+    _s1c, m1c, st1c, mt1c, sb1c, mb1c = _coupled_backends(initial_temp_k=300.0)
+    m1c.loops[1].heater_range = 2
+    after_1c = threading.Event()
+    ent_1c = threading.Event()
+    rel_1c = threading.Event()
+    state_1c = {"armed": False, "fired": False}
+    orig_mq_1c = mt1c.query
+    orig_exec_1c = sb1c.execute_inner_sweep
+    orig_stb_1c = st1c.read_stb
+
+    def _mq_1c(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1c["armed"] and not state_1c["fired"]:
+            if c == "KRDG? A":
+                return "308.0"
+            if c == "RDGST? A":
+                return "0"
+            if c == "ALARMST? A":
+                state_1c["fired"] = True
+                ent_1c.set()
+                rel_1c.wait(timeout=3.0)
+                return "0,0"
+        return orig_mq_1c(cmd)
+
+    def _exec_1c(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1c["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1c() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert ent_1c.wait(timeout=2.0) is True
+            return orig_stb_1c()
+
+        st1c.read_stb = _stb_1c  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1c(
+                schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight
+            )
+            after_1c.set()
+            return out
+        finally:
+            st1c.read_stb = orig_stb_1c  # type: ignore[method-assign]
+
+    def _wait_1c(self: ThermalMonitor, *args, **kwargs):
+        if after_1c.is_set():
+            rel_1c.set()
+        return orig_wait(self, *args, **kwargs)
+
+    mt1c.query = _mq_1c  # type: ignore[method-assign]
+    sb1c.execute_inner_sweep = _exec_1c  # type: ignore[method-assign]
+    ThermalMonitor.wait_for_fresh_snapshot = _wait_1c  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ThermalFaultError, match="drifted"):
+            SweepEngine(sb1c, thermal_backend=mb1c).run(
+                plan_1c, tmp_path / "alarm_late_success_control"
+            )
+    finally:
+        ThermalMonitor.wait_for_fresh_snapshot = orig_wait  # type: ignore[method-assign]
+        rel_1c.set()
+
+    # Case 1d: Explicit invalid RDGST? A=16 before ALARMST? A timeout is preserved.
+    plan_1d = _thermal_plan(
+        mode="controlled_sweep",
+        setpoints_k=(300.0,),
+        drift_policy="mark_invalid",
+        missing_policy="mark_invalid",
+        abort_policy="hold_current",
+    )
+    _s1d, m1d, st1d, mt1d, sb1d, mb1d = _coupled_backends(initial_temp_k=300.0)
+    m1d.loops[1].heater_range = 2
+    after_1d = threading.Event()
+    ent_1d = threading.Event()
+    state_1d = {"armed": False, "cycle_hit": False}
+    orig_mq_1d = mt1d.query
+    orig_exec_1d = sb1d.execute_inner_sweep
+    orig_stb_1d = st1d.read_stb
+
+    def _mq_1d(cmd: str) -> str:
+        c = cmd.strip()
+        if state_1d["armed"] and not after_1d.is_set():
+            if c == "KRDG? A":
+                state_1d["cycle_hit"] = True
+                return "300.0"
+            if c == "RDGST? A" and state_1d["cycle_hit"]:
+                return "16"
+            if c == "ALARMST? A" and state_1d["cycle_hit"]:
+                ent_1d.set()
+                raise TimeoutError("simulated ALARMST? A timeout")
+        return orig_mq_1d(cmd)
+
+    def _exec_1d(schema, cancel_token=None, *, on_xe_in_flight=None):
+        state_1d["armed"] = True
+        held = {"ran": False}
+
+        def _stb_1d() -> int:
+            if not held["ran"]:
+                held["ran"] = True
+                assert ent_1d.wait(timeout=2.0) is True
+            return orig_stb_1d()
+
+        st1d.read_stb = _stb_1d  # type: ignore[method-assign]
+        try:
+            out = orig_exec_1d(
+                schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight
+            )
+            after_1d.set()
+            return out
+        finally:
+            st1d.read_stb = orig_stb_1d  # type: ignore[method-assign]
+
+    mt1d.query = _mq_1d  # type: ignore[method-assign]
+    sb1d.execute_inner_sweep = _exec_1d  # type: ignore[method-assign]
+    res_1d = SweepEngine(sb1d, thermal_backend=mb1d).run(
+        plan_1d, tmp_path / "alarm_timeout_bad_status"
+    )
+    assert res_1d.final_state == "COMPLETED"
+    df_1d = RunStore.recover(res_1d.run_dir).dataframe
+    assert (df_1d["temp_A_status"] == "016").all()
+    assert not bool(df_1d["temp_A_valid"].any())
+    assert df_1d["temp_A_alarm_high"].isna().all()
+    assert df_1d["temp_A_alarm_low"].isna().all()
+    assert not bool(df_1d["thermal_drift_ok"].any())
+    assert pd.isna(df_1d["temp_A_alarm_high"].iloc[0])
+
+    # Case 2: Definite control-channel drift stays independent of missing/invalid evidence.
+    def _mk_r(
+        ch: str,
+        seq: int,
+        *,
+        temp_k: float = 300.0,
+        raw_status: int = 0,
+        alarm_high: bool = False,
+        alarm_known: bool = True,
+        alarm_ts: tuple[float | None, int | None, float | None, int | None] | None = None,
+    ) -> ThermalReading:
+        if alarm_ts is None:
+            a_s_m, a_s_n, a_d_m, a_d_n = (
+                (None, None, None, None)
+                if not alarm_known
+                else (2.0, 1_999_999_500, 2.0, 1_999_999_600)
+            )
+        else:
+            a_s_m, a_s_n, a_d_m, a_d_n = alarm_ts
+        return ThermalReading(
+            channel=ch,
+            sensor_label=ch,
+            temperature_k=temp_k,
+            raw_status_code=raw_status,
+            status_flags=ThermalReadingStatusFlag(raw_status),
+            is_valid=(raw_status == 0),
+            units="K",
+            timestamp_utc="",
+            monotonic_s=2.0,
+            sequence_id=seq,
+            alarm_high=alarm_high,
+            alarm_known=alarm_known,
+            completed_monotonic_s=2.0,
+            started_perf_ns=1_999_999_000,
+            completed_perf_ns=1_999_999_100,
+            status_started_monotonic_s=2.0,
+            status_completed_monotonic_s=2.0,
+            status_started_perf_ns=1_999_999_200,
+            status_completed_perf_ns=1_999_999_300,
+            alarm_started_monotonic_s=a_s_m,
+            alarm_completed_monotonic_s=a_d_m,
+            alarm_started_perf_ns=a_s_n,
+            alarm_completed_perf_ns=a_d_n,
+        )
+
+    def _mk_s(
+        seq: int,
+        readings: dict[str, ThermalReading],
+        *,
+        comm_ok: bool = True,
+    ) -> ThermalSnapshot:
+        return ThermalSnapshot(
+            captured_utc="",
+            captured_monotonic_s=2.0,
+            sequence_id=seq,
+            readings=readings,
+            control_loop=1,
+            control_channel="A",
+            setpoint_value=300.0,
+            setpoint_units="K",
+            ramp_enabled=False,
+            ramp_rate_k_per_min=0.0,
+            is_ramping=False,
+            heater_range=2,
+            heater_output_pct=15.0,
+            heater_status=HeaterStatus.NO_ERROR,
+            comm_ok=comm_ok,
+            last_error=None if comm_ok else "simulated timeout",
+            poll_started_monotonic_s=2.0,
+            poll_started_perf_ns=1_999_999_000,
+        )
+
+    # _reading_field_in_curve must never certify alarmst_in=True when alarm_known=False.
+    unk_r = _mk_r("A", 1, temp_k=308.0, alarm_known=False)
+    assert _reading_field_in_curve(
+        unk_r, acq_end_s=2.0, acq_end_perf_ns=2_000_000_000
+    ) == (True, True, False)
+
+    plan_u = _thermal_plan(
+        mode="controlled_sweep",
+        setpoints_k=(300.0,),
+        drift_policy="fail",
+        missing_policy="mark_invalid",
+        abort_policy="hold_current",
+    )
+    th_two = dc_replace(plan_u.thermal, monitor_channels=("A", "B"))
+
+    # 2a) Multi-channel: A=308 K valid + optional B=016 invalid / B missing keeps drift_fault.
+    snap_b_bad = _mk_s(
+        2,
+        {"A": _mk_r("A", 2, temp_k=308.0), "B": _mk_r("B", 2, raw_status=16)},
+    )
+    chk_b_bad = _check_thermal_snapshot(snap_b_bad, th_two, setpoint_k=300.0, now_s=2.0)
+    assert chk_b_bad.fresh_and_valid is False
+    assert chk_b_bad.reason is not None and "016" in chk_b_bad.reason
+    assert chk_b_bad.drift_fault is not None and "drifted" in chk_b_bad.drift_fault
+
+    snap_b_missing = _mk_s(3, {"A": _mk_r("A", 3, temp_k=308.0)})
+    chk_b_miss = _check_thermal_snapshot(snap_b_missing, th_two, setpoint_k=300.0, now_s=2.0)
+    assert chk_b_miss.fresh_and_valid is False
+    assert chk_b_miss.drift_fault is not None and "drifted" in chk_b_miss.drift_fault
+
+    # 2b) Sequential mixed-evidence: valid A=308 K followed by invalid A=016 keeps drift_fault.
+    s_drift = _mk_s(4, {"A": _mk_r("A", 4, temp_k=308.0), "B": _mk_r("B", 4)})
+    s_inv = _mk_s(5, {"A": _mk_r("A", 5, raw_status=16), "B": _mk_r("B", 5)})
+    chk_seq = _evaluate_thermal_window(
+        (s_drift, s_inv),
+        pre_snap=None,
+        overflowed=False,
+        th=th_two,
+        setpoint_k=300.0,
+        post_now_s=2.0,
+    )
+    assert chk_seq.fresh_and_valid is False
+    assert chk_seq.drift_ok is False
+    assert chk_seq.reason is not None and "016" in chk_seq.reason
+    assert chk_seq.drift_fault is not None and "drifted" in chk_seq.drift_fault
+
+    # 2c) Active alarm + drift preserves both alarm_fault and drift_fault.
+    s_al_drift = _mk_s(
+        6,
+        {"A": _mk_r("A", 6, temp_k=308.0), "B": _mk_r("B", 6, alarm_high=True)},
+    )
+    chk_al_drift = _check_thermal_snapshot(s_al_drift, th_two, setpoint_k=300.0, now_s=2.0)
+    assert chk_al_drift.alarm_fault is not None and "alarm" in chk_al_drift.alarm_fault
+    assert chk_al_drift.drift_fault is not None and "drifted" in chk_al_drift.drift_fault
+
+    # 2d) End-to-end: A=308 K valid + B=016 invalid under mark_invalid/fail raises drift error;
+    # under fail/fail keeps missing_data_policy="fail" precedence for B=016.
+    for miss_pol, match_pat, run_name in (
+        ("mark_invalid", "drifted", "multich_b016_drift_fail"),
+        ("fail", "016", "multich_b016_missing_fail"),
+    ):
+        plan_2d = _thermal_plan(
+            mode="controlled_sweep",
+            setpoints_k=(300.0,),
+            drift_policy="fail",
+            missing_policy=miss_pol,
+            abort_policy="hold_current",
+        )
+        _s2d, m2d, st2d, mt2d, sb2d, mb2d = _coupled_backends(initial_temp_k=300.0)
+        m2d.loops[1].heater_range = 2
+        after_2d = threading.Event()
+        ent_2d = threading.Event()
+        state_2d = {"armed": False, "cycle_hit": False}
+        orig_mq_2d = mt2d.query
+        orig_exec_2d = sb2d.execute_inner_sweep
+        orig_stb_2d = st2d.read_stb
+
+        def _mq_2d(
+            cmd: str,
+            _orig=orig_mq_2d,
+            _st=state_2d,
+            _ent=ent_2d,
+            _after=after_2d,
+        ) -> str:
+            c = cmd.strip()
+            if _st["armed"] and not _after.is_set():
+                if c == "KRDG? A":
+                    _st["cycle_hit"] = True
+                    return "308.0"
+                if c == "RDGST? A" and _st["cycle_hit"]:
+                    return "0"
+                if c == "RDGST? B" and _st["cycle_hit"]:
+                    return "16"
+                if c == "ALARMST? B" and _st["cycle_hit"]:
+                    _ent.set()
+                    return "0,0"
+            return _orig(cmd)
+
+        def _exec_2d(
+            schema,
+            cancel_token=None,
+            *,
+            on_xe_in_flight=None,
+            _orig=orig_exec_2d,
+            _orig_stb=orig_stb_2d,
+            _st_dev=st2d,
+            _st=state_2d,
+            _ent=ent_2d,
+            _after=after_2d,
+        ):
+            _st["armed"] = True
+            held = {"ran": False}
+
+            def _stb_2d() -> int:
+                if not held["ran"]:
+                    held["ran"] = True
+                    assert _ent.wait(timeout=2.0) is True
+                return _orig_stb()
+
+            _st_dev.read_stb = _stb_2d  # type: ignore[method-assign]
+            try:
+                out = _orig(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+                _after.set()
+                return out
+            finally:
+                _st_dev.read_stb = _orig_stb  # type: ignore[method-assign]
+
+        mt2d.query = _mq_2d  # type: ignore[method-assign]
+        sb2d.execute_inner_sweep = _exec_2d  # type: ignore[method-assign]
+        with pytest.raises(ThermalFaultError, match=match_pat):
+            SweepEngine(sb2d, thermal_backend=mb2d).run(plan_2d, tmp_path / run_name)
+
+    # Case 3: pause_and_restabilize applies to definite drift retained from partial polls.
+    for mode_tag, miss_pol, max_faults, expect_ok, match_pat in (
+        ("retry_once_recovers", "mark_invalid", 1, True, None),
+        ("exhausts_retries", "mark_invalid", 4, False, "drifted"),
+        ("missing_fail_precedence", "fail", 4, False, "comm error"),
+    ):
+        plan_3 = _thermal_plan(
+            mode="controlled_sweep",
+            setpoints_k=(300.0,),
+            drift_policy="pause_and_restabilize",
+            missing_policy=miss_pol,
+            abort_policy="hold_current",
+            tolerance_k=0.5,
+            dwell_s=0.06,
+        )
+        _s3, m3, st3, mt3, sb3, mb3 = _coupled_backends(initial_temp_k=300.0)
+        m3.loops[1].heater_range = 2
+        state_3 = {"in_xe": False, "fault_count": 0, "cycle_armed": False, "xe_fired": False}
+        orig_mq_3 = mt3.query
+        orig_exec_3 = sb3.execute_inner_sweep
+        orig_stb_3 = st3.read_stb
+
+        def _mq_3(
+            cmd: str,
+            _orig=orig_mq_3,
+            _st=state_3,
+            _max=max_faults,
+        ) -> str:
+            c = cmd.strip()
+            if _st["in_xe"] and not _st["xe_fired"] and _st["fault_count"] < _max:
+                if c == "KRDG? A":
+                    _st["cycle_armed"] = True
+                    return "308.0"
+                if c == "RDGST? A" and _st["cycle_armed"]:
+                    return "0"
+                if c == "ALARMST? A" and _st["cycle_armed"]:
+                    return "0,0"
+                if c == "SETP? 1" and _st["cycle_armed"]:
+                    _st["fault_count"] += 1
+                    _st["cycle_armed"] = False
+                    _st["xe_fired"] = True
+                    ev = _st.get("ent")
+                    if ev is not None:
+                        ev.set()
+                    raise TimeoutError("simulated SETP? timeout")
+            return _orig(cmd)
+
+        def _exec_3(
+            schema,
+            cancel_token=None,
+            *,
+            on_xe_in_flight=None,
+            _orig=orig_exec_3,
+            _orig_stb=orig_stb_3,
+            _st_dev=st3,
+            _st=state_3,
+            _max=max_faults,
+        ):
+            ev = threading.Event()
+            _st["ent"] = ev
+            _st["cycle_armed"] = False
+            _st["xe_fired"] = False
+            _st["in_xe"] = True
+            should_wait = _st["fault_count"] < _max
+            held = {"ran": False}
+
+            def _stb_3() -> int:
+                if should_wait and not held["ran"]:
+                    held["ran"] = True
+                    assert ev.wait(timeout=2.0) is True
+                return _orig_stb()
+
+            _st_dev.read_stb = _stb_3  # type: ignore[method-assign]
+            try:
+                return _orig(schema, cancel_token=cancel_token, on_xe_in_flight=on_xe_in_flight)
+            finally:
+                _st["in_xe"] = False
+                _st_dev.read_stb = _orig_stb  # type: ignore[method-assign]
+
+        mt3.query = _mq_3  # type: ignore[method-assign]
+        sb3.execute_inner_sweep = _exec_3  # type: ignore[method-assign]
+        if expect_ok:
+            res_3 = SweepEngine(sb3, thermal_backend=mb3).run(plan_3, tmp_path / mode_tag)
+            assert res_3.final_state == "COMPLETED"
+            assert state_3["fault_count"] == 1
+            assert len(res_3.stabilization_reports) >= 2
+            writes_3 = [cmd for op, cmd in st3.history if op == "WRITE"]
+            assert writes_3.count("XE") >= 2
+            assert "CL" in writes_3
+        else:
+            assert match_pat is not None
+            with pytest.raises(ThermalFaultError, match=match_pat):
+                SweepEngine(sb3, thermal_backend=mb3).run(plan_3, tmp_path / mode_tag)
+            expected_attempts = 4 if mode_tag == "exhausts_retries" else 1
+            assert state_3["fault_count"] == expected_attempts

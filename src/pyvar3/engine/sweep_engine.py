@@ -1871,6 +1871,12 @@ class SweepEngine:
     ) -> None:
         self.backend = backend
         self.thermal_backend = thermal_backend
+        self._latest_thermal_snapshot: ThermalSnapshot | None = None
+
+    @property
+    def latest_thermal_snapshot(self) -> ThermalSnapshot | None:
+        """Return the latest immutable cached Model 335 snapshot (zero VISA I/O)."""
+        return self._latest_thermal_snapshot
 
     def run(
         self,
@@ -1904,6 +1910,7 @@ class SweepEngine:
             raise ValueError(
                 f"allow_mixed_sim_live must be a bool, got {allow_mixed_sim_live!r}"
             )
+        self._latest_thermal_snapshot = None
         with contextlib.ExitStack() as stack:
             stack.enter_context(self.backend._acquire_run_lease())
             active_th = thermal_backend or self.thermal_backend
@@ -2100,6 +2107,7 @@ class SweepEngine:
                     snap: ThermalSnapshot,
                     _cfg: ThermalPlanConfig = th_cfg,
                 ) -> None:
+                    self._latest_thermal_snapshot = snap
                     if snap.heater_status != HeaterStatus.NO_ERROR:
                         fault_msg = (
                             f"Model 335 loop {snap.control_loop} latched heater fault "

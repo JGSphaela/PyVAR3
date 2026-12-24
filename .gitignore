@@ -163,6 +163,7 @@ cython_debug/
 
 # Measurement data & run stores
 *.csv
+!tests/fixtures/*.csv
 *.dat
 data/
 runs/

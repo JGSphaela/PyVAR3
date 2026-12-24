@@ -8,20 +8,28 @@ PyVAR3 v2 separates hardware-free experiment compilation, stateful instrument li
 
 ```
 +-------------------------------------------------------------------+
+|                   Optional GUI Layer (pyvar3[gui])                |
+|   pyvar3.gui (MainWindow, PlanEditorWidget, LivePlotWidget,       |
+|               PlanPreviewDialog, CsvImportDialog, Viewer3DDialog) |
+|   Qt-free view-models: plot_data, event_queue, safety_state       |
++-------------------------------------------------------------------+
 |                     CLI & Automation Layer                         |
-|   pyvar3.cli (validate, run, probe, hil-resistor, capture-golden,  |
-|   recover, safe-shutdown)  &  pyvar3.hil.bringup                   |
+|   pyvar3.cli (validate, run, probe, probe-thermal, benchmark,     |
+|               hil-resistor, capture-golden, recover, safe-shutdown)|
+|   & pyvar3.hil.bringup                                            |
 +-------------------------------------------------------------------+
 |                   Experiment & Engine Layer                        |
-|   experiment.plan (ExperimentPlan / ProtectionPolicy)              |
-|   experiment.compiler (PlanCompiler -> CompiledExperimentPlan)     |
-|   engine.sweep_engine (SweepEngine -> N-D host outer / XE inner)   |
+|   experiment.plan (ExperimentPlan / ProtectionPolicy / Thermal)   |
+|   experiment.profiles (MeasurementProfile v1, explicit migration) |
+|   experiment.compiler (PlanCompiler -> CompiledExperimentPlan)    |
+|   engine.sweep_engine (SweepEngine -> N-D host outer / XE inner)  |
 +-------------------------------------------------------------------+
 |                  Durability & Storage Layer                        |
 |   storage.run_store (RunStore: manifest, status, chunks.jsonl,     |
-|                      data.csv, raw/chunk_*.txt SHA-256 + recover)  |
-|   storage.dataframe (set_* vs meas_*/status_*/valid_*/comp_*)      |
-|   storage.exporters (derivative CSV export)                        |
+|                      data.csv, raw/chunk_*.txt SHA-256 + recover) |
+|   storage.dataframe (set_* vs meas_*/status_*/valid_*/comp_*)     |
+|   storage.exporters (derivative CSV export)                       |
+|   storage.legacy_import (explicit-mapping historical CSV import)  |
 +-------------------------------------------------------------------+
 |                 Instrument & Safety Core                           |
 |   instruments.capabilities (E5281B / E5287A / ASU / B1500 tables)  |
@@ -67,6 +75,6 @@ PyVARError
 
 ## Hardware Qualification Boundary
 
-Live VISA communication on physical E5270B/B1500 hardware requires Phase B verification on the Windows lab PC (`pyvar3 probe`, `pyvar3 hil-resistor --confirm-sacrificial-load`, `pyvar3 capture-golden`, `pyvar3 benchmark --confirm-sacrificial-load`, and matched reference transistor sweeps against EasyEXPERT). Lake Shore Model 335 thermal acquisition (`src/pyvar3/instruments/model335*.py`, `src/pyvar3/thermal/stabilization.py`, `sim://model335`) is verified offline against simulated thermal dynamics and requires live Model 335 hardware validation before unattended cryogenic sweeps. PySide6/`pyqtgraph` GUI integration is scheduled for PR 3 (`#11`).
+Live VISA communication on physical E5270B/B1500 hardware requires Phase B verification on the Windows lab PC (`pyvar3 probe`, `pyvar3 hil-resistor --confirm-sacrificial-load`, `pyvar3 capture-golden`, `pyvar3 benchmark --confirm-sacrificial-load`, and matched reference transistor sweeps against EasyEXPERT). Lake Shore Model 335 thermal acquisition (`src/pyvar3/instruments/model335*.py`, `src/pyvar3/thermal/stabilization.py`, `sim://model335`) is verified offline against simulated thermal dynamics and requires live Model 335 hardware validation before unattended cryogenic sweeps. The optional PySide6/`pyqtgraph` frontend (`pyvar3[gui]`, `pyvar3-gui`) and Plotly 3D viewer (`pyvar3[plot]`) share `PlanCompiler` and `SafetyLatch` with the CLI and are verified offline under `QT_QPA_PLATFORM=offscreen`; the default `pyvar3` wheel remains strictly Qt-free.
 
 See [var2_feasibility.md](var2_feasibility.md) for the EasyEXPERT parity protocol and independent Cartesian `VAR2` analysis.

@@ -1,13 +1,13 @@
 <img src="src/pyvar3/assets/logo.png" width="300" />
 
-# PyVAR3 (v2 P0 Headless Core)
+# PyVAR3 (v2 Headless Core & Optional PySide6 GUI)
 
-Multi-parameter sweep measurement tool for semiconductor device characterization beyond vendor 2-variable (`VAR1`/`VAR2`) hardware limits, now centered on a Qt-free v2 headless core supporting **Agilent/Keysight E5270B** (`E5281B` MPSMU / `E5287A` HRSMU) and **B1500** FLEX analyzers.
+Multi-parameter sweep measurement tool for semiconductor device characterization beyond vendor 2-variable (`VAR1`/`VAR2`) hardware limits, centered on a Qt-free v2 headless core supporting **Agilent/Keysight E5270B** (`E5281B` MPSMU / `E5287A` HRSMU), **B1500** FLEX analyzers, and **Lake Shore Model 335** controllers — plus an optional PySide6 + `pyqtgraph` desktop workbench (`pyvar3[gui]`).
 
 > [!IMPORTANT] Hardware Qualification Status
-> The v2 P0 core in PR `#13` is currently verified **offline** against the `E5260-90010` (Ed. 4)-grounded FLEX simulator (`sim://e5270b`, `sim://b1500`, `sim://e5270b-resistor`). Physical E5270B lab PC qualification (`probe`, sacrificial resistor `hil-resistor`, golden captures, and reference MOSFET checks) is the next hardware bring-up gate on Windows.
+> The v2 core (PR `#13`–`#14`) and optional GUI (PR 3) are currently verified **offline** against the `E5260-90010` (Ed. 4)-grounded FLEX simulator (`sim://e5270b`, `sim://b1500`, `sim://e5270b-resistor`) and `sim://model335`. Physical E5270B and Lake Shore Model 335 lab PC qualification (`probe`, `probe-thermal`, sacrificial resistor `hil-resistor`, golden captures, and reference MOSFET checks) remains the live hardware bring-up gate on Windows.
 
-## Features (PR 1–2 — Headless Core, Speed Presets & Model 335 Thermal Control)
+## Features (PR 1–3 — Headless Core, Speed, Thermal Control & Desktop GUI)
 
 - **E5270B & B1500 FLEX Backends** (`CM 0` auto-cal suppression, comma-separated `FL`, standalone `FMT 21,1` / `11,1` / `1` / `5` / `15` / `25`, strict `StatusFlag` bitmask parsing & `199.999E+99` sentinel quarantine)
 - **EasyEXPERT Speed Presets & `VAR2` Feasibility (`#2`, `#8`)** — `fast` / `balanced` / `precision` presets (`WAT` settling always preserved), independent `hsadc_*` / `hradc_*` mixed-ADC overrides, unchanged-bias `DV` elision, per-stage `SweepTimingSummary`, `docs/var2_feasibility.md`, and `pyvar3 benchmark` harness
@@ -16,6 +16,7 @@ Multi-parameter sweep measurement tool for semiconductor device characterization
 - **Exclusive Session, Active Interrupt & Persistent `SafetyLatch`** — standalone `XE` + out-of-band `read_stb()` polling, `AB` → VISA Device Clear escalation, `IN` → bare `CL` → strict full-slot `LOP?`/`WZ?`/`ERR?` verification, and per-resource `UNKNOWN_OUTPUT_STATE` disk persistence
 - **Durable Streaming `RunStore`** — chunked JSONL checkpoints, raw SHA-256 checksums, NTFS-safe atomic writes, explicit separation of commanded `set_*_V` vs. measured `meas_*`, thermal provenance columns, and torn CSV / raw-chunk recovery
 - **3-Layer Offline Simulator & HIL Bring-Up CLI** — `probe`, `probe-thermal`, `validate`, `run`, `benchmark`, `hil-resistor`, `capture-golden`, `recover`, and `safe-shutdown`
+- **Optional PySide6 + `pyqtgraph` GUI & Versioned Profiles (`#11`)** — `pyvar3-gui` (`pip install -e ".[gui]"`), shared `PlanCompiler`, `MeasurementProfile` v1 with strict validation/explicit migration/atomic save (no reusable output path persisted), bounded non-blocking live plotting with explicit `|I|` log mode, persistent Safety Rail + Emergency Stop, explicit-mapping legacy CSV importer, and optional Plotly 3D viewer (`pyvar3[plot]`)
 
 ## Installation
 
@@ -25,6 +26,10 @@ cd PyVAR3
 python -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
+
+# Optional PySide6 + pyqtgraph desktop workbench (and optional Plotly 3D viewer)
+pip install -e ".[dev,gui,plot]"
+pyvar3-gui
 ```
 
 Live GPIB/VISA hardware runs on the Windows lab PC require Keysight IO Libraries Suite (or NI-VISA on macOS/Linux). Offline simulator and tests run without Qt or VISA drivers.
@@ -140,8 +145,8 @@ pytest tests/ -m "not gui and not hardware" -v --cov=pyvar3 --cov-report=term-mi
 ## Roadmap
 
 - **PR 1 (Merged on `main` — `#4`, `#5`, `#6`, `#7`, `#10`, `#12` offline scope):** Headless P0 core, safety lifecycle, E5270B support, simulator & HIL kit
-- **PR 2 (Current — `#2`, `#8`, `#9` offline scope):** EasyEXPERT speed presets, mixed-ADC overrides, `VAR2` feasibility report (`docs/var2_feasibility.md`), `pyvar3 benchmark`, Lake Shore Model 335 thermal control & simulator
-- **PR 3 (Milestones 5–6 — `#11` + docs):** PySide6 + `pyqtgraph` live GUI, v2 profiles, Windows lab bring-up runbook
+- **PR 2 (Merged on `main` — `#2`, `#8`, `#9` offline scope):** EasyEXPERT speed presets, mixed-ADC overrides, `VAR2` feasibility report (`docs/var2_feasibility.md`), `pyvar3 benchmark`, Lake Shore Model 335 thermal control & simulator
+- **PR 3 (Current — `#11`, `#3` Phases 3–4 offline scope):** Optional PySide6 + `pyqtgraph` desktop GUI (`pyvar3-gui`), versioned `MeasurementProfile` v1, explicit legacy CSV importer, optional Plotly 3D viewer, and offscreen Qt CI job
 
 ## License
 

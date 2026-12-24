@@ -29,6 +29,7 @@ dev = [
 
 [project.scripts]
 pyvar3 = "pyvar3.cli:main"
+pyvar3-gui = "pyvar3.gui:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]
@@ -39,7 +40,7 @@ where = ["src"]
 include = ["pyvar3*"]
 
 [tool.setuptools.package-data]
-"pyvar3" = ["assets/*"]
+"pyvar3" = ["assets/*", "assets/icons/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

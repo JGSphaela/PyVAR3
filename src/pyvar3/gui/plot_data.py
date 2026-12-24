@@ -165,7 +165,7 @@ def _status_tuple(df: pd.DataFrame, col: str) -> tuple[str, ...]:
 
 
 def _split_forward_reverse(x: np.ndarray) -> list[tuple[BranchKind, np.ndarray]]:
-    """Split a sweep index array into forward/reverse branches if direction reverses."""
+    """Split a sweep index array into non-overlapping forward/reverse branches."""
     n = len(x)
     if n < 3:
         return [("single", np.arange(n, dtype=int))]
@@ -181,13 +181,65 @@ def _split_forward_reverse(x: np.ndarray) -> list[tuple[BranchKind, np.ndarray]]
         if first_dir == 0:
             first_dir = cur_dir
         elif cur_dir != first_dir:
-            split_idx = i - 1
+            # Find the start of any repeated turnaround plateau (e.g. [0,.5,1,1,.5,0]).
+            plateau_start = i - 1
+            while plateau_start > 0:
+                prev_v = float(x[plateau_start - 1])
+                turn_v = float(x[i - 1])
+                if (
+                    math.isfinite(prev_v)
+                    and math.isfinite(turn_v)
+                    and abs(prev_v - turn_v) <= 1e-12
+                ):
+                    plateau_start -= 1
+                else:
+                    break
+            if plateau_start < i - 1:
+                # Split cleanly between the repeated peak vertices: 0..p vs p+1..n-1.
+                split_idx = plateau_start
+            else:
+                split_idx = i - 1
             break
-    if split_idx is None or split_idx <= 0 or split_idx >= n - 1:
+    if split_idx is None or split_idx < 0 or split_idx >= n - 1:
         return [("single", np.arange(n, dtype=int))]
     fwd = np.arange(0, split_idx + 1, dtype=int)
-    rev = np.arange(split_idx, n, dtype=int)
+    rev = np.arange(split_idx + 1, n, dtype=int)
     return [("forward", fwd), ("reverse", rev)]
+
+
+def _branch_slices(grp: pd.DataFrame, x_col: str) -> list[tuple[BranchKind, np.ndarray]]:
+    """Resolve acquisition branch identity independent of display X axis."""
+    if "sweep_branch" in grp.columns:
+        raw_vals = [str(v).strip().lower() for v in grp["sweep_branch"].tolist()]
+        allowed = {"single", "forward", "reverse"}
+        if raw_vals and all(v in allowed for v in raw_vals):
+            out: list[tuple[BranchKind, np.ndarray]] = []
+            seen: list[BranchKind] = []
+            for v in raw_vals:
+                bk: BranchKind = v  # type: ignore[assignment]
+                if bk not in seen:
+                    seen.append(bk)
+            for bk in seen:
+                idxs = np.array([i for i, v in enumerate(raw_vals) if v == bk], dtype=int)
+                out.append((bk, idxs))
+            return out
+
+    # Prefer the acquisition swept voltage axis over display axes like point_index or T.
+    candidates: list[str] = []
+    if x_col.startswith("set_") and x_col.endswith("_V") and x_col in grp.columns:
+        candidates.append(x_col)
+    for col in grp.columns:
+        if col.startswith("set_") and col.endswith("_V") and col not in candidates:
+            candidates.append(col)
+    for col in candidates:
+        arr = pd.to_numeric(grp[col], errors="coerce").to_numpy(dtype=float)
+        splits = _split_forward_reverse(arr)
+        if len(splits) > 1:
+            return splits
+    if x_col in grp.columns and x_col != "point_index":
+        arr = pd.to_numeric(grp[x_col], errors="coerce").to_numpy(dtype=float)
+        return _split_forward_reverse(arr)
+    return [("single", np.arange(len(grp), dtype=int))]
 
 
 def _summarize_sign(vals: np.ndarray, usable_mask: np.ndarray) -> SignSummary:
@@ -323,13 +375,21 @@ def build_plot_series(
 
         x_all = pd.to_numeric(grp[x_col], errors="coerce").to_numpy(dtype=float)
         y_all = pd.to_numeric(grp[y_col], errors="coerce").to_numpy(dtype=float)
-        valid_all = _bool_series(grp, valid_col, default=False)
+        ch_valid_all = _bool_series(grp, valid_col, default=False)
+        pt_valid_all = (
+            _bool_series(grp, "is_point_valid", default=True)
+            if "is_point_valid" in grp.columns
+            else np.ones(len(grp), dtype=bool)
+        )
         comp_all = _bool_series(grp, comp_col, default=False)
         status_all = _status_tuple(grp, status_col)
-        legacy_unknown = all(s == "UNKNOWN" for s in status_all) and not bool(np.any(valid_all))
+        legacy_unknown = all(s == "UNKNOWN" for s in status_all) and not bool(
+            np.any(ch_valid_all)
+        )
+        valid_all = ch_valid_all if legacy_unknown else (ch_valid_all & pt_valid_all)
 
         branches = (
-            _split_forward_reverse(x_all)
+            _branch_slices(grp, x_col)
             if separate_branches
             else [("single", np.arange(len(x_all), dtype=int))]
         )
@@ -455,9 +515,8 @@ def build_3d_dataset(
         if s.branch == "single" or len(vals) == len(s.x):
             y_arrays.append(vals[: len(s.x)])
         else:
-            # Align branch slice lengths by matching forward/reverse split on x_col.
-            x_all = pd.to_numeric(grp[x_col], errors="coerce").to_numpy(dtype=float)
-            matched = dict(_split_forward_reverse(x_all)).get(s.branch)
+            # Align branch slice lengths using the same acquisition branch splitter.
+            matched = dict(_branch_slices(grp, x_col)).get(s.branch)
             y_arrays.append(vals[matched] if matched is not None else vals[: len(s.x)])
     return Slice3DDataset(
         x_col=x_col,

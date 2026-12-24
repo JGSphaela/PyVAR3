@@ -78,6 +78,8 @@ class LivePlotWidget(QWidget):
         self._df = pd.DataFrame()
         self._include_legacy_unknown = False
         self._y_mode: YDisplayMode = "linear"
+        self._pending_x_axis: str | None = None
+        self._pending_y_axis: str | None = None
         self._series: tuple[PlotSeries, ...] = ()
         self._crosshair_v: pg.InfiniteLine | None = None
         self._crosshair_h: pg.InfiniteLine | None = None
@@ -205,6 +207,24 @@ class LivePlotWidget(QWidget):
         self._refresh_plot()
         self.preferences_changed.emit()
 
+    def set_axis_preferences(self, x_axis: str | None, y_axis: str | None) -> None:
+        """Retain saved profile X/Y axes and apply immediately when those columns exist."""
+        self._pending_x_axis = x_axis
+        self._pending_y_axis = y_axis
+        changed = False
+        if x_axis and self.x_combo.findText(x_axis) >= 0:
+            self.x_combo.blockSignals(True)
+            self.x_combo.setCurrentText(x_axis)
+            self.x_combo.blockSignals(False)
+            changed = True
+        if y_axis and self.y_combo.findText(y_axis) >= 0:
+            self.y_combo.blockSignals(True)
+            self.y_combo.setCurrentText(y_axis)
+            self.y_combo.blockSignals(False)
+            changed = True
+        if changed:
+            self._refresh_plot()
+
     def _update_mode_buttons(self) -> None:
         self.linear_btn.setObjectName("segActive" if self._y_mode == "linear" else "")
         self.log_btn.setObjectName("segActive" if self._y_mode == "abs_log" else "")
@@ -252,8 +272,8 @@ class LivePlotWidget(QWidget):
         self._include_legacy_unknown = include_legacy_unknown
         cols = discover_semantic_columns(df)
 
-        cur_x = preferred_x or self.x_combo.currentText()
-        cur_y = preferred_y or self.y_combo.currentText()
+        cur_x = preferred_x or self._pending_x_axis or self.x_combo.currentText()
+        cur_y = preferred_y or self._pending_y_axis or self.y_combo.currentText()
         self.x_combo.blockSignals(True)
         self.y_combo.blockSignals(True)
         self.x_combo.clear()
@@ -279,7 +299,12 @@ class LivePlotWidget(QWidget):
         if chunk_df.empty:
             return
         if self._df.empty:
-            self.set_dataframe(chunk_df, include_legacy_unknown=False)
+            self.set_dataframe(
+                chunk_df,
+                include_legacy_unknown=False,
+                preferred_x=self._pending_x_axis,
+                preferred_y=self._pending_y_axis,
+            )
             return
         self._df = pd.concat([self._df, chunk_df], ignore_index=True, sort=False)
         self._sync_temp_filter_options()
@@ -290,16 +315,16 @@ class LivePlotWidget(QWidget):
         temps: list[float] = []
         if "set_temperature_K" in self._df.columns:
             ser = pd.to_numeric(self._df["set_temperature_K"], errors="coerce").dropna()
-            temps = sorted({round(float(v), 6) for v in ser.tolist()})
+            temps = sorted({float(v) for v in ser.tolist() if math.isfinite(float(v))})
         self.temp_combo.blockSignals(True)
         self.temp_combo.clear()
         self.temp_combo.addItem("All T", None)
         for t in temps:
-            self.temp_combo.addItem(f"{t:g} K", t)
+            self.temp_combo.addItem(f"{t:.6g} K", t)
         if cur_val is not None:
             for i in range(self.temp_combo.count()):
                 d = self.temp_combo.itemData(i)
-                if d is not None and abs(float(d) - float(cur_val)) <= 1e-6:
+                if d is not None and abs(float(d) - float(cur_val)) <= 1e-9:
                     self.temp_combo.setCurrentIndex(i)
                     break
         self.temp_combo.blockSignals(False)
@@ -389,30 +414,26 @@ class LivePlotWidget(QWidget):
 
             if show_inv:
                 inv_m = (~s.valid_mask) & np.isfinite(s.x) & np.isfinite(s.y_signed)
-                if np.any(inv_m):
-                    iy = (
-                        np.log10(np.abs(s.y_signed[inv_m]))
-                        if self._y_mode == "abs_log" and np.all(s.y_signed[inv_m] != 0)
-                        else None
+                if self._y_mode == "abs_log":
+                    nz_inv_m = inv_m & (s.y_signed != 0.0)
+                    if np.any(nz_inv_m):
+                        self.plot_widget.plot(
+                            s.x[nz_inv_m],
+                            np.log10(np.abs(s.y_signed[nz_inv_m])),
+                            pen=None,
+                            symbol="x",
+                            symbolSize=7,
+                            symbolPen=pg.mkPen(STATUS_DANGER, width=1.5),
+                        )
+                elif np.any(inv_m):
+                    self.plot_widget.plot(
+                        s.x[inv_m],
+                        s.y_signed[inv_m],
+                        pen=None,
+                        symbol="x",
+                        symbolSize=7,
+                        symbolPen=pg.mkPen(STATUS_DANGER, width=1.5),
                     )
-                    if iy is not None:
-                        self.plot_widget.plot(
-                            s.x[inv_m],
-                            iy,
-                            pen=None,
-                            symbol="x",
-                            symbolSize=7,
-                            symbolPen=pg.mkPen(STATUS_DANGER, width=1.5),
-                        )
-                    elif self._y_mode == "linear":
-                        self.plot_widget.plot(
-                            s.x[inv_m],
-                            s.y_signed[inv_m],
-                            pen=None,
-                            symbol="x",
-                            symbolSize=7,
-                            symbolPen=pg.mkPen(STATUS_DANGER, width=1.5),
-                        )
 
             tot_zero += s.omitted_zero_count
             tot_inv += s.omitted_invalid_count

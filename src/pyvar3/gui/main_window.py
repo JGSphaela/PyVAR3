@@ -56,6 +56,7 @@ from pyvar3.gui.worker import (
     launch_probe_worker,
     launch_safe_shutdown_worker,
     launch_thermal_probe_worker,
+    launch_thermal_recovery_worker,
     resolve_family,
 )
 from pyvar3.instruments.capabilities import (
@@ -65,17 +66,40 @@ from pyvar3.instruments.capabilities import (
     default_lab_e5270b_inventory,
 )
 from pyvar3.instruments.model335 import ThermalSnapshot
+from pyvar3.instruments.model335_commands import HeaterStatus
+from pyvar3.instruments.resource_id import canonicalize_resource_name
 from pyvar3.instruments.safety import SafetyLatch, ShutdownReport
 from pyvar3.storage.run_store import RunStore
 
 
-class _RecoveryDialog(QDialog):
-    """Explicit recovery dialog supporting verified shutdown or offline note clear."""
+def _format_setpoint_unit(units: str | None) -> str:
+    if units is None or not str(units).strip():
+        return "?"
+    norm = str(units).strip().upper()
+    if norm in ("KELVIN", "K"):
+        return "K"
+    if norm in ("CELSIUS", "C"):
+        return "°C"
+    if norm in ("SENSOR", "S"):
+        return "sensor"
+    return str(units).strip()
 
-    def __init__(self, resource: str, parent: QWidget | None = None) -> None:
+
+class _RecoveryDialog(QDialog):
+    """Explicit recovery dialog keeping SMU and Model 335 thermal recovery separate."""
+
+    def __init__(
+        self,
+        *,
+        smu_resource: str,
+        smu_fault_active: bool,
+        thermal_resource: str | None,
+        thermal_fault_active: bool,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Safe shutdown recovery")
-        self.resize(480, 210)
+        self.setWindowTitle("Safety recovery")
+        self.resize(520, 260)
         self.action: str | None = None
         self.offline_note: str = ""
 
@@ -83,13 +107,20 @@ class _RecoveryDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        lbl = QLabel(f"Resource: {resource}")
-        lbl.setObjectName("monoValue")
-        layout.addWidget(lbl)
+        if smu_fault_active:
+            lbl = QLabel(f"SMU fault resource: {smu_resource}")
+            lbl.setObjectName("monoValue")
+            layout.addWidget(lbl)
+        if thermal_fault_active:
+            th_lbl = QLabel(
+                f"Thermal fault resource: {thermal_resource or 'unbound Model 335'}"
+            )
+            th_lbl.setObjectName("monoValue")
+            layout.addWidget(th_lbl)
 
         self.note_edit = QLineEdit()
         self.note_edit.setPlaceholderText(
-            "Optional offline verification note (only if physically powered OFF)"
+            "Operator note (required for offline acknowledgement)"
         )
         layout.addWidget(self.note_edit)
 
@@ -97,26 +128,36 @@ class _RecoveryDialog(QDialog):
         row.addStretch()
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
-        offline_btn = QPushButton("Acknowledge offline safe")
-        offline_btn.clicked.connect(self._on_offline)
-        verify_btn = QPushButton("Run verified safe shutdown")
-        verify_btn.setObjectName("primary")
-        verify_btn.clicked.connect(self._on_verify)
         row.addWidget(cancel_btn)
-        row.addWidget(offline_btn)
-        row.addWidget(verify_btn)
+
+        if smu_fault_active:
+            smu_off_btn = QPushButton("Ack SMU offline")
+            smu_off_btn.clicked.connect(lambda: self._pick("smu_offline", require_note=True))
+            smu_ver_btn = QPushButton("Verify SMU shutdown")
+            smu_ver_btn.setObjectName("primary")
+            smu_ver_btn.clicked.connect(lambda: self._pick("smu_verify", require_note=False))
+            row.addWidget(smu_off_btn)
+            row.addWidget(smu_ver_btn)
+
+        if thermal_fault_active:
+            th_off_btn = QPushButton("Ack thermal fault")
+            th_off_btn.clicked.connect(lambda: self._pick("thermal_offline", require_note=True))
+            row.addWidget(th_off_btn)
+            if thermal_resource:
+                th_ver_btn = QPushButton("Verify Model 335")
+                th_ver_btn.setObjectName("primary" if not smu_fault_active else "")
+                th_ver_btn.clicked.connect(
+                    lambda: self._pick("thermal_verify", require_note=False)
+                )
+                row.addWidget(th_ver_btn)
         layout.addLayout(row)
 
-    def _on_verify(self) -> None:
-        self.action = "verify"
-        self.accept()
-
-    def _on_offline(self) -> None:
+    def _pick(self, action: str, *, require_note: bool) -> None:
         note = self.note_edit.text().strip()
-        if not note:
+        if require_note and not note:
             self.note_edit.setFocus()
             return
-        self.action = "offline"
+        self.action = action
         self.offline_note = note
         self.accept()
 
@@ -135,11 +176,25 @@ class MainWindow(QMainWindow):
         self._worker: SweepWorker | None = None
         self._last_compiled: CompiledExperimentPlan | None = None
         self._last_compile_error: str | None = None
-        self._discovered_inventory: MainframeInventory | None = None
-        self._discovered_resource: str | None = None
+        self._discovered_inventories: dict[str, MainframeInventory] = {}
         self._loaded_profile_meta: tuple[str, str, tuple[str, ...]] = ("", "", ())
         self._preview_dialog: PlanPreviewDialog | None = None
         self._last_run_dir: Path | None = None
+        self._active_run_resource: str | None = None
+        self._active_run_family: InstrumentFamily | None = None
+        self._active_run_thermal_resource: str | None = None
+        self._active_run_thermal_channels: tuple[str, ...] = ("A", "B")
+        self._active_run_thermal_loop: int = 1
+        self._bound_fault_resource: str | None = None
+        self._bound_fault_family: InstrumentFamily | None = None
+        self._bound_fault_thermal_resource: str | None = None
+        self._bound_fault_thermal_channels: tuple[str, ...] = ("A", "B")
+        self._bound_fault_thermal_loop: int = 1
+        self._recovery_in_flight = False
+        self._close_pending = False
+        self._allow_close = False
+        self._thermal_has_reading = False
+        self._run_guarded_buttons: tuple[QPushButton, ...] = ()
 
         self._build_ui()
         self._bind_shortcuts()
@@ -288,6 +343,16 @@ class MainWindow(QMainWindow):
         self.start_btn.setIcon(make_icon("play", color="#0d1518"))
         self.start_btn.clicked.connect(self._on_start_run)
 
+        self._run_guarded_buttons = (
+            open_prof_btn,
+            save_prof_btn,
+            load_plan_btn,
+            import_csv_btn,
+            open_run_btn,
+            view3d_btn,
+            self.probe_btn,
+            self.probe_th_btn,
+        )
         tb.addWidget(self.probe_btn)
         tb.addWidget(self.probe_th_btn)
         tb.addWidget(self.preview_btn)
@@ -425,13 +490,14 @@ class MainWindow(QMainWindow):
     def _append_log(self, msg: str) -> None:
         self.log_view.appendPlainText(msg)
 
+    def _is_run_active(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
     def _effective_inventory(self, plan: ExperimentPlan, resource: str) -> MainframeInventory:
-        if (
-            self._discovered_inventory is not None
-            and self._discovered_resource == resource
-            and self._discovered_inventory.family == resolve_family(plan, resource)
-        ):
-            return self._discovered_inventory
+        canon = canonicalize_resource_name(resource)
+        cached = self._discovered_inventories.get(canon)
+        if cached is not None and cached.family == resolve_family(plan, resource):
+            return cached
         fam = resolve_family(plan, resource)
         if fam == InstrumentFamily.B1500:
             return default_b1500_inventory(verified_via_discovery=False)
@@ -442,13 +508,37 @@ class MainWindow(QMainWindow):
 
     def _sync_latch_and_validate(self) -> None:
         res = self.plan_editor.resource() or "sim://e5270b"
-        self._safety.set_resource(res)
-        if self._worker is None or not self._worker.is_alive():
+        running = self._is_run_active()
+        snap_before = self._safety.snapshot()
+        if running and self._active_run_resource is not None:
+            self._safety.set_resource(self._active_run_resource)
+        elif self._bound_fault_resource is not None and snap_before.smu_fault_active:
+            self._safety.set_resource(self._bound_fault_resource)
+            try:
+                self._safety.sync_from_latch(SafetyLatch(self._bound_fault_resource))
+            except Exception as exc:
+                self._safety.mark_unconfirmed_fault(f"Latch read failed: {exc}")
+        elif not running and not snap_before.smu_fault_active:
+            self._safety.set_resource(res)
             try:
                 latch = SafetyLatch(res)
                 self._safety.sync_from_latch(latch)
+                if self._safety.snapshot().smu_fault_active:
+                    self._bound_fault_resource = res
+                    try:
+                        self._bound_fault_family = resolve_family(
+                            self.plan_editor.build_plan(), res
+                        )
+                    except Exception:
+                        self._bound_fault_family = InstrumentFamily.E5270B
             except Exception as exc:
                 self._safety.mark_unconfirmed_fault(f"Latch read failed: {exc}")
+                self._bound_fault_resource = res
+                self._bound_fault_family = InstrumentFamily.E5270B
+
+        if not self._safety.snapshot().smu_fault_active and not running:
+            self._bound_fault_resource = None
+            self._bound_fault_family = None
 
         try:
             plan = self.plan_editor.build_plan()
@@ -495,10 +585,13 @@ class MainWindow(QMainWindow):
             w.style().unpolish(w)
             w.style().polish(w)
 
-        self.start_btn.setEnabled(snap.can_start)
+        self.start_btn.setEnabled(snap.can_start and not self._recovery_in_flight)
         self.stop_curve_btn.setEnabled(snap.can_stop_graceful)
         self.estop_btn.setEnabled(snap.can_estop)
-        self.recover_btn.setVisible(snap.can_recover)
+        self.recover_btn.setVisible(snap.can_recover and not self._recovery_in_flight)
+        disable_actions = self._is_run_active() or snap.level in ("energized", "stopping")
+        for btn in self._run_guarded_buttons:
+            btn.setEnabled(not disable_actions)
 
         if snap.save_error_banner:
             self.save_error_lbl.setText(snap.save_error_banner)
@@ -568,6 +661,7 @@ class MainWindow(QMainWindow):
         self._loaded_profile_meta = (profile.name, profile.description, profile.tags)
         self.plan_editor.load_plan(profile.plan)
         prefs = profile.ui_preferences
+        self.plot_widget.set_axis_preferences(prefs.x_axis, prefs.y_axis)
         self.plot_widget.set_y_mode(prefs.y_mode)
         self.plot_widget.comp_cb.setChecked(prefs.show_compliance_markers)
         self.plot_widget.inv_cb.setChecked(prefs.show_invalid_markers)
@@ -575,21 +669,48 @@ class MainWindow(QMainWindow):
         self._append_log(f"Loaded profile {profile.name}")
 
     def load_run_directory(self, run_dir: Path) -> None:
+        if self._is_run_active():
+            self.report_save_error("Cannot open an archived run while a sweep is active.")
+            return
         try:
             report = RunStore.recover(run_dir)
             self._last_run_dir = run_dir
             self.plot_widget.set_dataframe(report.dataframe, include_legacy_unknown=False)
-            self.progress_label.setText(f"Loaded {run_dir.name}")
-            self._append_log(f"Loaded run {run_dir} ({len(report.dataframe)} rows)")
+            status = report.status if isinstance(report.status, dict) else {}
+            state_str = str(status.get("state", "UNKNOWN"))
+            expected = status.get("expected_chunks")
+            completed = len(report.committed_chunks)
+            issues: list[str] = list(report.integrity_errors)
+            if not report.status_valid:
+                issues.append("status.json invalid or missing")
+            if not report.manifest_valid:
+                issues.append("manifest.json invalid or missing")
+            if expected is not None and completed != expected:
+                issues.append(f"incomplete chunks ({completed}/{expected})")
+            if state_str != "COMPLETED" and not issues:
+                issues.append(f"run state is {state_str}")
+            if issues:
+                msg = f"Degraded/partial run {run_dir.name}: " + "; ".join(issues)
+                self.progress_label.setText(f"Degraded · {run_dir.name}")
+                self.report_save_error(msg)
+            else:
+                self.progress_label.setText(f"Loaded {run_dir.name}")
+                self._append_log(f"Loaded run {run_dir} ({len(report.dataframe)} rows)")
         except Exception as exc:
             self.report_save_error(f"Failed to open run {run_dir}: {exc}")
 
     def _on_open_profile(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("Profile picker disabled while a sweep is active.")
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Open profile", "", "JSON (*.json)")
         if path:
             self.load_profile_file(Path(path))
 
     def _on_save_profile(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("Profile save disabled while a sweep is active.")
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save profile", "", "JSON (*.json)"
         )
@@ -618,6 +739,9 @@ class MainWindow(QMainWindow):
             self.report_save_error(f"Profile save failed: {exc}")
 
     def _on_open_plan(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("Plan picker disabled while a sweep is active.")
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Load ExperimentPlan JSON", "", "JSON (*.json)"
         )
@@ -625,6 +749,9 @@ class MainWindow(QMainWindow):
             self.load_plan_file(Path(path))
 
     def _on_import_csv(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("CSV import disabled while a sweep is active.")
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Import historical CSV", "", "CSV (*.csv);;All files (*)"
         )
@@ -633,6 +760,11 @@ class MainWindow(QMainWindow):
         try:
             dlg = CsvImportDialog(path, self)
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.import_result is not None:
+                if self._is_run_active():
+                    self.report_save_error(
+                        "Ignored CSV import because a sweep started before import completed."
+                    )
+                    return
                 res = dlg.import_result
                 self.plot_widget.set_dataframe(res.dataframe, include_legacy_unknown=True)
                 self.progress_label.setText(f"Legacy CSV · {len(res.dataframe)} rows")
@@ -642,11 +774,17 @@ class MainWindow(QMainWindow):
             self.report_save_error(f"CSV import failed: {exc}")
 
     def _on_open_run(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("Open run disabled while a sweep is active.")
+            return
         d = QFileDialog.getExistingDirectory(self, "Open RunStore directory", "")
         if d:
             self.load_run_directory(Path(d))
 
     def _on_open_3d(self) -> None:
+        if self._is_run_active():
+            self.report_save_error("3D viewer disabled while a sweep is active.")
+            return
         dlg = Viewer3DDialog(
             self.plot_widget.current_dataframe,
             include_legacy_unknown=self.plot_widget.include_legacy_unknown,
@@ -710,8 +848,18 @@ class MainWindow(QMainWindow):
 
         self._event_queue.reset_run_counters()
         self.plot_widget.clear_data()
-        if not spec.thermal_resource:
-            self._reset_thermal_strip()
+        # Always clear previous run thermal readings until the new run actually polls.
+        self._reset_thermal_strip()
+        self._active_run_resource = spec.resource
+        self._active_run_family = resolve_family(spec.plan, spec.resource)
+        self._active_run_thermal_resource = spec.thermal_resource
+        if spec.plan.thermal is not None:
+            self._active_run_thermal_channels = tuple(spec.plan.thermal.monitor_channels)
+            self._active_run_thermal_loop = int(spec.plan.thermal.control_loop)
+        else:
+            self._active_run_thermal_channels = ("A", "B")
+            self._active_run_thermal_loop = 1
+        self._safety.set_resource(spec.resource)
         self.progress_bar.setValue(0)
         self.progress_label.setText(f"0 / {self._last_compiled.total_curves}")
         self._safety.mark_run_started()
@@ -735,25 +883,51 @@ class MainWindow(QMainWindow):
             self._render_safety_rail()
 
     def _on_recover_clicked(self) -> None:
-        res = self.plan_editor.resource()
-        dlg = _RecoveryDialog(res, self)
+        snap = self._safety.snapshot()
+        smu_res = self._bound_fault_resource or snap.resource
+        smu_fam = self._bound_fault_family or InstrumentFamily.E5270B
+        th_res = self._bound_fault_thermal_resource
+        dlg = _RecoveryDialog(
+            smu_resource=smu_res,
+            smu_fault_active=snap.smu_fault_active,
+            thermal_resource=th_res,
+            thermal_fault_active=snap.thermal_fault_active,
+            parent=self,
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.action is None:
             return
-        fam = (
-            resolve_family(self._last_compiled.plan, res)
-            if self._last_compiled is not None
-            else InstrumentFamily.E5270B
-        )
-        if dlg.action == "offline":
-            self._append_log(f"Acknowledging offline safe state for {res}…")
+        self._recovery_in_flight = True
+        self._render_safety_rail()
+        if dlg.action == "smu_offline":
+            self._append_log(f"Acknowledging SMU offline safe state for {smu_res}…")
             launch_safe_shutdown_worker(
-                res, fam, self._event_queue, acknowledge_offline_note=dlg.offline_note
+                smu_res, smu_fam, self._event_queue, acknowledge_offline_note=dlg.offline_note
             )
-        else:
-            self._append_log(f"Running verified safe shutdown on {res}…")
-            launch_safe_shutdown_worker(res, fam, self._event_queue)
+        elif dlg.action == "smu_verify":
+            self._append_log(f"Running verified SMU safe shutdown on {smu_res}…")
+            launch_safe_shutdown_worker(smu_res, smu_fam, self._event_queue)
+        elif dlg.action == "thermal_offline":
+            self._append_log(f"Acknowledging thermal fault offline for {th_res or 'Model 335'}…")
+            launch_thermal_recovery_worker(
+                th_res or "",
+                self.plan_editor.allow_unvalidated_serial(),
+                self._bound_fault_thermal_channels,
+                self._bound_fault_thermal_loop,
+                self._event_queue,
+                acknowledge_offline_note=dlg.offline_note,
+            )
+        elif dlg.action == "thermal_verify" and th_res:
+            self._append_log(f"Verifying Model 335 thermal recovery on {th_res}…")
+            launch_thermal_recovery_worker(
+                th_res,
+                self.plan_editor.allow_unvalidated_serial(),
+                self._bound_fault_thermal_channels,
+                self._bound_fault_thermal_loop,
+                self._event_queue,
+            )
 
     def _reset_thermal_strip(self) -> None:
+        self._thermal_has_reading = False
         self.th_ch_a.setText("—")
         self.th_ch_b.setText("—")
         self.th_sp.setText("—")
@@ -761,9 +935,15 @@ class MainWindow(QMainWindow):
         self.th_state.setText("Unprimed")
         self.th_state.setStyleSheet("")
 
+    def _mark_thermal_strip_stale(self) -> None:
+        if self._thermal_has_reading:
+            self.th_state.setText("Stale")
+            self.th_state.setStyleSheet(f"color: {STATUS_WARN};")
+
     def _update_thermal_strip(self, snap: ThermalSnapshot | None) -> None:
         if snap is None:
             return
+        self._thermal_has_reading = True
         ra = snap.readings.get("A")
         rb = snap.readings.get("B")
         self.th_ch_a.setText(
@@ -772,24 +952,44 @@ class MainWindow(QMainWindow):
         self.th_ch_b.setText(
             f"{rb.temperature_k:.3f} K" if rb and math.isfinite(rb.temperature_k) else "—"
         )
-        self.th_sp.setText(
-            f"{snap.setpoint_value:.2f} K" if snap.setpoint_value is not None else "—"
-        )
+        if snap.setpoint_value is not None and math.isfinite(snap.setpoint_value):
+            unit_lbl = _format_setpoint_unit(snap.setpoint_units)
+            self.th_sp.setText(f"{snap.setpoint_value:.2f} {unit_lbl}")
+        else:
+            self.th_sp.setText("—")
         self.th_htr.setText(
             f"{snap.heater_output_pct:.1f} %" if snap.heater_output_pct is not None else "—"
         )
+
+        has_alarm = any(r.alarm_active for r in snap.readings.values()) or any(
+            hi or lo for hi, lo in snap.observed_alarms.values()
+        )
+        has_invalid = any(
+            (not r.is_valid)
+            or (r.raw_status_code != 0)
+            or (not math.isfinite(r.temperature_k))
+            or (r.temperature_k <= 0.0)
+            for r in snap.readings.values()
+        )
         if not snap.comm_ok:
             self.th_state.setText("Comm fault")
+            self.th_state.setStyleSheet(f"color: {STATUS_DANGER};")
+        elif snap.heater_status != HeaterStatus.NO_ERROR:
+            self.th_state.setText(snap.heater_status.name)
+            self.th_state.setStyleSheet(f"color: {STATUS_DANGER};")
+        elif has_alarm:
+            self.th_state.setText("Alarm")
+            self.th_state.setStyleSheet(f"color: {STATUS_DANGER};")
+        elif not snap.readings or has_invalid:
+            self.th_state.setText("Invalid")
             self.th_state.setStyleSheet(f"color: {STATUS_DANGER};")
         elif snap.is_ramping:
             self.th_state.setText("Ramping")
             self.th_state.setStyleSheet(f"color: {STATUS_WARN};")
         else:
-            self.th_state.setText(
-                "Stable" if snap.heater_status.value == 0 else snap.heater_status.name
-            )
-            color = STATUS_SAFE if snap.heater_status.value == 0 else STATUS_DANGER
-            self.th_state.setStyleSheet(f"color: {color};")
+            # Never claim "Stable" from heater status + ramp-off alone without dwell evidence.
+            self.th_state.setText("Heater OK")
+            self.th_state.setStyleSheet("")
 
     def _on_timer_tick(self) -> None:
         batch = self._event_queue.drain(max_chunks=8)
@@ -804,7 +1004,7 @@ class MainWindow(QMainWindow):
             self.progress_label.setText(f"{cur}/{tot} · {elapsed:.1f}s")
         self._safety.set_dropped_render_frames(batch.dropped_render_frames)
 
-        if self._worker is not None:
+        if self._worker is not None and self._worker.is_alive():
             self._update_thermal_strip(self._worker.latest_thermal_snapshot())
 
         for evt in batch.terminal_events:
@@ -813,15 +1013,35 @@ class MainWindow(QMainWindow):
         if batch.terminal_events or batch.dropped_render_frames > 0:
             self._render_safety_rail()
 
+        if (
+            self._close_pending
+            and not self._is_run_active()
+            and not self._recovery_in_flight
+        ):
+            self._allow_close = True
+            self._timer.stop()
+            self.close()
+
+    def _bind_faults_from_run_outcome(self, th_sd: Any) -> None:
+        if self._safety.snapshot().smu_fault_active and self._active_run_resource:
+            self._bound_fault_resource = self._active_run_resource
+            self._bound_fault_family = self._active_run_family or InstrumentFamily.E5270B
+        if th_sd is not None and not getattr(th_sd, "confirmed", True):
+            self._safety.set_thermal_fault(
+                "; ".join(getattr(th_sd, "errors", ()) or ()) or str(th_sd.action_taken)
+            )
+            self._bound_fault_thermal_resource = self._active_run_thermal_resource
+            self._bound_fault_thermal_channels = self._active_run_thermal_channels
+            self._bound_fault_thermal_loop = self._active_run_thermal_loop
+
     def _handle_terminal_event(self, kind: str, payload: Any) -> None:
         if kind == "run_completed":
             self._last_run_dir = payload.run_dir
             self._safety.apply_shutdown_report(payload.shutdown_report)
-            th_sd = getattr(payload, "thermal_shutdown_report", None)
-            if th_sd is not None and not getattr(th_sd, "confirmed", True):
-                self._safety.set_thermal_fault(
-                    "; ".join(getattr(th_sd, "errors", ()) or ()) or str(th_sd.action_taken)
-                )
+            self._bind_faults_from_run_outcome(
+                getattr(payload, "thermal_shutdown_report", None)
+            )
+            self._mark_thermal_strip_stale()
             self.progress_bar.setValue(100)
             self.progress_label.setText(f"{payload.final_state}")
             self._append_log(f"Completed: {payload.run_dir}")
@@ -831,11 +1051,10 @@ class MainWindow(QMainWindow):
                 self._safety.apply_shutdown_report(sd)
             else:
                 self._safety.mark_unconfirmed_fault(str(payload))
-            th_sd = getattr(payload, "thermal_shutdown_report", None)
-            if th_sd is not None and not getattr(th_sd, "confirmed", True):
-                self._safety.set_thermal_fault(
-                    "; ".join(getattr(th_sd, "errors", ()) or ()) or str(th_sd.action_taken)
-                )
+            self._bind_faults_from_run_outcome(
+                getattr(payload, "thermal_shutdown_report", None)
+            )
+            self._mark_thermal_strip_stale()
             self.progress_label.setText("Aborted")
             self._append_log(f"Aborted: {payload}")
         elif kind == "run_error":
@@ -845,45 +1064,114 @@ class MainWindow(QMainWindow):
             elif getattr(payload, "outputs_may_be_energized", False):
                 self._safety.mark_unconfirmed_fault(str(payload))
             else:
-                res = self.plan_editor.resource()
+                res = self._active_run_resource or self.plan_editor.resource()
                 self._safety.mark_run_finished_without_energize()
                 self._safety.sync_from_latch(SafetyLatch(res))
-            th_sd = getattr(payload, "thermal_shutdown_report", None)
-            if th_sd is not None and not getattr(th_sd, "confirmed", True):
-                self._safety.set_thermal_fault(
-                    "; ".join(getattr(th_sd, "errors", ()) or ()) or str(th_sd.action_taken)
-                )
+            self._bind_faults_from_run_outcome(
+                getattr(payload, "thermal_shutdown_report", None)
+            )
+            self._mark_thermal_strip_stale()
             self.progress_label.setText("Error")
             self._append_log(f"Run error: {payload}")
         elif kind == "probe_ok":
             inv_dict = payload.get("inventory")
+            probed_res = str(
+                payload.get("resource")
+                or (inv_dict.get("resource") if isinstance(inv_dict, dict) else "")
+                or ""
+            ).strip()
             idn_txt = ""
             if isinstance(inv_dict, dict):
-                self._discovered_inventory = MainframeInventory.from_dict(inv_dict)
-                self._discovered_resource = self.plan_editor.resource()
+                inv_obj = MainframeInventory.from_dict(inv_dict)
                 idn_txt = str(inv_dict.get("idn", ""))
-            self._append_log(f"Probe OK: {payload.get('idn', idn_txt)}")
-            self._sync_latch_and_validate()
+                if probed_res:
+                    canon_probed = canonicalize_resource_name(probed_res)
+                    self._discovered_inventories[canon_probed] = inv_obj
+            cur_canon = canonicalize_resource_name(self.plan_editor.resource())
+            self._append_log(
+                f"Probe OK ({probed_res or 'unknown'}): {payload.get('idn', idn_txt)}"
+            )
+            if probed_res and canonicalize_resource_name(probed_res) == cur_canon:
+                self._sync_latch_and_validate()
         elif kind == "probe_error":
-            self._append_log(f"Probe failed: {payload}")
+            if isinstance(payload, dict):
+                self._append_log(
+                    f"Probe failed ({payload.get('resource', '')}): {payload.get('error', '')}"
+                )
+            else:
+                self._append_log(f"Probe failed: {payload}")
         elif kind == "probe_thermal_ok":
-            self._append_log(f"Thermal probe OK: {payload.get('idn', '')}")
+            res_lbl = payload.get("resource", "") if isinstance(payload, dict) else ""
+            idn_lbl = payload.get("idn", "") if isinstance(payload, dict) else ""
+            self._append_log(f"Thermal probe OK ({res_lbl}): {idn_lbl}")
         elif kind == "probe_thermal_error":
-            self._append_log(f"Thermal probe failed: {payload}")
+            if isinstance(payload, dict):
+                self._append_log(
+                    f"Thermal probe failed ({payload.get('resource', '')}): "
+                    f"{payload.get('error', '')}"
+                )
+            else:
+                self._append_log(f"Thermal probe failed: {payload}")
         elif kind == "safe_shutdown_ok":
+            self._recovery_in_flight = False
+            rec_res = str(payload.get("resource") or self._bound_fault_resource or "")
             confirmed = bool(payload.get("confirmed_safe", False))
+            if confirmed and rec_res:
+                if (
+                    self._bound_fault_resource is None
+                    or canonicalize_resource_name(rec_res)
+                    == canonicalize_resource_name(self._bound_fault_resource)
+                ):
+                    self._safety.sync_from_latch(SafetyLatch(rec_res))
+                    if not self._safety.snapshot().smu_fault_active:
+                        self._bound_fault_resource = None
+                        self._bound_fault_family = None
+            # Intentionally never clear thermal_fault_active on SMU-only recovery.
+            self._sync_latch_and_validate()
+            self._append_log(
+                f"SMU recovery ({rec_res or 'unknown'}): confirmed_safe={confirmed}"
+            )
+        elif kind == "safe_shutdown_error":
+            self._recovery_in_flight = False
+            err_txt = (
+                payload.get("error", str(payload)) if isinstance(payload, dict) else str(payload)
+            )
+            self._safety.mark_unconfirmed_fault(f"Safe shutdown failed: {err_txt}")
+            self._append_log(f"Safe shutdown error: {err_txt}")
+        elif kind == "thermal_recovery_ok":
+            self._recovery_in_flight = False
+            confirmed = bool(payload.get("confirmed", False))
             if confirmed:
                 self._safety.clear_thermal_fault()
-            self._sync_latch_and_validate()
-            self._append_log(f"Recovery result: confirmed_safe={confirmed}")
-        elif kind == "safe_shutdown_error":
-            self._safety.mark_unconfirmed_fault(f"Safe shutdown failed: {payload}")
-            self._append_log(f"Safe shutdown error: {payload}")
+                self._bound_fault_thermal_resource = None
+                self._append_log(
+                    f"Thermal recovery confirmed ({payload.get('resource', '')}, "
+                    f"mode={payload.get('mode', '')})."
+                )
+            else:
+                probs = "; ".join(payload.get("problems", ()) or ())
+                self._safety.set_thermal_fault(probs or "Model 335 verification failed")
+                self._append_log(f"Thermal recovery rejected: {probs}")
+        elif kind == "thermal_recovery_error":
+            self._recovery_in_flight = False
+            err_txt = (
+                payload.get("error", str(payload)) if isinstance(payload, dict) else str(payload)
+            )
+            self._safety.set_thermal_fault(f"Thermal recovery failed: {err_txt}")
+            self._append_log(f"Thermal recovery error: {err_txt}")
         self._render_safety_rail()
 
     def closeEvent(self, event: Any) -> None:
-        self._timer.stop()
-        if self._worker is not None and self._worker.is_alive():
-            self._worker.cancel_token.request_active_abort("Window closed")
-            self._worker.join(timeout=2.0)
-        super().closeEvent(event)
+        if self._allow_close or (not self._is_run_active() and not self._recovery_in_flight):
+            self._timer.stop()
+            super().closeEvent(event)
+            return
+        # Defer window close until active worker/teardown completes on its own deadline.
+        event.ignore()
+        if not self._close_pending:
+            self._close_pending = True
+            if self._worker is not None and self._worker.is_alive():
+                self._worker.cancel_token.request_active_abort("Window closed")
+                self._safety.mark_stopping(active_abort=True)
+            self._append_log("Close deferred until active shutdown completes.")
+            self._render_safety_rail()

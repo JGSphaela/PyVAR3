@@ -50,7 +50,30 @@ def test_import_legacy_semantic_csv_explicit_mapping_and_honest_provenance() -> 
     assert (~df["is_point_valid"]).all()
     # Chunk 0: Drain=0.05 fwd (3 pts), Chunk 1: Drain=0.05 rev (2 pts), Chunk 2: Drain=1.0 (3 pts)
     assert list(df["chunk_id"].unique()) == [0, 1, 2]
+    assert list(df[df["chunk_id"] == 0]["sweep_branch"].unique()) == ["forward"]
+    assert list(df[df["chunk_id"] == 1]["sweep_branch"].unique()) == ["reverse"]
+    assert list(df[df["chunk_id"] == 2]["sweep_branch"].unique()) == ["forward"]
     assert len(df) == 8
+
+
+def test_import_quarantines_flex_overflow_sentinel_before_scaling(tmp_path: Path) -> None:
+    csv_path = tmp_path / "sentinel.csv"
+    csv_path.write_text(
+        "Gate_V,Drain_I\n0.0,1.0e-9\n0.5,199.999E+99\n1.0,-199.999E+99\n",
+        encoding="utf-8",
+    )
+    mapping = LegacyCsvColumnMapping(
+        mappings=(
+            LegacyAxisRoleMapping("Gate_V", "Gate", "set_voltage"),
+            LegacyAxisRoleMapping("Drain_I", "Drain", "current", unit_scale=1e-3),
+        ),
+        inner_role="Gate",
+    )
+    res = import_legacy_csv(csv_path, mapping)
+    assert math.isclose(float(res.dataframe["meas_Drain_I_A"].iloc[0]), 1e-12, rel_tol=1e-9)
+    assert math.isnan(float(res.dataframe["meas_Drain_I_A"].iloc[1]))
+    assert math.isnan(float(res.dataframe["meas_Drain_I_A"].iloc[2]))
+    assert any("sentinel" in w.lower() for w in res.warnings)
 
 
 def test_import_legacy_raw_channels_handles_non_numeric_as_nan() -> None:

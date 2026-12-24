@@ -95,10 +95,12 @@ def test_plot_data_signed_linear_abs_log_branches_and_thermal_slices() -> None:
     assert np.isnan(fwd.y_plot[0])  # zero is NEVER coerced to a fake floor
     assert math.isclose(fwd.y_plot[1], -6.0, rel_tol=1e-9)
     assert fwd.compliance_count == 1
+    assert len(fwd.y_plot) == 3
+    assert len(rev.y_plot) == 2
     assert rev.omitted_invalid_count == 1
     assert rev.omitted_nonfinite_count == 1
-    assert np.isnan(rev.y_plot[1])  # invalid point stays NaN
-    assert np.isnan(rev.y_plot[2])  # NaN point stays NaN
+    assert np.isnan(rev.y_plot[0])  # invalid point stays NaN
+    assert np.isnan(rev.y_plot[1])  # NaN point stays NaN
     assert pmos_log.sign_summary == "negative"
     assert math.isclose(pmos_log.y_plot[0], -9.0, rel_tol=1e-9)
     assert math.isclose(pmos_log.y_plot[1], -4.0, rel_tol=1e-9)
@@ -184,3 +186,93 @@ def test_safety_ui_state_fault_persists_across_save_errors() -> None:
     )
     assert st.snapshot().level == "idle_safe"
     assert st.snapshot().can_start is True
+
+    # Thermal fault stays active independently of SMU SAFE state.
+    st.set_thermal_fault("HTRST=SHORT")
+    assert st.snapshot().smu_fault_active is False
+    assert st.snapshot().thermal_fault_active is True
+    assert st.snapshot().level == "fault_unknown"
+    assert st.snapshot().can_start is False
+
+
+def test_plot_data_point_level_validity_and_turnaround_branch_identity() -> None:
+    # Point-level mismatch: Drain channel valid=True, is_point_valid=False (e.g. V readback off).
+    df_mismatch = pd.DataFrame(
+        [
+            {
+                "chunk_id": 0, "point_index": 0, "is_point_valid": True,
+                "set_Gate_V": 0.0, "meas_Drain_I_A": 1e-6,
+                "status_Drain_I": "N", "valid_Drain_I": True, "comp_Drain_I": False,
+            },
+            {
+                "chunk_id": 0, "point_index": 1, "is_point_valid": False,
+                "set_Gate_V": 0.1, "meas_Drain_I_A": 1e-6,
+                "status_Drain_I": "N", "valid_Drain_I": True, "comp_Drain_I": False,
+            },
+        ]
+    )
+    s_log = build_plot_series(
+        df_mismatch, x_col="set_Gate_V", y_col="meas_Drain_I_A", y_mode="abs_log"
+    )
+    assert len(s_log) == 1
+    assert math.isclose(s_log[0].y_plot[0], -6.0, rel_tol=1e-9)
+    assert np.isnan(s_log[0].y_plot[1])
+    assert s_log[0].omitted_invalid_count == 1
+    ds3d = build_3d_dataset(
+        df_mismatch,
+        x_col="set_Gate_V",
+        y_col="point_index",
+        z_col="meas_Drain_I_A",
+        y_mode="abs_log",
+    )
+    assert np.isnan(ds3d.series[0].y_plot[1])
+
+    # Double-sweep repeated turnaround [0, .5, 1, 1, .5, 0] -> exact 3 fwd / 3 rev (no dup).
+    df_dbl = pd.DataFrame(
+        [
+            {
+                "chunk_id": 0, "point_index": i, "is_point_valid": True,
+                "set_Gate_V": v, "meas_Drain_I_A": cur,
+                "status_Drain_I": "C" if i == 2 else "N",
+                "valid_Drain_I": True, "comp_Drain_I": i == 2,
+            }
+            for i, (v, cur) in enumerate(
+                [(0.0, 1e-9), (0.5, 1e-6), (1.0, 1e-3), (1.0, 8e-4), (0.5, 9e-7), (0.0, 1.1e-9)]
+            )
+        ]
+    )
+    s_dbl = build_plot_series(
+        df_dbl, x_col="set_Gate_V", y_col="meas_Drain_I_A", y_mode="linear"
+    )
+    assert [(s.branch, len(s.x), s.compliance_count) for s in s_dbl] == [
+        ("forward", 3, 1),
+        ("reverse", 3, 0),
+    ]
+    # Branch identity preserved even when displayed against point_index!
+    s_idx = build_plot_series(
+        df_dbl, x_col="point_index", y_col="meas_Drain_I_A", y_mode="linear"
+    )
+    assert [(s.branch, len(s.x)) for s in s_idx] == [("forward", 3), ("reverse", 3)]
+
+    # Explicit imported sweep_branch column survives alternate display X axes.
+    df_imp = pd.DataFrame(
+        [
+            {
+                "chunk_id": 0, "point_index": 0, "sweep_branch": "forward",
+                "set_Gate_V": 0.0, "meas_Drain_I_A": 1e-9,
+                "status_Drain_I": "UNKNOWN", "valid_Drain_I": False, "comp_Drain_I": pd.NA,
+            },
+            {
+                "chunk_id": 0, "point_index": 0, "sweep_branch": "reverse",
+                "set_Gate_V": 0.5, "meas_Drain_I_A": 2e-6,
+                "status_Drain_I": "UNKNOWN", "valid_Drain_I": False, "comp_Drain_I": pd.NA,
+            },
+        ]
+    )
+    s_imp = build_plot_series(
+        df_imp,
+        x_col="point_index",
+        y_col="meas_Drain_I_A",
+        include_legacy_unknown=True,
+    )
+    assert [s.branch for s in s_imp] == ["forward", "reverse"]

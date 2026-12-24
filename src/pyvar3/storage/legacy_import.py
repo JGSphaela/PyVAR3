@@ -11,6 +11,7 @@ from typing import Literal
 import pandas as pd
 
 from pyvar3.exceptions import StorageError
+from pyvar3.instruments.flex_parser import _SENTINEL_THRESHOLD
 
 LegacyColumnKind = Literal[
     "set_voltage",
@@ -206,17 +207,19 @@ def inspect_legacy_csv(
     )
 
 
-def _parse_optional_float(raw: str, scale: float) -> tuple[float, bool]:
+def _parse_optional_float(raw: str, scale: float) -> tuple[float, str | None]:
     txt = raw.strip()
     if not txt:
-        return math.nan, False
+        return math.nan, None
     try:
         val = float(txt)
     except ValueError:
-        return math.nan, True
+        return math.nan, "bad_numeric"
     if not math.isfinite(val):
-        return math.nan, True
-    return val * scale, False
+        return math.nan, "bad_numeric"
+    if abs(val) >= _SENTINEL_THRESHOLD:
+        return math.nan, "sentinel"
+    return val * scale, None
 
 
 def import_legacy_csv(
@@ -235,13 +238,16 @@ def import_legacy_csv(
     col_idx = {col: i for i, col in enumerate(header)}
 
     bad_numeric_counts: dict[str, int] = {}
+    sentinel_counts: dict[str, int] = {}
     parsed_records: list[dict[str, object]] = []
     for row in body:
         rec: dict[str, object] = {}
         for item in mapping.mappings:
-            val, bad = _parse_optional_float(row[col_idx[item.column]], float(item.unit_scale))
-            if bad:
+            val, issue = _parse_optional_float(row[col_idx[item.column]], float(item.unit_scale))
+            if issue == "bad_numeric":
                 bad_numeric_counts[item.column] = bad_numeric_counts.get(item.column, 0) + 1
+            elif issue == "sentinel":
+                sentinel_counts[item.column] = sentinel_counts.get(item.column, 0) + 1
             role = item.role.strip()
             if item.kind == "set_voltage":
                 rec[f"set_{role}_V"] = val
@@ -268,14 +274,16 @@ def import_legacy_csv(
     inner_key = f"set_{mapping.inner_role.strip()}_V"
     outer_keys = [f"set_{r.strip()}_V" for r in mapping.outer_roles]
 
-    # Assign deterministic chunk IDs by outer-coordinate tuples (and optional sweep reversal).
+    # Assign deterministic chunk IDs and preserve explicit branch direction metadata.
     chunk_ids: list[int] = []
     point_indices: list[int] = []
+    branch_labels: list[str] = []
     cur_chunk = -1
     cur_pt = 0
     prev_outer_sig: tuple[object, ...] | None = None
     prev_x: float | None = None
     prev_dir: int = 0
+    cur_branch = "single"
     for rec in parsed_records:
         outer_sig = tuple(
             ("NAN" if not math.isfinite(float(rec[k])) else round(float(rec[k]), 12))
@@ -284,25 +292,33 @@ def import_legacy_csv(
         cur_x_raw = rec.get(inner_key, math.nan)
         cur_x = float(cur_x_raw) if isinstance(cur_x_raw, (int, float)) else math.nan
         new_chunk = prev_outer_sig is None or outer_sig != prev_outer_sig
-        if not new_chunk and mapping.split_on_direction_change:
+        if new_chunk:
+            cur_chunk += 1
+            cur_pt = 0
+            prev_dir = 0
+            cur_branch = "forward" if mapping.split_on_direction_change else "single"
+        elif mapping.split_on_direction_change:
             if prev_x is not None and math.isfinite(prev_x) and math.isfinite(cur_x):
                 delta = cur_x - prev_x
                 if abs(delta) > 1e-12:
                     step_dir = 1 if delta > 0 else -1
                     if prev_dir != 0 and step_dir != prev_dir:
-                        new_chunk = True
+                        cur_chunk += 1
+                        cur_pt = 0
+                        cur_branch = "reverse"
                         prev_dir = step_dir
                     else:
                         prev_dir = step_dir
-        if new_chunk:
-            cur_chunk += 1
-            cur_pt = 0
-            if prev_outer_sig != outer_sig:
-                prev_dir = 0
+                        cur_pt += 1
+                else:
+                    cur_pt += 1
+            else:
+                cur_pt += 1
         else:
             cur_pt += 1
         chunk_ids.append(cur_chunk)
         point_indices.append(cur_pt)
+        branch_labels.append(cur_branch)
         prev_outer_sig = outer_sig
         prev_x = cur_x
 
@@ -311,6 +327,7 @@ def import_legacy_csv(
         row_out: dict[str, object] = {
             "chunk_id": chunk_ids[idx],
             "point_index": point_indices[idx],
+            "sweep_branch": branch_labels[idx],
             "timestamp_utc": "",
             "monotonic_s": math.nan,
             "is_chunk_complete": False,
@@ -324,6 +341,11 @@ def import_legacy_csv(
         "Historical CSV lacks instrument status/compliance provenance; "
         "points are marked status='UNKNOWN' and valid=False."
     ]
+    for col, count in sorted(sentinel_counts.items()):
+        warnings.append(
+            f"Column {col!r} had {count} FLEX overflow sentinel value(s) "
+            "(>=1.99e99 / 199.999E+99) quarantined as NaN."
+        )
     for col, count in sorted(bad_numeric_counts.items()):
         warnings.append(
             f"Column {col!r} had {count} non-numeric/non-finite value(s) imported as NaN."

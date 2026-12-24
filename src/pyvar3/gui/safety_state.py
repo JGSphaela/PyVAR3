@@ -27,6 +27,7 @@ class SafetyUiSnapshot:
     can_stop_graceful: bool
     can_estop: bool
     can_recover: bool
+    smu_fault_active: bool
     thermal_fault_active: bool
     thermal_detail: str
     save_error_banner: str
@@ -125,13 +126,17 @@ class SafetyUiState:
         self._thermal_detail = ""
 
     def snapshot(self) -> SafetyUiSnapshot:
-        fault = (
-            self._latch_state == SafetyState.UNKNOWN_OUTPUT_STATE
-            or self._thermal_fault_active
-        )
+        smu_fault = self._latch_state == SafetyState.UNKNOWN_OUTPUT_STATE
+        fault = smu_fault or self._thermal_fault_active
         if fault:
             level: UiSafetyLevel = "fault_unknown"
-            if self._latch_state == SafetyState.UNKNOWN_OUTPUT_STATE:
+            if smu_fault and self._thermal_fault_active:
+                headline = "UNKNOWN_OUTPUT_STATE + Thermal fault"
+                detail = (
+                    f"{self._latch_reason or 'Outputs unconfirmed'}; "
+                    f"Thermal: {self._thermal_detail}"
+                )
+            elif smu_fault:
                 headline = "UNKNOWN_OUTPUT_STATE"
                 detail = (
                     self._latch_reason
@@ -168,6 +173,7 @@ class SafetyUiState:
             can_stop_graceful=self._running and not self._stopping,
             can_estop=self._running,
             can_recover=not self._running and fault,
+            smu_fault_active=smu_fault,
             thermal_fault_active=self._thermal_fault_active,
             thermal_detail=self._thermal_detail,
             save_error_banner=self._save_error_banner,

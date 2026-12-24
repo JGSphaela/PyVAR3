@@ -203,9 +203,11 @@ def launch_probe_worker(
     def _target() -> None:
         try:
             report = run_read_only_probe(resource, family=family, asu_slots=asu_slots)
-            event_queue.push_terminal("probe_ok", report)
+            payload = dict(report)
+            payload.setdefault("resource", resource)
+            event_queue.push_terminal("probe_ok", payload)
         except Exception as exc:
-            event_queue.push_terminal("probe_error", exc)
+            event_queue.push_terminal("probe_error", {"resource": resource, "error": str(exc)})
 
     t = threading.Thread(target=_target, name="pyvar3-probe-worker", daemon=True)
     t.start()
@@ -225,11 +227,84 @@ def launch_thermal_probe_worker(
                 resource, allow_unvalidated_serial=allow_unvalidated_serial
             ) as th:
                 inv = th.discover_inventory(query_heater_status=False)
-            event_queue.push_terminal("probe_thermal_ok", inv.to_dict())
+            payload = inv.to_dict()
+            payload.setdefault("resource", resource)
+            event_queue.push_terminal("probe_thermal_ok", payload)
         except Exception as exc:
-            event_queue.push_terminal("probe_thermal_error", exc)
+            event_queue.push_terminal(
+                "probe_thermal_error", {"resource": resource, "error": str(exc)}
+            )
 
     t = threading.Thread(target=_target, name="pyvar3-thermal-probe-worker", daemon=True)
+    t.start()
+    return t
+
+
+def launch_thermal_recovery_worker(
+    resource: str,
+    allow_unvalidated_serial: bool,
+    monitor_channels: tuple[str, ...],
+    control_loop: int,
+    event_queue: BoundedUiEventQueue,
+    *,
+    acknowledge_offline_note: str | None = None,
+) -> threading.Thread:
+    """Verify Model 335 heater/sensor/alarm state separately from SMU shutdown recovery."""
+
+    def _target() -> None:
+        try:
+            if acknowledge_offline_note is not None:
+                event_queue.push_terminal(
+                    "thermal_recovery_ok",
+                    {
+                        "resource": resource,
+                        "mode": "offline_acknowledge",
+                        "confirmed": True,
+                        "note": acknowledge_offline_note,
+                    },
+                )
+                return
+            from pyvar3.instruments.model335_commands import HeaterStatus
+
+            with Model335Backend(
+                resource, allow_unvalidated_serial=allow_unvalidated_serial
+            ) as th:
+                inv = th.discover_inventory(query_heater_status=True)
+                snap = th.poll_once(
+                    monitor_channels=monitor_channels or ("A", "B"),
+                    control_loop=control_loop,
+                    sequence_id=1,
+                )
+            problems: list[str] = []
+            if not snap.comm_ok:
+                problems.append(snap.last_error or "communication failure")
+            if snap.heater_status != HeaterStatus.NO_ERROR:
+                problems.append(f"heater fault {snap.heater_status.name}")
+            for ch in monitor_channels or ("A", "B"):
+                obs_al = snap.observed_alarms.get(ch)
+                if obs_al is not None and (obs_al[0] or obs_al[1]):
+                    problems.append(f"sensor {ch} active alarm")
+                r = snap.readings.get(ch)
+                if r is None or not r.is_valid or r.raw_status_code != 0:
+                    problems.append(f"sensor {ch} invalid/missing")
+                elif r.alarm_active:
+                    problems.append(f"sensor {ch} active alarm")
+            event_queue.push_terminal(
+                "thermal_recovery_ok",
+                {
+                    "resource": resource,
+                    "mode": "verified_probe",
+                    "confirmed": len(problems) == 0,
+                    "problems": problems,
+                    "idn": inv.idn,
+                },
+            )
+        except Exception as exc:
+            event_queue.push_terminal(
+                "thermal_recovery_error", {"resource": resource, "error": str(exc)}
+            )
+
+    t = threading.Thread(target=_target, name="pyvar3-thermal-recovery-worker", daemon=True)
     t.start()
     return t
 
@@ -258,10 +333,13 @@ def launch_safe_shutdown_worker(
                     ),
                 }
             else:
-                payload = run_verified_safe_shutdown(resource, family=family)
+                payload = dict(run_verified_safe_shutdown(resource, family=family))
+                payload.setdefault("resource", resource)
             event_queue.push_terminal("safe_shutdown_ok", payload)
         except Exception as exc:
-            event_queue.push_terminal("safe_shutdown_error", exc)
+            event_queue.push_terminal(
+                "safe_shutdown_error", {"resource": resource, "error": str(exc)}
+            )
 
     t = threading.Thread(target=_target, name="pyvar3-safe-shutdown-worker", daemon=True)
     t.start()

@@ -205,3 +205,296 @@ def test_gui_optional_3d_figure_builder(qapp) -> None:
     fig = build_3d_figure(ds)
     assert len(fig.data) == 1
     assert fig.layout.scene.zaxis.title.text == "|I_Drain| (A, log10)"
+
+
+def test_gui_deferred_close_separate_recovery_bound_resource_and_modal_guards(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from PySide6.QtGui import QCloseEvent
+
+    from pyvar3.gui.main_window import MainWindow
+    from pyvar3.instruments.safety import CancellationToken, ShutdownReport
+
+    monkeypatch.setenv("PYVAR3_STATE_DIR", str(tmp_path / "state"))
+    win = MainWindow()
+    win.show()
+    try:
+        # #1 Deferred close while worker stays alive, then completes cleanly.
+        alive = {"on": True}
+        fake_worker = SimpleNamespace(
+            cancel_token=CancellationToken(),
+            is_alive=lambda: alive["on"],
+            latest_thermal_snapshot=lambda: None,
+        )
+        win._worker = fake_worker  # type: ignore[assignment]
+        win._active_run_resource = "sim://e5270b"
+        win._active_run_thermal_resource = "sim://model335-fast"
+        win._safety.mark_run_started("r1")
+        win._render_safety_rail()
+
+        # #4 & #13 Modal file-picker actions disabled and offline load blocked mid-run.
+        assert all(not b.isEnabled() for b in win._run_guarded_buttons)
+        assert win.estop_btn.isEnabled()
+        win.load_run_directory(tmp_path / "missing_run")
+        assert "while a sweep is active" in win.save_error_lbl.text()
+
+        ev = QCloseEvent()
+        win.closeEvent(ev)
+        assert not ev.isAccepted()
+        assert win._timer.isActive()
+        assert fake_worker.cancel_token.is_active_abort
+
+        # #3 Fault on A remains bound to A even after editing next plan resource to B.
+        win.plan_editor.resource_combo.setCurrentText("sim://b1500")
+        alive["on"] = False
+        latch_a = SafetyLatch("sim://e5270b")
+        latch_a.mark_energized()
+        bad_sd = ShutdownReport(confirmed_safe=False, reason="A failed shutdown")
+        latch_a.record_shutdown(bad_sd)
+        bad_th = SimpleNamespace(confirmed=False, errors=("HTRST SHORT",), action_taken="hold")
+        win._handle_terminal_event(
+            "run_aborted",
+            SimpleNamespace(shutdown_report=bad_sd, thermal_shutdown_report=bad_th),
+        )
+        assert win._bound_fault_resource == "sim://e5270b"
+        assert win.resource_badge_lbl.text() == "sim://e5270b"
+        assert win._safety.snapshot().smu_fault_active
+        assert win._safety.snapshot().thermal_fault_active
+
+        # #2 SMU-only recovery MUST NOT clear thermal fault or enable Start!
+        win._allow_close = True  # Keep window open for assertions below.
+        win._close_pending = False
+        latch_a.acknowledge_recovery("verified off")
+        win._handle_terminal_event(
+            "safe_shutdown_ok", {"resource": "sim://e5270b", "confirmed_safe": True}
+        )
+        assert not win._safety.snapshot().smu_fault_active
+        assert win._safety.snapshot().thermal_fault_active
+        assert not win.start_btn.isEnabled()
+
+        # Separate thermal verification clears thermal fault.
+        win._handle_terminal_event(
+            "thermal_recovery_ok",
+            {"resource": "sim://model335-fast", "mode": "verified_probe", "confirmed": True},
+        )
+        assert not win._safety.snapshot().thermal_fault_active
+    finally:
+        win._allow_close = True
+        win.close()
+
+
+def test_gui_async_probe_attribution_thermal_strip_and_degraded_run(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    from pyvar3.gui.main_window import MainWindow
+    from pyvar3.instruments.capabilities import default_lab_e5270b_inventory
+    from pyvar3.instruments.model335 import ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import HeaterStatus, ThermalReadingStatusFlag
+    from pyvar3.storage.run_store import RunStore
+
+    monkeypatch.setenv("PYVAR3_STATE_DIR", str(tmp_path / "state"))
+    win = MainWindow()
+    win.show()
+    try:
+        # #7 Async probe for resource A after editor changed to B caches under A only.
+        win.plan_editor.resource_combo.setCurrentText("sim://b1500")
+        inv_a = default_lab_e5270b_inventory(verified_via_discovery=True).to_dict()
+        win._handle_terminal_event(
+            "probe_ok", {"resource": "sim://e5270b", "inventory": inv_a, "idn": "E5270B"}
+        )
+        assert "sim://e5270b" in win._discovered_inventories
+        assert "sim://b1500" not in win._discovered_inventories
+
+        # #8 & #9 Alarmed/invalid sample with NO_ERROR heater never shows green Stable;
+        # CELSIUS setpoint shows °C, never K!
+        bad_reading = ThermalReading(
+            channel="A", sensor_label="sample", temperature_k=290.0, raw_status_code=16,
+            status_flags=ThermalReadingStatusFlag.TEMP_OVERRANGE, is_valid=False, units="K",
+            timestamp_utc="", monotonic_s=1.0, sequence_id=1, alarm_high=True, alarm_low=False,
+        )
+        snap_alarm = ThermalSnapshot(
+            captured_utc="", captured_monotonic_s=1.0, sequence_id=1,
+            readings={"A": bad_reading}, control_loop=1, control_channel="A",
+            setpoint_value=20.0, setpoint_units="CELSIUS",
+            ramp_enabled=False, ramp_rate_k_per_min=0.0, is_ramping=False,
+            heater_range=2, heater_output_pct=10.0, heater_status=HeaterStatus.NO_ERROR,
+        )
+        win._update_thermal_strip(snap_alarm)
+        assert win.th_sp.text() == "20.00 °C"
+        assert win.th_state.text() == "Alarm"
+
+        ok_reading = ThermalReading(
+            channel="A", sensor_label="sample", temperature_k=300.0, raw_status_code=0,
+            status_flags=ThermalReadingStatusFlag(0), is_valid=True, units="K",
+            timestamp_utc="", monotonic_s=2.0, sequence_id=2, alarm_high=False, alarm_low=False,
+        )
+        snap_ok = ThermalSnapshot(
+            captured_utc="", captured_monotonic_s=2.0, sequence_id=2,
+            readings={"A": ok_reading}, control_loop=1, control_channel="A",
+            setpoint_value=300.0, setpoint_units="KELVIN",
+            ramp_enabled=False, ramp_rate_k_per_min=0.0, is_ramping=False,
+            heater_range=2, heater_output_pct=5.0, heater_status=HeaterStatus.NO_ERROR,
+        )
+        win._update_thermal_strip(snap_ok)
+        assert win.th_sp.text() == "300.00 K"
+        assert win.th_state.text() == "Heater OK"
+
+        # #10 Marking stale after run end replaces live label.
+        win._mark_thermal_strip_stale()
+        assert win.th_state.text() == "Stale"
+
+        # #14 Degraded RunStore surfaces integrity warning conspicuously.
+        from types import SimpleNamespace
+
+        import pandas as pd
+
+        fake_rep = SimpleNamespace(
+            dataframe=pd.DataFrame(),
+            status={"state": "RUNNING", "expected_chunks": 2},
+            committed_chunks=({"chunk_id": 0},),
+            integrity_errors=("missing raw chunk 1",),
+            status_valid=True,
+            manifest_valid=True,
+        )
+        monkeypatch.setattr(RunStore, "recover", staticmethod(lambda _p: fake_rep))
+        win.load_run_directory(tmp_path / "partial_run")
+        assert win.progress_label.text().startswith("Degraded")
+        assert win.save_error_bar.isVisible()
+        assert "missing raw chunk 1" in win.save_error_lbl.text()
+    finally:
+        win._allow_close = True
+        win.close()
+
+
+def test_gui_plan_editor_roundtrip_fidelity_and_plot_preferences(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    import pandas as pd
+
+    from pyvar3.experiment.plan import (
+        ConstantBias,
+        OuterVoltageAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+        ThermalPlanConfig,
+    )
+    from pyvar3.experiment.profiles import MeasurementProfile, UiPlotPreferences
+    from pyvar3.gui.main_window import MainWindow
+    from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+
+    monkeypatch.setenv("PYVAR3_STATE_DIR", str(tmp_path / "state"))
+    win = MainWindow()
+    win.show()
+    try:
+        # #5 10 nA compliance, #6 heater_range=0, #16 monitor_only empty setpoints,
+        # #17 voltage_range_code=-11, #18 omitted outer/const compliance.
+        plan = ExperimentPlan(
+            name="roundtrip_fidelity",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping(
+                    "Gate", 4, measure_current=False, measure_voltage=True,
+                    current_range_code=0, voltage_range_code=-11,
+                ),
+                TerminalMapping("Drain", 1, measure_current=True, current_range_code=-18),
+                TerminalMapping("Source", 2, measure_current=False),
+                TerminalMapping("Bulk", 3, measure_current=False),
+            ),
+            inner_sweep=win.plan_editor.build_plan().inner_sweep.__class__(
+                role="Gate", start_v=0.0, stop_v=1.0, steps=5,
+                mode=SweepMode.LINEAR_SINGLE, source_range_code=11,
+                current_compliance_a=1e-8,
+            ),
+            outer_axes=(
+                OuterVoltageAxis(role="Drain", values_v=(0.1,), source_range_code=11,
+                                 current_compliance_a=None),
+            ),
+            constant_biases=(
+                ConstantBias(role="Source", voltage_v=0.0, source_range_code=11,
+                             current_compliance_a=None),
+                ConstantBias(role="Bulk", voltage_v=0.0, source_range_code=11,
+                             current_compliance_a=None),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0, "Source": 0.5, "Bulk": 0.5},
+                max_abs_current_by_role={"Gate": 1e-2, "Drain": 1e-2, "Source": 1e-2, "Bulk": 1e-2},
+                max_differential_voltage={},
+                require_explicit_compliance=False,
+            ),
+            thermal=ThermalPlanConfig(
+                mode="monitor_only",
+                setpoints_k=(),
+                heater_range=0,
+            ),
+        )
+        win.plan_editor.load_plan(plan)
+        rebuilt = win.plan_editor.build_plan()
+        assert rebuilt.inner_sweep.current_compliance_a == pytest.approx(1e-8)
+        assert rebuilt.terminals[0].voltage_range_code == -11
+        assert rebuilt.outer_axes[0].current_compliance_a is None
+        assert rebuilt.constant_biases[0].current_compliance_a is None
+        assert rebuilt.thermal is not None
+        assert rebuilt.thermal.setpoints_k == ()
+        assert rebuilt.thermal.heater_range == 0
+
+        inv = default_lab_e5270b_inventory(verified_via_discovery=False)
+        cli_cmds = PlanCompiler.compile(plan, inv).preview_commands
+        gui_cmds = PlanCompiler.compile(rebuilt, inv).preview_commands
+        assert gui_cmds == cli_cmds
+
+        # #19 Invalid zero + nonzero in abs_log still plots nonzero cross marker.
+        # #20 Exact temperature itemData preserved (4.2000004 K).
+        # #21 Profile x_axis / y_axis restored when matching columns load.
+        prof = MeasurementProfile(
+            name="axis_restore",
+            plan=plan,
+            ui_preferences=UiPlotPreferences(
+                y_mode="abs_log",
+                x_axis="reported_Gate_V",
+                y_axis="meas_Gate_I_A",
+                show_compliance_markers=True,
+                show_invalid_markers=True,
+                separate_branches=True,
+            ),
+        )
+        prof_path = tmp_path / "axis_restore.json"
+        prof.save_json_atomic(prof_path)
+        win.load_profile_file(prof_path, prompt_migration=False)
+
+        df = pd.DataFrame(
+            [
+                {
+                    "chunk_id": 0, "point_index": 0, "is_point_valid": True,
+                    "set_Gate_V": 0.0, "reported_Gate_V": 0.0, "set_temperature_K": 4.2000004,
+                    "meas_Drain_I_A": 1e-6, "status_Drain_I": "N",
+                    "valid_Drain_I": True, "comp_Drain_I": False,
+                    "meas_Gate_I_A": 0.0, "status_Gate_I": "X",
+                    "valid_Gate_I": False, "comp_Gate_I": False,
+                },
+                {
+                    "chunk_id": 0, "point_index": 1, "is_point_valid": True,
+                    "set_Gate_V": 0.5, "reported_Gate_V": 0.5, "set_temperature_K": 4.2000004,
+                    "meas_Drain_I_A": 2e-6, "status_Drain_I": "N",
+                    "valid_Drain_I": True, "comp_Drain_I": False,
+                    "meas_Gate_I_A": 1e-3, "status_Gate_I": "X",
+                    "valid_Gate_I": False, "comp_Gate_I": False,
+                },
+            ]
+        )
+        win.plot_widget.set_dataframe(df)
+        assert win.plot_widget.x_combo.currentText() == "reported_Gate_V"
+        assert win.plot_widget.y_combo.currentText() == "meas_Gate_I_A"
+        assert win.plot_widget.temp_combo.itemData(1) == pytest.approx(4.2000004, abs=1e-12)
+        win.plot_widget.temp_combo.setCurrentIndex(1)
+        assert len(win.plot_widget.rendered_series) == 1
+        # Confirm nonzero invalid marker item exists even alongside zero invalid point.
+        plot_items = win.plot_widget.plot_widget.getPlotItem().listDataItems()
+        assert any(
+            it.opts.get("symbol") == "x" and len(it.xData) == 1
+            for it in plot_items
+        )
+    finally:
+        win._allow_close = True
+        win.close()

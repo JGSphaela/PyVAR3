@@ -9,6 +9,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from pyvar3.storage.legacy_import import split_sweep_branches
+
 YDisplayMode = Literal["linear", "abs_log"]
 BranchKind = Literal["single", "forward", "reverse"]
 SignSummary = Literal["positive", "negative", "mixed", "zero", "empty"]
@@ -165,50 +167,13 @@ def _status_tuple(df: pd.DataFrame, col: str) -> tuple[str, ...]:
 
 
 def _split_forward_reverse(x: np.ndarray) -> list[tuple[BranchKind, np.ndarray]]:
-    """Split a sweep index array into non-overlapping forward/reverse branches."""
-    n = len(x)
-    if n < 3:
-        return [("single", np.arange(n, dtype=int))]
-    first_dir = 0
-    split_idx: int | None = None
-    for i in range(1, n):
-        if not (math.isfinite(float(x[i - 1])) and math.isfinite(float(x[i]))):
-            continue
-        delta = float(x[i] - x[i - 1])
-        if abs(delta) <= 1e-12:
-            continue
-        cur_dir = 1 if delta > 0 else -1
-        if first_dir == 0:
-            first_dir = cur_dir
-        elif cur_dir != first_dir:
-            # Find the start of any repeated turnaround plateau (e.g. [0,.5,1,1,.5,0]).
-            plateau_start = i - 1
-            while plateau_start > 0:
-                prev_v = float(x[plateau_start - 1])
-                turn_v = float(x[i - 1])
-                if (
-                    math.isfinite(prev_v)
-                    and math.isfinite(turn_v)
-                    and abs(prev_v - turn_v) <= 1e-12
-                ):
-                    plateau_start -= 1
-                else:
-                    break
-            if plateau_start < i - 1:
-                # Split cleanly between the repeated peak vertices: 0..p vs p+1..n-1.
-                split_idx = plateau_start
-            else:
-                split_idx = i - 1
-            break
-    if split_idx is None or split_idx < 0 or split_idx >= n - 1:
-        return [("single", np.arange(n, dtype=int))]
-    fwd = np.arange(0, split_idx + 1, dtype=int)
-    rev = np.arange(split_idx + 1, n, dtype=int)
-    return [("forward", fwd), ("reverse", rev)]
+    """Split a commanded sweep index array into non-overlapping alternating branches."""
+    raw = split_sweep_branches([float(v) for v in x.tolist()])
+    return [(lbl, np.array(idxs, dtype=int)) for lbl, idxs in raw]  # type: ignore[misc]
 
 
 def _branch_slices(grp: pd.DataFrame, x_col: str) -> list[tuple[BranchKind, np.ndarray]]:
-    """Resolve acquisition branch identity independent of display X axis."""
+    """Resolve acquisition branch identity strictly from sweep_branch or commanded set_*_V."""
     if "sweep_branch" in grp.columns:
         raw_vals = [str(v).strip().lower() for v in grp["sweep_branch"].tolist()]
         allowed = {"single", "forward", "reverse"}
@@ -224,7 +189,7 @@ def _branch_slices(grp: pd.DataFrame, x_col: str) -> list[tuple[BranchKind, np.n
                 out.append((bk, idxs))
             return out
 
-    # Prefer the acquisition swept voltage axis over display axes like point_index or T.
+    # Never infer forward/reverse branches from noisy display axes (e.g. meas_temp_*_K).
     candidates: list[str] = []
     if x_col.startswith("set_") and x_col.endswith("_V") and x_col in grp.columns:
         candidates.append(x_col)
@@ -236,9 +201,6 @@ def _branch_slices(grp: pd.DataFrame, x_col: str) -> list[tuple[BranchKind, np.n
         splits = _split_forward_reverse(arr)
         if len(splits) > 1:
             return splits
-    if x_col in grp.columns and x_col != "point_index":
-        arr = pd.to_numeric(grp[x_col], errors="coerce").to_numpy(dtype=float)
-        return _split_forward_reverse(arr)
     return [("single", np.arange(len(grp), dtype=int))]
 
 

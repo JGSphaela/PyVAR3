@@ -276,3 +276,109 @@ def test_plot_data_point_level_validity_and_turnaround_branch_identity() -> None
         include_legacy_unknown=True,
     )
     assert [s.branch for s in s_imp] == ["forward", "reverse"]
+
+    # Monotonic commanded voltage with noisy measured temperature X must NOT invent branches.
+    df_noisy_t = pd.DataFrame(
+        [
+            {
+                "chunk_id": 0, "point_index": i, "is_point_valid": True,
+                "set_Gate_V": vg, "meas_temp_A_K": tk, "meas_Drain_I_A": 1e-6 * (i + 1),
+                "status_Drain_I": "N", "valid_Drain_I": True, "comp_Drain_I": False,
+            }
+            for i, (vg, tk) in enumerate([(0.0, 4.2), (0.5, 4.2001), (1.0, 4.2)])
+        ]
+    )
+    s_noisy_t = build_plot_series(
+        df_noisy_t, x_col="meas_temp_A_K", y_col="meas_Drain_I_A", y_mode="linear"
+    )
+    assert [s.branch for s in s_noisy_t] == ["single"]
+
+
+def test_event_queue_generation_isolation_and_thermal_recovery_policies() -> None:
+    from types import SimpleNamespace
+
+    from pyvar3.gui.worker import evaluate_thermal_recovery_policy
+    from pyvar3.instruments.model335 import ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import HeaterStatus, ThermalReadingStatusFlag
+
+    q = BoundedUiEventQueue(max_chunks=8)
+    gen1 = q.reset_run_counters()
+    gen2 = q.reset_run_counters()
+    parsed = SimpleNamespace(raw_text="", points=(), is_complete=True)
+    stale_chunk = SweepChunk(
+        chunk_id=99, outer_coords={}, constant_biases={},
+        parsed=parsed, dataframe=pd.DataFrame(),  # type: ignore[arg-type]
+        started_utc="", completed_utc="", monotonic_s=0.0,
+    )
+    q.push_chunk(stale_chunk, generation=gen1)
+    q.push_terminal("run_completed", {"stale": True}, generation=gen1)
+    q.push_progress(1, 2, 0.5, generation=gen1)
+    batch = q.drain()
+    assert batch.chunks == ()
+    assert batch.terminal_events == ()
+    assert batch.latest_progress is None
+    assert gen2 == gen1 + 1
+
+    ok_r = ThermalReading(
+        channel="A", sensor_label="sample", temperature_k=300.0, raw_status_code=0,
+        status_flags=ThermalReadingStatusFlag(0), is_valid=True, units="K",
+        timestamp_utc="", monotonic_s=1.0, sequence_id=1,
+    )
+
+    def _snap(**kw):
+        defaults = dict(
+            captured_utc="", captured_monotonic_s=1.0, sequence_id=1,
+            readings={"A": ok_r}, control_loop=1, control_channel="A",
+            setpoint_value=300.0, setpoint_units="KELVIN",
+            ramp_enabled=False, ramp_rate_k_per_min=0.0, is_ramping=False,
+            heater_range=2, heater_output_pct=25.0, heater_status=HeaterStatus.NO_ERROR,
+        )
+        defaults.update(kw)
+        return ThermalSnapshot(**defaults)
+
+    # disable_heater: healthy sensor + NO_ERROR heater with range=2/25% MUST fail!
+    assert evaluate_thermal_recovery_policy(
+        _snap(heater_range=2, heater_output_pct=25.0),
+        monitor_channels=("A",),
+        abort_thermal_policy="disable_heater",
+    )
+    assert not evaluate_thermal_recovery_policy(
+        _snap(heater_range=0, heater_output_pct=0.0),
+        monitor_channels=("A",),
+        abort_thermal_policy="disable_heater",
+    )
+
+    # restore_safe_setpoint: wrong setpoint or non-Kelvin units MUST fail!
+    assert evaluate_thermal_recovery_policy(
+        _snap(setpoint_value=77.0),
+        monitor_channels=("A",),
+        abort_thermal_policy="restore_safe_setpoint",
+        safe_standby_setpoint_k=300.0,
+        tolerance_k=0.5,
+    )
+    assert evaluate_thermal_recovery_policy(
+        _snap(setpoint_value=300.0, setpoint_units="CELSIUS"),
+        monitor_channels=("A",),
+        abort_thermal_policy="restore_safe_setpoint",
+        safe_standby_setpoint_k=300.0,
+        tolerance_k=0.5,
+    )
+    assert not evaluate_thermal_recovery_policy(
+        _snap(setpoint_value=300.2, setpoint_units="KELVIN"),
+        monitor_channels=("A",),
+        abort_thermal_policy="restore_safe_setpoint",
+        safe_standby_setpoint_k=300.0,
+        tolerance_k=0.5,
+    )
+
+    # hold_current: valid readable setpoint/range passes; missing setpoint fails.
+    assert not evaluate_thermal_recovery_policy(
+        _snap(setpoint_value=77.0, heater_range=2),
+        monitor_channels=("A",),
+        abort_thermal_policy="hold_current",
+    )
+    assert evaluate_thermal_recovery_policy(
+        _snap(setpoint_value=None, heater_range=2),
+        monitor_channels=("A",),
+        abort_thermal_policy="hold_current",
+    )

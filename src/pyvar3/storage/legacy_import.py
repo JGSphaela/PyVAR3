@@ -222,6 +222,59 @@ def _parse_optional_float(raw: str, scale: float) -> tuple[float, str | None]:
     return val * scale, None
 
 
+def split_sweep_branches(values: list[float]) -> list[tuple[str, list[int]]]:
+    """Split a 1-D commanded sweep into non-overlapping alternating forward/reverse segments.
+
+    Handles repeated turnaround plateaus (e.g. [0, .5, 1, 1, .5, 0] -> 3 fwd / 3 rev) and
+    multi-reversal sweeps (e.g. [0, 1, 0, 1, 0] -> fwd/rev/fwd/rev) with zero duplicates.
+    """
+    n = len(values)
+    if n < 3:
+        return [("single", list(range(n)))]
+
+    first_dir = 0
+    cur_dir = 0
+    seg_start = 0
+    segments: list[tuple[str, list[int]]] = []
+    for i in range(1, n):
+        prev_v = values[i - 1]
+        cur_v = values[i]
+        if not (math.isfinite(prev_v) and math.isfinite(cur_v)):
+            continue
+        delta = cur_v - prev_v
+        if abs(delta) <= 1e-12:
+            continue
+        step_dir = 1 if delta > 0 else -1
+        if first_dir == 0:
+            first_dir = step_dir
+            cur_dir = step_dir
+        elif step_dir != cur_dir:
+            plateau_start = i - 1
+            while plateau_start > seg_start:
+                p_prev = values[plateau_start - 1]
+                p_turn = values[i - 1]
+                if (
+                    math.isfinite(p_prev)
+                    and math.isfinite(p_turn)
+                    and abs(p_prev - p_turn) <= 1e-12
+                ):
+                    plateau_start -= 1
+                else:
+                    break
+            split_idx = plateau_start if plateau_start < i - 1 else (i - 1)
+            label = "forward" if cur_dir == first_dir else "reverse"
+            segments.append((label, list(range(seg_start, split_idx + 1))))
+            seg_start = split_idx + 1
+            cur_dir = step_dir
+
+    if not segments:
+        return [("single", list(range(n)))]
+    if seg_start < n:
+        label = "forward" if cur_dir == first_dir else "reverse"
+        segments.append((label, list(range(seg_start, n))))
+    return segments
+
+
 def import_legacy_csv(
     path: str | Path,
     mapping: LegacyCsvColumnMapping,
@@ -274,67 +327,57 @@ def import_legacy_csv(
     inner_key = f"set_{mapping.inner_role.strip()}_V"
     outer_keys = [f"set_{r.strip()}_V" for r in mapping.outer_roles]
 
-    # Assign deterministic chunk IDs and preserve explicit branch direction metadata.
-    chunk_ids: list[int] = []
-    point_indices: list[int] = []
-    branch_labels: list[str] = []
-    cur_chunk = -1
-    cur_pt = 0
+    # Assign deterministic chunk IDs by outer coordinates (and optional shared branch splitter).
+    outer_groups: list[list[dict[str, object]]] = []
     prev_outer_sig: tuple[object, ...] | None = None
-    prev_x: float | None = None
-    prev_dir: int = 0
-    cur_branch = "single"
     for rec in parsed_records:
         outer_sig = tuple(
             ("NAN" if not math.isfinite(float(rec[k])) else round(float(rec[k]), 12))
             for k in outer_keys
         )
-        cur_x_raw = rec.get(inner_key, math.nan)
-        cur_x = float(cur_x_raw) if isinstance(cur_x_raw, (int, float)) else math.nan
-        new_chunk = prev_outer_sig is None or outer_sig != prev_outer_sig
-        if new_chunk:
-            cur_chunk += 1
-            cur_pt = 0
-            prev_dir = 0
-            cur_branch = "forward" if mapping.split_on_direction_change else "single"
-        elif mapping.split_on_direction_change:
-            if prev_x is not None and math.isfinite(prev_x) and math.isfinite(cur_x):
-                delta = cur_x - prev_x
-                if abs(delta) > 1e-12:
-                    step_dir = 1 if delta > 0 else -1
-                    if prev_dir != 0 and step_dir != prev_dir:
-                        cur_chunk += 1
-                        cur_pt = 0
-                        cur_branch = "reverse"
-                        prev_dir = step_dir
-                    else:
-                        prev_dir = step_dir
-                        cur_pt += 1
-                else:
-                    cur_pt += 1
-            else:
-                cur_pt += 1
+        if prev_outer_sig is None or outer_sig != prev_outer_sig:
+            outer_groups.append([rec])
+            prev_outer_sig = outer_sig
         else:
-            cur_pt += 1
-        chunk_ids.append(cur_chunk)
-        point_indices.append(cur_pt)
-        branch_labels.append(cur_branch)
-        prev_outer_sig = outer_sig
-        prev_x = cur_x
+            outer_groups[-1].append(rec)
 
     rows_out: list[dict[str, object]] = []
-    for idx, rec in enumerate(parsed_records):
-        row_out: dict[str, object] = {
-            "chunk_id": chunk_ids[idx],
-            "point_index": point_indices[idx],
-            "sweep_branch": branch_labels[idx],
-            "timestamp_utc": "",
-            "monotonic_s": math.nan,
-            "is_chunk_complete": False,
-            "is_point_valid": False,
-        }
-        row_out.update(rec)
-        rows_out.append(row_out)
+    cur_chunk = 0
+    for grp_recs in outer_groups:
+        if mapping.split_on_direction_change:
+            x_vals = [
+                float(r[inner_key]) if isinstance(r.get(inner_key), (int, float)) else math.nan
+                for r in grp_recs
+            ]
+            segments = split_sweep_branches(x_vals)
+            for branch_label, idxs in segments:
+                for pt_i, rec_i in enumerate(idxs):
+                    row_out: dict[str, object] = {
+                        "chunk_id": cur_chunk,
+                        "point_index": pt_i,
+                        "sweep_branch": branch_label,
+                        "timestamp_utc": "",
+                        "monotonic_s": math.nan,
+                        "is_chunk_complete": False,
+                        "is_point_valid": False,
+                    }
+                    row_out.update(grp_recs[rec_i])
+                    rows_out.append(row_out)
+                cur_chunk += 1
+        else:
+            # Omit sweep_branch so plotting can derive branches from commanded set_*_V if toggled.
+            for pt_i, rec in enumerate(grp_recs):
+                row_out = {
+                    "chunk_id": cur_chunk,
+                    "point_index": pt_i,
+                    "timestamp_utc": "",
+                    "monotonic_s": math.nan,
+                    "is_chunk_complete": False,
+                    "is_point_valid": False,
+                }
+                row_out.update(rec)
+                rows_out.append(row_out)
+            cur_chunk += 1
 
     df = pd.DataFrame(rows_out)
     warnings: list[str] = [

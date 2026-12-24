@@ -52,7 +52,7 @@ def test_import_legacy_semantic_csv_explicit_mapping_and_honest_provenance() -> 
     assert list(df["chunk_id"].unique()) == [0, 1, 2]
     assert list(df[df["chunk_id"] == 0]["sweep_branch"].unique()) == ["forward"]
     assert list(df[df["chunk_id"] == 1]["sweep_branch"].unique()) == ["reverse"]
-    assert list(df[df["chunk_id"] == 2]["sweep_branch"].unique()) == ["forward"]
+    assert list(df[df["chunk_id"] == 2]["sweep_branch"].unique()) == ["single"]
     assert len(df) == 8
 
 
@@ -139,3 +139,75 @@ def test_import_rejects_ambiguous_or_incomplete_mappings() -> None:
     # Invalid scale
     with pytest.raises(ValueError, match="unit_scale"):
         LegacyAxisRoleMapping("Gate_V", "Gate", "set_voltage", unit_scale=0.0)
+
+
+def test_import_branch_metadata_unsplit_plateau_and_multi_reversal(tmp_path: Path) -> None:
+    from pyvar3.gui.plot_data import build_plot_series
+
+    # Unsplit mode MUST omit sweep_branch so plotting can still split double sweeps.
+    unsplit = import_legacy_csv(
+        FIXTURES / "legacy_semantic.csv",
+        LegacyCsvColumnMapping(
+            mappings=(
+                LegacyAxisRoleMapping("Gate_V", "Gate", "set_voltage"),
+                LegacyAxisRoleMapping("Drain_V", "Drain", "set_voltage"),
+                LegacyAxisRoleMapping("Drain_I", "Drain", "current"),
+            ),
+            inner_role="Gate",
+            outer_roles=("Drain",),
+            split_on_direction_change=False,
+        ),
+    )
+    assert "sweep_branch" not in unsplit.dataframe.columns
+    series_u = build_plot_series(
+        unsplit.dataframe,
+        x_col="set_Gate_V",
+        y_col="meas_Drain_I_A",
+        separate_branches=True,
+        include_legacy_unknown=True,
+    )
+    assert [s.branch for s in series_u] == ["forward", "reverse", "single"]
+
+    # Repeated turnaround [0,.5,1,1,.5,0] -> exact 3 fwd / 3 rev with zero duplicates.
+    p_plat = tmp_path / "plateau.csv"
+    p_plat.write_text(
+        "Gate_V,Drain_I\n0.0,1e-9\n0.5,1e-6\n1.0,1e-3\n1.0,9e-4\n0.5,8e-7\n0.0,1e-9\n",
+        encoding="utf-8",
+    )
+    res_plat = import_legacy_csv(
+        p_plat,
+        LegacyCsvColumnMapping(
+            mappings=(
+                LegacyAxisRoleMapping("Gate_V", "Gate", "set_voltage"),
+                LegacyAxisRoleMapping("Drain_I", "Drain", "current"),
+            ),
+            inner_role="Gate",
+            split_on_direction_change=True,
+        ),
+    )
+    assert [
+        (int(cid), list(grp["sweep_branch"].unique())[0], len(grp))
+        for cid, grp in res_plat.dataframe.groupby("chunk_id", sort=True)
+    ] == [(0, "forward", 3), (1, "reverse", 3)]
+
+    # Multi-reversal [0,1,0,1,0] -> alternating fwd / rev / fwd / rev.
+    p_osc = tmp_path / "osc.csv"
+    p_osc.write_text(
+        "Gate_V,Drain_I\n0,1e-9\n1,1e-5\n0,1e-9\n1,1e-5\n0,1e-9\n",
+        encoding="utf-8",
+    )
+    res_osc = import_legacy_csv(
+        p_osc,
+        LegacyCsvColumnMapping(
+            mappings=(
+                LegacyAxisRoleMapping("Gate_V", "Gate", "set_voltage"),
+                LegacyAxisRoleMapping("Drain_I", "Drain", "current"),
+            ),
+            inner_role="Gate",
+            split_on_direction_change=True,
+        ),
+    )
+    assert [
+        list(grp["sweep_branch"].unique())[0]
+        for _cid, grp in res_osc.dataframe.groupby("chunk_id", sort=True)
+    ] == ["forward", "reverse", "forward", "reverse"]

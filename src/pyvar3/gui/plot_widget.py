@@ -95,13 +95,13 @@ class LivePlotWidget(QWidget):
         bar.addWidget(QLabel("X"))
         self.x_combo = QComboBox()
         self.x_combo.setMinimumWidth(116)
-        self.x_combo.currentIndexChanged.connect(self._on_controls_changed)
+        self.x_combo.currentIndexChanged.connect(self._on_axis_combo_changed)
         bar.addWidget(self.x_combo)
 
         bar.addWidget(QLabel("Y"))
         self.y_combo = QComboBox()
         self.y_combo.setMinimumWidth(160)
-        self.y_combo.currentIndexChanged.connect(self._on_controls_changed)
+        self.y_combo.currentIndexChanged.connect(self._on_axis_combo_changed)
         bar.addWidget(self.y_combo)
 
         self.linear_btn = QPushButton("Linear")
@@ -206,6 +206,12 @@ class LivePlotWidget(QWidget):
         self._update_mode_buttons()
         self._refresh_plot()
         self.preferences_changed.emit()
+
+    def preferred_x_axis(self) -> str | None:
+        return self.x_combo.currentText() or self._pending_x_axis
+
+    def preferred_y_axis(self) -> str | None:
+        return self.y_combo.currentText() or self._pending_y_axis
 
     def set_axis_preferences(self, x_axis: str | None, y_axis: str | None) -> None:
         """Retain saved profile X/Y axes and apply immediately when those columns exist."""
@@ -328,6 +334,15 @@ class LivePlotWidget(QWidget):
                     self.temp_combo.setCurrentIndex(i)
                     break
         self.temp_combo.blockSignals(False)
+
+    def _on_axis_combo_changed(self) -> None:
+        x_txt = self.x_combo.currentText()
+        y_txt = self.y_combo.currentText()
+        if x_txt:
+            self._pending_x_axis = x_txt
+        if y_txt:
+            self._pending_y_axis = y_txt
+        self._on_controls_changed()
 
     def _on_controls_changed(self) -> None:
         self._refresh_plot()

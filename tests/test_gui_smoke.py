@@ -229,6 +229,7 @@ def test_gui_deferred_close_separate_recovery_bound_resource_and_modal_guards(
             latest_thermal_snapshot=lambda: None,
         )
         win._worker = fake_worker  # type: ignore[assignment]
+        win._run_settled = False
         win._active_run_resource = "sim://e5270b"
         win._active_run_thermal_resource = "sim://model335-fast"
         win._safety.mark_run_started("r1")
@@ -495,6 +496,216 @@ def test_gui_plan_editor_roundtrip_fidelity_and_plot_preferences(
             it.opts.get("symbol") == "x" and len(it.xData) == 1
             for it in plot_items
         )
+    finally:
+        win._allow_close = True
+        win.close()
+
+
+def test_gui_terminal_race_archive_isolation_exact_numerics_and_axis_persistence(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from pyvar3.experiment.plan import (
+        AcquisitionSettings,
+        ConstantBias,
+        OuterVoltageAxis,
+        ProtectionPolicy,
+        TerminalMapping,
+        ThermalPlanConfig,
+        ThermalStabilizationPolicy,
+    )
+    from pyvar3.experiment.profiles import MeasurementProfile, UiPlotPreferences
+    from pyvar3.gui.main_window import MainWindow
+    from pyvar3.instruments.capabilities import InstrumentFamily, SweepMode
+    from pyvar3.instruments.model335 import ThermalReading, ThermalSnapshot
+    from pyvar3.instruments.model335_commands import HeaterStatus, ThermalReadingStatusFlag
+    from pyvar3.instruments.safety import ShutdownReport
+    from pyvar3.storage.run_store import RunStore, SweepChunk
+
+    monkeypatch.setenv("PYVAR3_STATE_DIR", str(tmp_path / "state"))
+    win = MainWindow()
+    win.show()
+    try:
+        # CPv & CQB: 9 queued chunks (#0..#8) + run_completed while worker.is_alive()==True.
+        ok_r = ThermalReading(
+            channel="A", sensor_label="sample", temperature_k=300.0, raw_status_code=0,
+            status_flags=ThermalReadingStatusFlag(0), is_valid=True, units="K",
+            timestamp_utc="", monotonic_s=1.0, sequence_id=1,
+        )
+        snap_ok = ThermalSnapshot(
+            captured_utc="", captured_monotonic_s=1.0, sequence_id=1,
+            readings={"A": ok_r}, control_loop=1, control_channel="A",
+            setpoint_value=300.0, setpoint_units="KELVIN",
+            ramp_enabled=False, ramp_rate_k_per_min=0.0, is_ramping=False,
+            heater_range=2, heater_output_pct=5.0, heater_status=HeaterStatus.NO_ERROR,
+        )
+        alive = {"on": True}
+        win._active_run_generation = win._event_queue.reset_run_counters()
+        win._run_settled = False
+        win._worker = SimpleNamespace(  # type: ignore[assignment]
+            is_alive=lambda: alive["on"],
+            latest_thermal_snapshot=lambda: snap_ok,
+        )
+        win._active_run_resource = "sim://e5270b"
+        win._safety.mark_run_started("r_tail")
+        parsed = SimpleNamespace(raw_text="", points=(), is_complete=True)
+        for cid in range(9):
+            df_c = pd.DataFrame(
+                [
+                    {
+                        "chunk_id": cid, "point_index": 0, "is_point_valid": True,
+                        "set_Gate_V": float(cid), "meas_Drain_I_A": float(cid + 1),
+                        "status_Drain_I": "N", "valid_Drain_I": True, "comp_Drain_I": False,
+                    }
+                ]
+            )
+            win._event_queue.push_chunk(
+                SweepChunk(
+                    chunk_id=cid, outer_coords={}, constant_biases={},
+                    parsed=parsed, dataframe=df_c,  # type: ignore[arg-type]
+                    started_utc="", completed_utc="", monotonic_s=float(cid),
+                ),
+                generation=win._active_run_generation,
+            )
+        win._event_queue.push_terminal(
+            "run_completed",
+            SimpleNamespace(
+                run_dir=tmp_path / "r_tail",
+                final_state="COMPLETED",
+                shutdown_report=ShutdownReport(confirmed_safe=True, reason="ok"),
+                thermal_shutdown_report=None,
+            ),
+            generation=win._active_run_generation,
+        )
+        # Tick 1 drains 8 chunks, flushes tail chunk #8 before settling terminal, marks Stale,
+        # and re-enables toolbar even while is_alive() is still briefly True.
+        win._on_timer_tick()
+        assert win._run_settled is True
+        assert win.th_state.text() == "Stale"
+        assert all(b.isEnabled() for b in win._run_guarded_buttons)
+        assert len(win.plot_widget.current_dataframe) == 9
+
+        # Tick 2 while worker is still returning MUST keep thermal strip Stale.
+        win._on_timer_tick()
+        assert win.th_state.text() == "Stale"
+
+        # Load archive [900]; next tick MUST NOT append stale chunk #8.
+        arch_df = pd.DataFrame(
+            [
+                {
+                    "chunk_id": 8, "point_index": 0, "is_point_valid": True,
+                    "set_Gate_V": 0.0, "meas_Drain_I_A": 900.0,
+                    "status_Drain_I": "N", "valid_Drain_I": True, "comp_Drain_I": False,
+                }
+            ]
+        )
+        monkeypatch.setattr(
+            RunStore,
+            "recover",
+            staticmethod(
+                lambda _p: SimpleNamespace(
+                    dataframe=arch_df, status={"state": "COMPLETED", "expected_chunks": 1},
+                    committed_chunks=({"chunk_id": 8},), integrity_errors=(),
+                    status_valid=True, manifest_valid=True,
+                )
+            ),
+        )
+        win.load_run_directory(tmp_path / "archive")
+        alive["on"] = False
+        win._on_timer_tick()
+        assert list(win.plot_widget.current_dataframe["meas_Drain_I_A"]) == [900.0]
+
+        # CQv: pending X/Y preserved on empty-plot save, and updated when user picks new axis.
+        win.plot_widget.clear_data()
+        win.plot_widget.set_axis_preferences("reported_Gate_V", "meas_Gate_I_A")
+        assert win.plot_widget.preferred_x_axis() == "reported_Gate_V"
+        assert win.plot_widget.preferred_y_axis() == "meas_Gate_I_A"
+        df_two = pd.DataFrame(
+            [
+                {
+                    "chunk_id": 0, "point_index": 0, "is_point_valid": True,
+                    "set_Gate_V": 0.0, "reported_Gate_V": 0.0,
+                    "meas_Drain_I_A": 1e-6, "status_Drain_I": "N",
+                    "valid_Drain_I": True, "comp_Drain_I": False,
+                    "meas_Gate_I_A": 1e-9, "status_Gate_I": "N",
+                    "valid_Gate_I": True, "comp_Gate_I": False,
+                }
+            ]
+        )
+        win.plot_widget.set_dataframe(df_two)
+        win.plot_widget.x_combo.setCurrentText("set_Gate_V")
+        win.plot_widget.y_combo.setCurrentText("meas_Drain_I_A")
+        assert win.plot_widget.preferred_x_axis() == "set_Gate_V"
+        assert win.plot_widget.preferred_y_axis() == "meas_Drain_I_A"
+        win.plot_widget.set_dataframe(df_two)
+        assert win.plot_widget.x_combo.currentText() == "set_Gate_V"
+        assert win.plot_widget.y_combo.currentText() == "meas_Drain_I_A"
+
+        # Exact numeric no-op round-trip parity (no clamping/rounding).
+        plan_exact = ExperimentPlan(
+            name="exact_numerics",
+            instrument_family=InstrumentFamily.E5270B,
+            terminals=(
+                TerminalMapping("Gate", 4, measure_current=True, current_range_code=0),
+                TerminalMapping("Drain", 1, measure_current=True, current_range_code=-18),
+                TerminalMapping("Source", 2, measure_current=False),
+                TerminalMapping("Bulk", 3, measure_current=False),
+            ),
+            inner_sweep=win.plan_editor.build_plan().inner_sweep.__class__(
+                role="Gate", start_v=0.00012, stop_v=1.80004, steps=5,
+                mode=SweepMode.LINEAR_SINGLE, source_range_code=400,
+                current_compliance_a=1e-8,
+            ),
+            outer_axes=(
+                OuterVoltageAxis(role="Drain", values_v=(0.1,), source_range_code=11,
+                                 current_compliance_a=1e-2),
+            ),
+            constant_biases=(
+                ConstantBias(role="Source", voltage_v=0.0, source_range_code=11,
+                             current_compliance_a=1e-2),
+                ConstantBias(role="Bulk", voltage_v=0.0, source_range_code=11,
+                             current_compliance_a=1e-2),
+            ),
+            protection=ProtectionPolicy(
+                max_abs_voltage_by_role={"Gate": 2.0, "Drain": 2.0, "Source": 0.5, "Bulk": 0.5},
+                max_abs_current_by_role={"Gate": 1e-2, "Drain": 1e-2, "Source": 1e-2, "Bulk": 1e-2},
+                max_differential_voltage={},
+                require_explicit_compliance=True,
+            ),
+            acquisition=AcquisitionSettings(hold_s=0.0009, delay_s=0.0004),
+            thermal=ThermalPlanConfig(
+                mode="controlled_sweep",
+                setpoints_k=(4.2000004,),
+                stabilization=ThermalStabilizationPolicy(dwell_s=0.04),
+                abort_thermal_policy="disable_heater",
+            ),
+        )
+        win.plan_editor.load_plan(plan_exact)
+        rebuilt = win.plan_editor.build_plan()
+        assert rebuilt.inner_sweep.source_range_code == 400
+        assert rebuilt.inner_sweep.start_v == pytest.approx(0.00012, abs=1e-12)
+        assert rebuilt.inner_sweep.stop_v == pytest.approx(1.80004, abs=1e-12)
+        assert rebuilt.acquisition.hold_s == pytest.approx(0.0009, abs=1e-12)
+        assert rebuilt.acquisition.delay_s == pytest.approx(0.0004, abs=1e-12)
+        assert rebuilt.thermal is not None
+        assert rebuilt.thermal.stabilization.dwell_s == pytest.approx(0.04, abs=1e-12)
+        assert rebuilt.thermal.setpoints_k == (pytest.approx(4.2000004, abs=1e-12),)
+        # Confirm profile save/reload preserves pending preferences before data exists.
+        prof = MeasurementProfile(
+            name="p", plan=rebuilt,
+            ui_preferences=UiPlotPreferences(
+                y_mode="abs_log", x_axis="reported_Gate_V", y_axis="meas_Gate_I_A",
+            ),
+        )
+        p_file = tmp_path / "p.json"
+        prof.save_json_atomic(p_file)
+        win.plot_widget.clear_data()
+        win.load_profile_file(p_file, prompt_migration=False)
+        assert win.plot_widget.preferred_x_axis() == "reported_Gate_V"
+        assert win.plot_widget.preferred_y_axis() == "meas_Gate_I_A"
     finally:
         win._allow_close = True
         win.close()

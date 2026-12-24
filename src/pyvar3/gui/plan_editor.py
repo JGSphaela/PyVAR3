@@ -84,6 +84,29 @@ def _coerce_enum(enum_cls: type[Any], value: Any) -> Any:
     return enum_cls(value)
 
 
+def _parse_float_field(edit: QLineEdit, field_name: str) -> float:
+    txt = edit.text().strip()
+    if not txt:
+        raise ValueError(f"{field_name} cannot be empty")
+    return float(txt)
+
+
+def _parse_opt_float_field(edit: QLineEdit) -> float | None:
+    txt = edit.text().strip()
+    return float(txt) if txt else None
+
+
+def _parse_int_field(edit: QLineEdit, field_name: str) -> int:
+    txt = edit.text().strip()
+    if not txt:
+        raise ValueError(f"{field_name} cannot be empty")
+    return int(txt)
+
+
+def _fmt_float(val: float) -> str:
+    return f"{float(val):.12g}"
+
+
 def _make_adc_combo(value: ADCType | None = None) -> QComboBox:
     cb = QComboBox()
     cb.addItem("Default", None)
@@ -235,10 +258,10 @@ class PlanEditorWidget(QWidget):
 
         self.az_cb = QCheckBox("Auto-Zero")
         self.az_cb.toggled.connect(self._emit_changed)
-        self.hold_spin = _safe_float_spin(0.0, minimum=0.0, maximum=30.0, decimals=3, step=0.01)
-        self.hold_spin.valueChanged.connect(self._emit_changed)
-        self.delay_spin = _safe_float_spin(0.0, minimum=0.0, maximum=30.0, decimals=3, step=0.01)
-        self.delay_spin.valueChanged.connect(self._emit_changed)
+        self.hold_edit = QLineEdit("0")
+        self.hold_edit.textChanged.connect(self._emit_changed)
+        self.delay_edit = QLineEdit("0")
+        self.delay_edit.textChanged.connect(self._emit_changed)
 
         form.addRow("Plan name", self.plan_name_edit)
         form.addRow("Instrument", self.family_combo)
@@ -254,8 +277,8 @@ class PlanEditorWidget(QWidget):
         form.addRow(sec)
         form.addRow("Preset", self.preset_combo)
         form.addRow("", self.az_cb)
-        form.addRow("Hold (s)", self.hold_spin)
-        form.addRow("Delay (s)", self.delay_spin)
+        form.addRow("Hold (s)", self.hold_edit)
+        form.addRow("Delay (s)", self.delay_edit)
         return self._wrap_scroll(w)
 
     def _build_terminals_tab(self) -> QWidget:
@@ -304,8 +327,8 @@ class PlanEditorWidget(QWidget):
         form = QFormLayout()
         form.setSpacing(6)
         self.inner_role_edit = QLineEdit("Gate")
-        self.inner_start_spin = _safe_float_spin(0.0, minimum=-200, maximum=200, decimals=4)
-        self.inner_stop_spin = _safe_float_spin(1.8, minimum=-200, maximum=200, decimals=4)
+        self.inner_start_edit = QLineEdit("0")
+        self.inner_stop_edit = QLineEdit("1.8")
         self.inner_steps_spin = QSpinBox()
         self.inner_steps_spin.setRange(2, 10001)
         self.inner_steps_spin.setValue(37)
@@ -314,27 +337,25 @@ class PlanEditorWidget(QWidget):
         self.inner_mode_combo.addItem("Log single", SweepMode.LOG_SINGLE.value)
         self.inner_mode_combo.addItem("Linear double (fwd/rev)", SweepMode.LINEAR_DOUBLE.value)
         self.inner_mode_combo.addItem("Log double (fwd/rev)", SweepMode.LOG_DOUBLE.value)
-        self.inner_src_range_spin = QSpinBox()
-        self.inner_src_range_spin.setRange(0, 200)
-        self.inner_src_range_spin.setValue(11)
+        self.inner_src_range_edit = QLineEdit("11")
         self.inner_icomp_edit = QLineEdit("0.01")
         self.inner_icomp_edit.setPlaceholderText("None (omitted)")
         for sig in (
             self.inner_role_edit.textChanged,
-            self.inner_start_spin.valueChanged,
-            self.inner_stop_spin.valueChanged,
+            self.inner_start_edit.textChanged,
+            self.inner_stop_edit.textChanged,
             self.inner_steps_spin.valueChanged,
             self.inner_mode_combo.currentIndexChanged,
-            self.inner_src_range_spin.valueChanged,
+            self.inner_src_range_edit.textChanged,
             self.inner_icomp_edit.textChanged,
         ):
             sig.connect(self._emit_changed)
         form.addRow("Role", self.inner_role_edit)
-        form.addRow("Start (V)", self.inner_start_spin)
-        form.addRow("Stop (V)", self.inner_stop_spin)
+        form.addRow("Start (V)", self.inner_start_edit)
+        form.addRow("Stop (V)", self.inner_stop_edit)
         form.addRow("Steps", self.inner_steps_spin)
         form.addRow("Mode", self.inner_mode_combo)
-        form.addRow("Source range", self.inner_src_range_spin)
+        form.addRow("Source range", self.inner_src_range_edit)
         form.addRow("Icomp (A)", self.inner_icomp_edit)
         layout.addLayout(form)
 
@@ -404,16 +425,17 @@ class PlanEditorWidget(QWidget):
         self.thermal_ctrl_ch_edit = QLineEdit("A")
         self.thermal_mon_ch_edit = QLineEdit("A, B")
         self.thermal_setpoints_edit = QLineEdit("300.0")
-        self.thermal_min_k_spin = _safe_float_spin(4.0, minimum=0.1, maximum=800.0, decimals=2)
-        self.thermal_max_k_spin = _safe_float_spin(320.0, minimum=0.1, maximum=800.0, decimals=2)
-        self.thermal_ramp_spin = _safe_float_spin(10.0, minimum=0.0, maximum=100.0, decimals=2)
+        self.thermal_min_k_edit = QLineEdit("4")
+        self.thermal_max_k_edit = QLineEdit("320")
+        self.thermal_ramp_edit = QLineEdit("10")
+        self.thermal_ramp_edit.setPlaceholderText("None (unchanged)")
         self.thermal_heater_range_spin = QSpinBox()
         self.thermal_heater_range_spin.setRange(-1, 3)
         self.thermal_heater_range_spin.setSpecialValueText("Unchanged")
         self.thermal_heater_range_spin.setValue(2)
-        self.thermal_poll_spin = _safe_float_spin(0.25, minimum=0.05, maximum=60.0, decimals=2)
-        self.thermal_tol_spin = _safe_float_spin(0.2, minimum=0.001, maximum=50.0, decimals=3)
-        self.thermal_dwell_spin = _safe_float_spin(1.0, minimum=0.0, maximum=3600.0, decimals=1)
+        self.thermal_poll_edit = QLineEdit("0.25")
+        self.thermal_tol_edit = QLineEdit("0.2")
+        self.thermal_dwell_edit = QLineEdit("1")
         self.thermal_abort_policy_combo = QComboBox()
         self.thermal_abort_policy_combo.addItem("hold_current", "hold_current")
         self.thermal_abort_policy_combo.addItem(
@@ -427,13 +449,13 @@ class PlanEditorWidget(QWidget):
             self.thermal_ctrl_ch_edit,
             self.thermal_mon_ch_edit,
             self.thermal_setpoints_edit,
-            self.thermal_min_k_spin,
-            self.thermal_max_k_spin,
-            self.thermal_ramp_spin,
+            self.thermal_min_k_edit,
+            self.thermal_max_k_edit,
+            self.thermal_ramp_edit,
             self.thermal_heater_range_spin,
-            self.thermal_poll_spin,
-            self.thermal_tol_spin,
-            self.thermal_dwell_spin,
+            self.thermal_poll_edit,
+            self.thermal_tol_edit,
+            self.thermal_dwell_edit,
             self.thermal_abort_policy_combo,
         ):
             if hasattr(widget, "textChanged"):
@@ -449,13 +471,13 @@ class PlanEditorWidget(QWidget):
         form.addRow("Control channel", self.thermal_ctrl_ch_edit)
         form.addRow("Monitor channels", self.thermal_mon_ch_edit)
         form.addRow("Setpoints (K)", self.thermal_setpoints_edit)
-        form.addRow("Min limit (K)", self.thermal_min_k_spin)
-        form.addRow("Max limit (K)", self.thermal_max_k_spin)
-        form.addRow("Ramp (K/min)", self.thermal_ramp_spin)
+        form.addRow("Min limit (K)", self.thermal_min_k_edit)
+        form.addRow("Max limit (K)", self.thermal_max_k_edit)
+        form.addRow("Ramp (K/min)", self.thermal_ramp_edit)
         form.addRow("Heater range", self.thermal_heater_range_spin)
-        form.addRow("Poll interval (s)", self.thermal_poll_spin)
-        form.addRow("Tolerance (K)", self.thermal_tol_spin)
-        form.addRow("Dwell (s)", self.thermal_dwell_spin)
+        form.addRow("Poll interval (s)", self.thermal_poll_edit)
+        form.addRow("Tolerance (K)", self.thermal_tol_edit)
+        form.addRow("Dwell (s)", self.thermal_dwell_edit)
         form.addRow("Abort policy", self.thermal_abort_policy_combo)
         self._set_thermal_widgets_enabled(False)
         return self._wrap_scroll(w)
@@ -505,13 +527,13 @@ class PlanEditorWidget(QWidget):
             self.thermal_ctrl_ch_edit,
             self.thermal_mon_ch_edit,
             self.thermal_setpoints_edit,
-            self.thermal_min_k_spin,
-            self.thermal_max_k_spin,
-            self.thermal_ramp_spin,
+            self.thermal_min_k_edit,
+            self.thermal_max_k_edit,
+            self.thermal_ramp_edit,
             self.thermal_heater_range_spin,
-            self.thermal_poll_spin,
-            self.thermal_tol_spin,
-            self.thermal_dwell_spin,
+            self.thermal_poll_edit,
+            self.thermal_tol_edit,
+            self.thermal_dwell_edit,
             self.thermal_abort_policy_combo,
         ):
             w.setEnabled(enabled)
@@ -529,8 +551,8 @@ class PlanEditorWidget(QWidget):
             self._loaded_acq = AcquisitionSettings(
                 preset=preset,
                 auto_zero=tmp.auto_zero,
-                hold_s=self.hold_spin.value(),
-                delay_s=self.delay_spin.value(),
+                hold_s=_parse_float_field(self.hold_edit, "acquisition.hold_s"),
+                delay_s=_parse_float_field(self.delay_edit, "acquisition.delay_s"),
                 step_delay_s=self._loaded_acq.step_delay_s,
                 wait_source_coeff=self._loaded_acq.wait_source_coeff,
                 wait_source_offset_s=self._loaded_acq.wait_source_offset_s,
@@ -660,14 +682,14 @@ class PlanEditorWidget(QWidget):
                 self._add_terminal_row(t)
 
             self.inner_role_edit.setText(plan.inner_sweep.role)
-            self.inner_start_spin.setValue(float(plan.inner_sweep.start_v))
-            self.inner_stop_spin.setValue(float(plan.inner_sweep.stop_v))
+            self.inner_start_edit.setText(_fmt_float(plan.inner_sweep.start_v))
+            self.inner_stop_edit.setText(_fmt_float(plan.inner_sweep.stop_v))
             self.inner_steps_spin.setValue(int(plan.inner_sweep.steps))
             for i in range(self.inner_mode_combo.count()):
                 if self.inner_mode_combo.itemData(i) == plan.inner_sweep.mode.value:
                     self.inner_mode_combo.setCurrentIndex(i)
                     break
-            self.inner_src_range_spin.setValue(int(plan.inner_sweep.source_range_code))
+            self.inner_src_range_edit.setText(str(int(plan.inner_sweep.source_range_code)))
             self.inner_icomp_edit.setText(
                 ""
                 if plan.inner_sweep.current_compliance_a is None
@@ -704,8 +726,8 @@ class PlanEditorWidget(QWidget):
             if not matched_preset:
                 self.preset_combo.setCurrentIndex(self.preset_combo.count() - 1)
             self.az_cb.setChecked(bool(plan.acquisition.auto_zero))
-            self.hold_spin.setValue(float(plan.acquisition.hold_s))
-            self.delay_spin.setValue(float(plan.acquisition.delay_s))
+            self.hold_edit.setText(_fmt_float(plan.acquisition.hold_s))
+            self.delay_edit.setText(_fmt_float(plan.acquisition.delay_s))
 
             self.req_explicit_comp_cb.setChecked(plan.protection.require_explicit_compliance)
             self.allow_hv_cb.setChecked(plan.protection.allow_high_voltage_above_42v)
@@ -725,15 +747,19 @@ class PlanEditorWidget(QWidget):
                 self.limits_table.setItem(row, 0, QTableWidgetItem(r))
                 mv = plan.protection.max_abs_voltage_by_role.get(r)
                 mi = plan.protection.max_abs_current_by_role.get(r)
-                self.limits_table.setItem(row, 1, QTableWidgetItem("" if mv is None else f"{mv:g}"))
-                self.limits_table.setItem(row, 2, QTableWidgetItem("" if mi is None else f"{mi:g}"))
+                self.limits_table.setItem(
+                    row, 1, QTableWidgetItem("" if mv is None else _fmt_float(mv))
+                )
+                self.limits_table.setItem(
+                    row, 2, QTableWidgetItem("" if mi is None else _fmt_float(mi))
+                )
 
             self.diff_table.setRowCount(0)
             for pair, dv in plan.protection.max_differential_voltage.items():
                 row = self.diff_table.rowCount()
                 self.diff_table.insertRow(row)
                 self.diff_table.setItem(row, 0, QTableWidgetItem(pair))
-                self.diff_table.setItem(row, 1, QTableWidgetItem(f"{dv:g}"))
+                self.diff_table.setItem(row, 1, QTableWidgetItem(_fmt_float(dv)))
 
             if plan.thermal is not None:
                 th = plan.thermal
@@ -747,16 +773,22 @@ class PlanEditorWidget(QWidget):
                 self.thermal_loop_spin.setValue(int(th.control_loop))
                 self.thermal_ctrl_ch_edit.setText(th.control_channel)
                 self.thermal_mon_ch_edit.setText(", ".join(th.monitor_channels))
-                self.thermal_setpoints_edit.setText(", ".join(f"{t:g}" for t in th.setpoints_k))
-                self.thermal_min_k_spin.setValue(float(th.min_temp_k))
-                self.thermal_max_k_spin.setValue(float(th.max_temp_k))
-                self.thermal_ramp_spin.setValue(float(th.ramp_rate_k_per_min or 0.0))
+                self.thermal_setpoints_edit.setText(
+                    ", ".join(_fmt_float(t) for t in th.setpoints_k)
+                )
+                self.thermal_min_k_edit.setText(_fmt_float(th.min_temp_k))
+                self.thermal_max_k_edit.setText(_fmt_float(th.max_temp_k))
+                self.thermal_ramp_edit.setText(
+                    ""
+                    if th.ramp_rate_k_per_min is None
+                    else _fmt_float(th.ramp_rate_k_per_min)
+                )
                 self.thermal_heater_range_spin.setValue(
                     -1 if th.heater_range is None else int(th.heater_range)
                 )
-                self.thermal_poll_spin.setValue(float(th.poll_interval_s))
-                self.thermal_tol_spin.setValue(float(th.stabilization.tolerance_k))
-                self.thermal_dwell_spin.setValue(float(th.stabilization.dwell_s))
+                self.thermal_poll_edit.setText(_fmt_float(th.poll_interval_s))
+                self.thermal_tol_edit.setText(_fmt_float(th.stabilization.tolerance_k))
+                self.thermal_dwell_edit.setText(_fmt_float(th.stabilization.dwell_s))
                 for i in range(self.thermal_abort_policy_combo.count()):
                     if self.thermal_abort_policy_combo.itemData(i) == th.abort_thermal_policy:
                         self.thermal_abort_policy_combo.setCurrentIndex(i)
@@ -806,11 +838,13 @@ class PlanEditorWidget(QWidget):
         icomp_val: float | None = float(icomp_txt) if icomp_txt else None
         inner = InnerSweepAxis(
             role=self.inner_role_edit.text().strip(),
-            start_v=self.inner_start_spin.value(),
-            stop_v=self.inner_stop_spin.value(),
+            start_v=_parse_float_field(self.inner_start_edit, "inner_sweep.start_v"),
+            stop_v=_parse_float_field(self.inner_stop_edit, "inner_sweep.stop_v"),
             steps=self.inner_steps_spin.value(),
             mode=_coerce_enum(SweepMode, self.inner_mode_combo.currentData()),
-            source_range_code=self.inner_src_range_spin.value(),
+            source_range_code=_parse_int_field(
+                self.inner_src_range_edit, "inner_sweep.source_range_code"
+            ),
             current_compliance_a=icomp_val,
             power_compliance_w=self._loaded_inner_pcomp,
         )
@@ -895,8 +929,8 @@ class PlanEditorWidget(QWidget):
             hradc_mode=base_acq.hradc_mode,
             hradc_n=base_acq.hradc_n,
             auto_zero=self.az_cb.isChecked(),
-            hold_s=self.hold_spin.value(),
-            delay_s=self.delay_spin.value(),
+            hold_s=_parse_float_field(self.hold_edit, "acquisition.hold_s"),
+            delay_s=_parse_float_field(self.delay_edit, "acquisition.delay_s"),
             step_delay_s=base_acq.step_delay_s,
             wait_source_coeff=base_acq.wait_source_coeff,
             wait_source_offset_s=base_acq.wait_source_offset_s,
@@ -912,19 +946,23 @@ class PlanEditorWidget(QWidget):
         if self.thermal_enabled_cb.isChecked():
             base_s = self._loaded_thermal_stab
             stab = ThermalStabilizationPolicy(
-                tolerance_k=self.thermal_tol_spin.value(),
+                tolerance_k=_parse_float_field(
+                    self.thermal_tol_edit, "thermal.stabilization.tolerance_k"
+                ),
                 max_slope_k_per_min=base_s.max_slope_k_per_min,
                 slope_window_s=base_s.slope_window_s,
                 min_slope_samples=base_s.min_slope_samples,
                 min_slope_span_s=base_s.min_slope_span_s,
-                dwell_s=self.thermal_dwell_spin.value(),
+                dwell_s=_parse_float_field(
+                    self.thermal_dwell_edit, "thermal.stabilization.dwell_s"
+                ),
                 timeout_s=base_s.timeout_s,
                 max_sample_age_s=base_s.max_sample_age_s,
                 require_ramp_complete=base_s.require_ramp_complete,
                 max_consecutive_comm_errors=base_s.max_consecutive_comm_errors,
             )
             base_th = self._loaded_thermal_cfg
-            ramp = self.thermal_ramp_spin.value()
+            ramp = _parse_opt_float_field(self.thermal_ramp_edit)
             hr = self.thermal_heater_range_spin.value()
             th_mode = self.thermal_mode_combo.currentData()
             sp_txt = self.thermal_setpoints_edit.text().strip()
@@ -940,11 +978,13 @@ class PlanEditorWidget(QWidget):
                 monitor_channels=_parse_str_list(self.thermal_mon_ch_edit.text()),
                 sensor_labels=dict(base_th.sensor_labels) if base_th else {},
                 setpoints_k=setpoints_k,
-                min_temp_k=self.thermal_min_k_spin.value(),
-                max_temp_k=self.thermal_max_k_spin.value(),
-                ramp_rate_k_per_min=ramp if ramp > 0 else None,
+                min_temp_k=_parse_float_field(self.thermal_min_k_edit, "thermal.min_temp_k"),
+                max_temp_k=_parse_float_field(self.thermal_max_k_edit, "thermal.max_temp_k"),
+                ramp_rate_k_per_min=ramp,
                 heater_range=None if hr < 0 else hr,
-                poll_interval_s=self.thermal_poll_spin.value(),
+                poll_interval_s=_parse_float_field(
+                    self.thermal_poll_edit, "thermal.poll_interval_s"
+                ),
                 stabilization=stab,
                 max_chunk_sample_age_s=base_th.max_chunk_sample_age_s if base_th else 5.0,
                 missing_data_policy=base_th.missing_data_policy if base_th else "fail",

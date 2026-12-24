@@ -95,6 +95,8 @@ class _RecoveryDialog(QDialog):
         smu_fault_active: bool,
         thermal_resource: str | None,
         thermal_fault_active: bool,
+        thermal_abort_policy: str = "hold_current",
+        thermal_standby_setpoint_k: float | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -112,10 +114,17 @@ class _RecoveryDialog(QDialog):
             lbl.setObjectName("monoValue")
             layout.addWidget(lbl)
         if thermal_fault_active:
+            sp_txt = (
+                f" (standby={thermal_standby_setpoint_k:g} K)"
+                if thermal_standby_setpoint_k is not None
+                else ""
+            )
             th_lbl = QLabel(
-                f"Thermal fault resource: {thermal_resource or 'unbound Model 335'}"
+                f"Thermal fault resource: {thermal_resource or 'unbound Model 335'} · "
+                f"policy={thermal_abort_policy}{sp_txt}"
             )
             th_lbl.setObjectName("monoValue")
+            th_lbl.setWordWrap(True)
             layout.addWidget(th_lbl)
 
         self.note_edit = QLineEdit()
@@ -185,11 +194,19 @@ class MainWindow(QMainWindow):
         self._active_run_thermal_resource: str | None = None
         self._active_run_thermal_channels: tuple[str, ...] = ("A", "B")
         self._active_run_thermal_loop: int = 1
+        self._active_run_thermal_abort_policy: str = "hold_current"
+        self._active_run_thermal_standby_k: float | None = None
+        self._active_run_thermal_tolerance_k: float = 0.5
+        self._active_run_generation: int = 0
+        self._run_settled: bool = True
         self._bound_fault_resource: str | None = None
         self._bound_fault_family: InstrumentFamily | None = None
         self._bound_fault_thermal_resource: str | None = None
         self._bound_fault_thermal_channels: tuple[str, ...] = ("A", "B")
         self._bound_fault_thermal_loop: int = 1
+        self._bound_fault_thermal_abort_policy: str = "hold_current"
+        self._bound_fault_thermal_standby_k: float | None = None
+        self._bound_fault_thermal_tolerance_k: float = 0.5
         self._recovery_in_flight = False
         self._close_pending = False
         self._allow_close = False
@@ -490,8 +507,11 @@ class MainWindow(QMainWindow):
     def _append_log(self, msg: str) -> None:
         self.log_view.appendPlainText(msg)
 
-    def _is_run_active(self) -> bool:
+    def _is_worker_alive(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
+
+    def _is_run_active(self) -> bool:
+        return self._worker is not None and (not self._run_settled)
 
     def _effective_inventory(self, plan: ExperimentPlan, resource: str) -> MainframeInventory:
         canon = canonicalize_resource_name(resource)
@@ -674,6 +694,7 @@ class MainWindow(QMainWindow):
             return
         try:
             report = RunStore.recover(run_dir)
+            self._event_queue.reset_run_counters()
             self._last_run_dir = run_dir
             self.plot_widget.set_dataframe(report.dataframe, include_legacy_unknown=False)
             status = report.status if isinstance(report.status, dict) else {}
@@ -726,8 +747,8 @@ class MainWindow(QMainWindow):
                 tags=tags,
                 ui_preferences=UiPlotPreferences(
                     y_mode=self.plot_widget.y_mode,
-                    x_axis=self.plot_widget.x_combo.currentText() or None,
-                    y_axis=self.plot_widget.y_combo.currentText() or None,
+                    x_axis=self.plot_widget.preferred_x_axis(),
+                    y_axis=self.plot_widget.preferred_y_axis(),
                     show_compliance_markers=self.plot_widget.comp_cb.isChecked(),
                     show_invalid_markers=self.plot_widget.inv_cb.isChecked(),
                     separate_branches=self.plot_widget.sep_branch_cb.isChecked(),
@@ -766,6 +787,7 @@ class MainWindow(QMainWindow):
                     )
                     return
                 res = dlg.import_result
+                self._event_queue.reset_run_counters()
                 self.plot_widget.set_dataframe(res.dataframe, include_legacy_unknown=True)
                 self.progress_label.setText(f"Legacy CSV · {len(res.dataframe)} rows")
                 for w in res.warnings:
@@ -846,7 +868,8 @@ class MainWindow(QMainWindow):
             self.report_save_error(f"Launch spec error: {exc}")
             return
 
-        self._event_queue.reset_run_counters()
+        self._active_run_generation = self._event_queue.reset_run_counters()
+        self._run_settled = False
         self.plot_widget.clear_data()
         # Always clear previous run thermal readings until the new run actually polls.
         self._reset_thermal_strip()
@@ -856,16 +879,26 @@ class MainWindow(QMainWindow):
         if spec.plan.thermal is not None:
             self._active_run_thermal_channels = tuple(spec.plan.thermal.monitor_channels)
             self._active_run_thermal_loop = int(spec.plan.thermal.control_loop)
+            self._active_run_thermal_abort_policy = str(spec.plan.thermal.abort_thermal_policy)
+            self._active_run_thermal_standby_k = spec.plan.thermal.safe_standby_setpoint_k
+            self._active_run_thermal_tolerance_k = float(
+                spec.plan.thermal.stabilization.tolerance_k
+            )
         else:
             self._active_run_thermal_channels = ("A", "B")
             self._active_run_thermal_loop = 1
+            self._active_run_thermal_abort_policy = "hold_current"
+            self._active_run_thermal_standby_k = None
+            self._active_run_thermal_tolerance_k = 0.5
         self._safety.set_resource(spec.resource)
         self.progress_bar.setValue(0)
         self.progress_label.setText(f"0 / {self._last_compiled.total_curves}")
         self._safety.mark_run_started()
         self._render_safety_rail()
 
-        self._worker = SweepWorker(spec, self._event_queue)
+        self._worker = SweepWorker(
+            spec, self._event_queue, generation=self._active_run_generation
+        )
         self._worker.start()
 
     def _on_stop_after_curve(self) -> None:
@@ -892,6 +925,8 @@ class MainWindow(QMainWindow):
             smu_fault_active=snap.smu_fault_active,
             thermal_resource=th_res,
             thermal_fault_active=snap.thermal_fault_active,
+            thermal_abort_policy=self._bound_fault_thermal_abort_policy,
+            thermal_standby_setpoint_k=self._bound_fault_thermal_standby_k,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.action is None:
@@ -914,16 +949,25 @@ class MainWindow(QMainWindow):
                 self._bound_fault_thermal_channels,
                 self._bound_fault_thermal_loop,
                 self._event_queue,
+                abort_thermal_policy=self._bound_fault_thermal_abort_policy,
+                safe_standby_setpoint_k=self._bound_fault_thermal_standby_k,
+                tolerance_k=self._bound_fault_thermal_tolerance_k,
                 acknowledge_offline_note=dlg.offline_note,
             )
         elif dlg.action == "thermal_verify" and th_res:
-            self._append_log(f"Verifying Model 335 thermal recovery on {th_res}…")
+            self._append_log(
+                f"Verifying Model 335 thermal recovery on {th_res} "
+                f"(policy={self._bound_fault_thermal_abort_policy})…"
+            )
             launch_thermal_recovery_worker(
                 th_res,
                 self.plan_editor.allow_unvalidated_serial(),
                 self._bound_fault_thermal_channels,
                 self._bound_fault_thermal_loop,
                 self._event_queue,
+                abort_thermal_policy=self._bound_fault_thermal_abort_policy,
+                safe_standby_setpoint_k=self._bound_fault_thermal_standby_k,
+                tolerance_k=self._bound_fault_thermal_tolerance_k,
             )
 
     def _reset_thermal_strip(self) -> None:
@@ -1004,8 +1048,18 @@ class MainWindow(QMainWindow):
             self.progress_label.setText(f"{cur}/{tot} · {elapsed:.1f}s")
         self._safety.set_dropped_render_frames(batch.dropped_render_frames)
 
-        if self._worker is not None and self._worker.is_alive():
+        if self._worker is not None and not self._run_settled:
             self._update_thermal_strip(self._worker.latest_thermal_snapshot())
+
+        has_run_terminal = any(
+            evt.kind in ("run_completed", "run_aborted", "run_error")
+            for evt in batch.terminal_events
+        )
+        if has_run_terminal:
+            # Flush all remaining chunks of the finished run BEFORE releasing UI controls
+            # so stale queued frames can never leak into a later archive/CSV load.
+            for tail_chunk in self._event_queue.drain_chunks():
+                self.plot_widget.append_chunk_dataframe(tail_chunk.dataframe)
 
         for evt in batch.terminal_events:
             self._handle_terminal_event(evt.kind, evt.payload)
@@ -1015,7 +1069,7 @@ class MainWindow(QMainWindow):
 
         if (
             self._close_pending
-            and not self._is_run_active()
+            and not self._is_worker_alive()
             and not self._recovery_in_flight
         ):
             self._allow_close = True
@@ -1033,9 +1087,17 @@ class MainWindow(QMainWindow):
             self._bound_fault_thermal_resource = self._active_run_thermal_resource
             self._bound_fault_thermal_channels = self._active_run_thermal_channels
             self._bound_fault_thermal_loop = self._active_run_thermal_loop
+            self._bound_fault_thermal_abort_policy = (
+                str(getattr(th_sd, "policy", "") or "")
+                or self._active_run_thermal_abort_policy
+            )
+            self._bound_fault_thermal_standby_k = self._active_run_thermal_standby_k
+            self._bound_fault_thermal_tolerance_k = self._active_run_thermal_tolerance_k
 
     def _handle_terminal_event(self, kind: str, payload: Any) -> None:
         if kind == "run_completed":
+            self._run_settled = True
+            self._event_queue.discard_pending_chunks()
             self._last_run_dir = payload.run_dir
             self._safety.apply_shutdown_report(payload.shutdown_report)
             self._bind_faults_from_run_outcome(
@@ -1046,6 +1108,8 @@ class MainWindow(QMainWindow):
             self.progress_label.setText(f"{payload.final_state}")
             self._append_log(f"Completed: {payload.run_dir}")
         elif kind == "run_aborted":
+            self._run_settled = True
+            self._event_queue.discard_pending_chunks()
             sd = getattr(payload, "shutdown_report", None)
             if isinstance(sd, ShutdownReport):
                 self._safety.apply_shutdown_report(sd)
@@ -1058,6 +1122,8 @@ class MainWindow(QMainWindow):
             self.progress_label.setText("Aborted")
             self._append_log(f"Aborted: {payload}")
         elif kind == "run_error":
+            self._run_settled = True
+            self._event_queue.discard_pending_chunks()
             sd = getattr(payload, "shutdown_report", None)
             if isinstance(sd, ShutdownReport):
                 self._safety.apply_shutdown_report(sd)
@@ -1162,7 +1228,7 @@ class MainWindow(QMainWindow):
         self._render_safety_rail()
 
     def closeEvent(self, event: Any) -> None:
-        if self._allow_close or (not self._is_run_active() and not self._recovery_in_flight):
+        if self._allow_close or (not self._is_worker_alive() and not self._recovery_in_flight):
             self._timer.stop()
             super().closeEvent(event)
             return

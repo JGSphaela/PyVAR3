@@ -225,6 +225,8 @@ class TimeoutPolicy:
 class PyVisaTransport:
     """Real PyVISA transport wrapper enforcing finite timeouts and safe termination."""
 
+    is_simulated: bool = False
+
     def __init__(self, device: pyvisa.resources.MessageBasedResource, timeout_ms: float) -> None:
         self._device = device
         self.timeout_ms = timeout_ms
@@ -440,6 +442,7 @@ class VisaSessionOwner:
         on_check_owner: Callable[[str], None] | None = None,
         on_external_io: Callable[[str, bool], None] | None = None,
         on_after_open: Callable[[], None] | None = None,
+        on_configure_device: Callable[[Any], None] | None = None,
     ) -> None:
         self.resource = resource.strip()
         self.normalized_resource = normalize_resource_name(self.resource)
@@ -456,6 +459,7 @@ class VisaSessionOwner:
         self._on_check_owner = on_check_owner
         self._on_external_io = on_external_io
         self._on_after_open = on_after_open
+        self._on_configure_device = on_configure_device
         self._transport: VisaTransport | None = None
         self._generation: int = 0
         self._held_registry_keys: list[str] = []
@@ -649,6 +653,8 @@ class VisaSessionOwner:
                     transport_pyvisa = PyVisaTransport(
                         raw_res, timeout_ms=self.timeouts.command_s * 1000.0
                     )
+                    if self._on_configure_device is not None:
+                        self._on_configure_device(raw_res)
                 except BaseException:
                     if self._transport is None:
                         try:

@@ -235,6 +235,12 @@ class SweepExecutionOutcome:
     abort_latency_s: float | None = None
     abort_escalated_to_device_clear: bool = False
     instrument_errors: tuple[int, ...] = field(default_factory=tuple)
+    acquisition_s: float = 0.0
+    readback_parse_s: float = 0.0
+    acquisition_start_monotonic_s: float | None = None
+    acquisition_end_monotonic_s: float | None = None
+    acquisition_start_perf_ns: int | None = None
+    acquisition_end_perf_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +358,10 @@ class SMUInstrumentBackend(ABC):
         self._external_io_seen: bool = False
         self._bound_latch_identity: tuple[int, str, frozenset[str], int] | None = None
         self._channel_programmed_state: dict[int, tuple[int, float, float]] = {}
+        self._channel_programmed_full_state: dict[
+            int, tuple[int, float, float, int, int | None]
+        ] = {}
+        self._last_dv_elided_count: int = 0
         self._channel_attempted_nonzero: dict[int, tuple[int, float, float]] = {}
         self._channel_attempted_min_icomp: dict[int, tuple[int, float]] = {}
         self._in_verified_safe_shutdown: bool = False
@@ -527,6 +537,7 @@ class SMUInstrumentBackend(ABC):
         self._acquisition_active = False
         self._unresolved_operation = False
         self._channel_programmed_state.clear()
+        self._channel_programmed_full_state.clear()
         self._channel_attempted_nonzero.clear()
         self._channel_attempted_min_icomp.clear()
         self._no_reset_unexpected_output = False
@@ -555,6 +566,7 @@ class SMUInstrumentBackend(ABC):
         prev = self._channel_attempted_min_icomp.get(slot)
         if prev is None or ic < prev[1]:
             self._channel_attempted_min_icomp[slot] = (int(v_range), ic)
+        self._channel_programmed_full_state.pop(slot, None)
 
     @staticmethod
     def _select_pre_zero_range_and_icomp(
@@ -630,6 +642,7 @@ class SMUInstrumentBackend(ABC):
             self._initialized_session_generation = None
             self._armed_session_generation = None
             self._armed_source_spec = None
+            self._channel_programmed_full_state.clear()
             if op_name != "close":
                 self._outputs_may_be_energized = True
                 self._session_had_stimulus_or_mutation = True
@@ -650,6 +663,7 @@ class SMUInstrumentBackend(ABC):
         self._initialized_session_generation = None
         self._armed_session_generation = None
         self._armed_source_spec = None
+        self._channel_programmed_full_state.clear()
         self._io.clear()
 
     def connect(self, *, sim_asu_slots: frozenset[int] | None = None) -> None:
@@ -682,6 +696,7 @@ class SMUInstrumentBackend(ABC):
             self._acquisition_active = False
             self._unresolved_operation = False
             self._channel_programmed_state.clear()
+            self._channel_programmed_full_state.clear()
             self._channel_attempted_nonzero.clear()
             self._channel_attempted_min_icomp.clear()
             self._bound_latch_identity = None
@@ -1177,6 +1192,7 @@ class SMUInstrumentBackend(ABC):
             try:
                 self._io.write(fc.cmd_reset())
                 self._channel_programmed_state.clear()
+                self._channel_programmed_full_state.clear()
                 self._channel_attempted_nonzero.clear()
                 self._channel_attempted_min_icomp.clear()
                 _configure_init_state()
@@ -1237,6 +1253,7 @@ class SMUInstrumentBackend(ABC):
         self._armed_source_spec = None
         self._verify_outputs_off_readonly()
         self._channel_programmed_state.clear()
+        self._channel_programmed_full_state.clear()
         self._channel_attempted_nonzero.clear()
         self._channel_attempted_min_icomp.clear()
         try:
@@ -1408,6 +1425,13 @@ class SMUInstrumentBackend(ABC):
             self._raise_if_errors()
             for slot_z, state_z in pending_zero_updates.items():
                 self._channel_programmed_state[slot_z] = state_z
+                self._channel_programmed_full_state[slot_z] = (
+                    state_z[0],
+                    state_z[1],
+                    state_z[2],
+                    0,
+                    None,
+                )
                 self._channel_attempted_nonzero.pop(slot_z, None)
                 self._channel_attempted_min_icomp.pop(slot_z, None)
         if _cancelled():
@@ -1455,11 +1479,19 @@ class SMUInstrumentBackend(ABC):
         biases: Sequence[BiasCommandSpec],
         *,
         cancel_token: CancellationToken | None = None,
+        skip_unchanged: bool = False,
     ) -> None:
-        """Apply outer/constant DV voltages safely, establishing 0 V compliance first."""
+        """Apply outer/constant DV voltages safely, establishing 0 V compliance first.
+
+        When ``skip_unchanged=True`` (used by ``SweepEngine`` on curves > 0 within an
+        already-energized sweep block), slots whose verified programmed state already
+        matches voltage, range, compliance, polarity, and compliance range are elided
+        to eliminate redundant GPIB round-trips.
+        """
         self._assert_run_lease_owner("set_constant_biases")
         self._assert_no_unresolved_operation("set_constant_biases")
         self._sync_session_latch_identity()
+        self._last_dv_elided_count = 0
         if (
             not self.session.is_open
             or self._initialized_session_generation is None
@@ -1476,6 +1508,39 @@ class SMUInstrumentBackend(ABC):
         self.safety_latch.assert_can_energize()
         if _cancelled():
             return
+
+        effective_biases: list[BiasCommandSpec] = []
+        elided_count = 0
+        can_elide = skip_unchanged and not self._external_io_seen
+        for bias in biases:
+            if (
+                can_elide
+                and bias.slot not in self._channel_attempted_nonzero
+                and bias.slot not in self._channel_attempted_min_icomp
+            ):
+                cur_full = self._channel_programmed_full_state.get(bias.slot)
+                if (
+                    cur_full is not None
+                    and cur_full[0] == bias.source_range_code
+                    and math.isclose(
+                        cur_full[1], float(bias.voltage_v), rel_tol=1e-12, abs_tol=1e-15
+                    )
+                    and math.isclose(
+                        cur_full[2],
+                        float(bias.current_compliance_a),
+                        rel_tol=1e-12,
+                        abs_tol=1e-15,
+                    )
+                    and cur_full[3] == int(bias.comp_polarity)
+                    and cur_full[4] == bias.i_comp_range
+                ):
+                    elided_count += 1
+                    continue
+            effective_biases.append(bias)
+        self._last_dv_elided_count = elided_count
+        if skip_unchanged and not effective_biases:
+            return
+
         self.session.set_deadline_s(self.timeouts.command_s)
         if _cancelled():
             return
@@ -1488,8 +1553,8 @@ class SMUInstrumentBackend(ABC):
             return
         pre_zero_sent = False
         nonzero_biases: list[BiasCommandSpec] = []
-        pending_zero_updates: dict[int, tuple[int, float, float]] = {}
-        for bias in biases:
+        pending_zero_updates: dict[int, tuple[int, float, float, int, int | None]] = {}
+        for bias in effective_biases:
             if _cancelled():
                 return
             if bias.voltage_v == 0.0:
@@ -1510,6 +1575,8 @@ class SMUInstrumentBackend(ABC):
                     bias.source_range_code,
                     0.0,
                     float(bias.current_compliance_a),
+                    int(bias.comp_polarity),
+                    bias.i_comp_range,
                 )
                 pre_zero_sent = True
             else:
@@ -1536,6 +1603,8 @@ class SMUInstrumentBackend(ABC):
                         bias.source_range_code,
                         0.0,
                         float(bias.current_compliance_a),
+                        int(bias.comp_polarity),
+                        bias.i_comp_range,
                     )
                     pre_zero_sent = True
                 nonzero_biases.append(bias)
@@ -1543,8 +1612,9 @@ class SMUInstrumentBackend(ABC):
             return
         if pre_zero_sent and nonzero_biases:
             self._raise_if_errors()
-            for slot_z, state_z in pending_zero_updates.items():
-                self._channel_programmed_state[slot_z] = state_z
+            for slot_z, state_full_z in pending_zero_updates.items():
+                self._channel_programmed_state[slot_z] = state_full_z[:3]
+                self._channel_programmed_full_state[slot_z] = state_full_z
                 self._channel_attempted_nonzero.pop(slot_z, None)
                 self._channel_attempted_min_icomp.pop(slot_z, None)
             pending_zero_updates.clear()
@@ -1560,6 +1630,7 @@ class SMUInstrumentBackend(ABC):
                 float(bias.voltage_v),
                 float(bias.current_compliance_a),
             )
+            self._channel_programmed_full_state.pop(bias.slot, None)
             self._io.write(
                 fc.cmd_force_voltage(
                     channel=bias.slot,
@@ -1574,8 +1645,9 @@ class SMUInstrumentBackend(ABC):
         if _cancelled():
             return
         self._raise_if_errors()
-        for slot_z, state_z in pending_zero_updates.items():
-            self._channel_programmed_state[slot_z] = state_z
+        for slot_z, state_full_z in pending_zero_updates.items():
+            self._channel_programmed_state[slot_z] = state_full_z[:3]
+            self._channel_programmed_full_state[slot_z] = state_full_z
             self._channel_attempted_nonzero.pop(slot_z, None)
             self._channel_attempted_min_icomp.pop(slot_z, None)
         for bias in written_nonzero:
@@ -1583,6 +1655,13 @@ class SMUInstrumentBackend(ABC):
                 bias.source_range_code,
                 float(bias.voltage_v),
                 float(bias.current_compliance_a),
+            )
+            self._channel_programmed_full_state[bias.slot] = (
+                bias.source_range_code,
+                float(bias.voltage_v),
+                float(bias.current_compliance_a),
+                int(bias.comp_polarity),
+                bias.i_comp_range,
             )
             self._channel_attempted_nonzero.pop(bias.slot, None)
             self._channel_attempted_min_icomp.pop(bias.slot, None)
@@ -1722,6 +1801,8 @@ class SMUInstrumentBackend(ABC):
         self._reset_abort_tracking()
 
         def _pre_xe_cancel_outcome() -> SweepExecutionOutcome:
+            now_c = time.monotonic()
+            now_perf_ns = time.perf_counter_ns()
             return SweepExecutionOutcome(
                 parsed=parse_sweep_response("", parse_schema, raw_bytes=b""),
                 aborted_by_user=True,
@@ -1732,6 +1813,10 @@ class SMUInstrumentBackend(ABC):
                 abort_readback_error=None,
                 abort_latency_s=0.0,
                 abort_escalated_to_device_clear=False,
+                acquisition_start_monotonic_s=now_c,
+                acquisition_end_monotonic_s=now_c,
+                acquisition_start_perf_ns=now_perf_ns,
+                acquisition_end_perf_ns=now_perf_ns,
             )
 
         if token.is_cancelled:
@@ -1759,6 +1844,7 @@ class SMUInstrumentBackend(ABC):
         )
 
         start_t = time.monotonic()
+        start_perf_ns = time.perf_counter_ns()
         sweep_deadline = start_t + self.timeouts.sweep_s
         aborted_by_user = False
         abort_attempted_in_try = False
@@ -1844,9 +1930,12 @@ class SMUInstrumentBackend(ABC):
                             _exc.append(exc)
                         except BaseException as fatal_exc:
                             _fatal.append(fatal_exc)
-                            _changed, listeners = _tok._transition_active_abort(
+                            _abort_tok = getattr(_tok, "_parent_token", None) or _tok
+                            _changed, listeners = _abort_tok._transition_active_abort(
                                 type(fatal_exc).__name__
                             )
+                            if _abort_tok is not _tok:
+                                _tok._transition_active_abort(type(fatal_exc).__name__)
                             if listeners:
                                 try:
                                     threading.Thread(
@@ -1933,6 +2022,9 @@ class SMUInstrumentBackend(ABC):
 
         if aborted_by_user:
             self._interrupt_active_operation()
+            readback_t0 = time.monotonic()
+            readback_perf_ns = time.perf_counter_ns()
+            abort_acquisition_s = max(0.0, readback_t0 - start_t)
             if not self._last_abort_command_ack or self._last_abort_fatal_stb_errors:
                 self._armed_session_generation = None
                 self._armed_source_spec = None
@@ -1987,6 +2079,12 @@ class SMUInstrumentBackend(ABC):
                     abort_readback_error=err_summary,
                     abort_latency_s=self._last_abort_latency_s,
                     abort_escalated_to_device_clear=self._last_abort_escalated,
+                    acquisition_s=abort_acquisition_s,
+                    readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+                    acquisition_start_monotonic_s=start_t,
+                    acquisition_end_monotonic_s=readback_t0,
+                    acquisition_start_perf_ns=start_perf_ns,
+                    acquisition_end_perf_ns=readback_perf_ns,
                 )
 
             try:
@@ -2100,10 +2198,19 @@ class SMUInstrumentBackend(ABC):
                 abort_latency_s=self._last_abort_latency_s,
                 abort_escalated_to_device_clear=self._last_abort_escalated,
                 instrument_errors=readback.instrument_errors,
+                acquisition_s=abort_acquisition_s,
+                readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+                acquisition_start_monotonic_s=start_t,
+                acquisition_end_monotonic_s=readback_t0,
+                acquisition_start_perf_ns=start_perf_ns,
+                acquisition_end_perf_ns=readback_perf_ns,
             )
 
         # Normal XE completion (or WM 2 auto-abort code 227): keep _unresolved_operation
         # active through error query, NUB?, payload readback, post-read STB, and parsing.
+        readback_t0 = time.monotonic()
+        readback_perf_ns = time.perf_counter_ns()
+        acquisition_s = max(0.0, readback_t0 - start_t)
         all_codes: list[int] = []
         auto_aborted = False
         readback_anomalies: list[str] = []
@@ -2383,6 +2490,12 @@ class SMUInstrumentBackend(ABC):
             expected_points=parse_schema.expected_points,
             auto_aborted_by_instrument=auto_aborted,
             instrument_errors=tuple(all_codes),
+            acquisition_s=acquisition_s,
+            readback_parse_s=max(0.0, time.monotonic() - readback_t0),
+            acquisition_start_monotonic_s=start_t,
+            acquisition_end_monotonic_s=readback_t0,
+            acquisition_start_perf_ns=start_perf_ns,
+            acquisition_end_perf_ns=readback_perf_ns,
         )
 
     def _interrupt_active_operation(self) -> None:
@@ -2996,6 +3109,7 @@ class SMUInstrumentBackend(ABC):
                             latch_safe = False
                     if not unsafe_closed and latch_safe:
                         self._channel_programmed_state.clear()
+                        self._channel_programmed_full_state.clear()
                         self._channel_attempted_nonzero.clear()
                         report = ShutdownReport(
                             confirmed_safe=False,
@@ -3021,6 +3135,7 @@ class SMUInstrumentBackend(ABC):
                         self._acquisition_active = False
                         self._unresolved_operation = False
                         self._channel_programmed_state.clear()
+                        self._channel_programmed_full_state.clear()
                         self._channel_attempted_nonzero.clear()
                         self._channel_attempted_min_icomp.clear()
                         closed_trans = tuple(
@@ -3418,6 +3533,7 @@ class SMUInstrumentBackend(ABC):
                         self._acquisition_active = False
                         self._unresolved_operation = False
                         self._channel_programmed_state.clear()
+                        self._channel_programmed_full_state.clear()
                         self._channel_attempted_nonzero.clear()
                         self._channel_attempted_min_icomp.clear()
                         self._cl_attempted_gen = None

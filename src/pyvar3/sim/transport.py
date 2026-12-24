@@ -73,6 +73,8 @@ class FaultInjectionConfig:
 class MockVisaTransport:
     """In-memory VisaTransport backed by a stateful instrument emulator."""
 
+    is_simulated: bool = True
+
     def __init__(
         self,
         emulator: object,

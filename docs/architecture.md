@@ -67,4 +67,6 @@ PyVARError
 
 ## Hardware Qualification Boundary
 
-Live VISA communication on physical E5270B/B1500 hardware requires Phase B verification on the Windows lab PC (`pyvar3 probe`, `pyvar3 hil-resistor --confirm-sacrificial-load`, `pyvar3 capture-golden`, and matched reference transistor sweeps). Thermal control (Lakeshore Model 335) and PySide6/`pyqtgraph` GUI integration are scheduled for subsequent milestones.
+Live VISA communication on physical E5270B/B1500 hardware requires Phase B verification on the Windows lab PC (`pyvar3 probe`, `pyvar3 hil-resistor --confirm-sacrificial-load`, `pyvar3 capture-golden`, `pyvar3 benchmark --confirm-sacrificial-load`, and matched reference transistor sweeps against EasyEXPERT). Lake Shore Model 335 thermal acquisition (`src/pyvar3/instruments/model335*.py`, `src/pyvar3/thermal/stabilization.py`, `sim://model335`) is verified offline against simulated thermal dynamics and requires live Model 335 hardware validation before unattended cryogenic sweeps. PySide6/`pyqtgraph` GUI integration is scheduled for PR 3 (`#11`).
+
+See [var2_feasibility.md](var2_feasibility.md) for the EasyEXPERT parity protocol and independent Cartesian `VAR2` analysis.

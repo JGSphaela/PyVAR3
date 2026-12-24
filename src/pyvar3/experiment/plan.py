@@ -6,11 +6,13 @@ import json
 import math
 from collections.abc import Collection, Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import FrozenInstanceError, dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pyvar3.exceptions import PlanValidationError
+from pyvar3.experiment.presets import ACQUISITION_PRESET_SPECS, parse_acquisition_preset
 from pyvar3.instruments.capabilities import (
     ADCType,
     InstrumentFamily,
@@ -19,6 +21,16 @@ from pyvar3.instruments.capabilities import (
 )
 
 EXPERIMENT_SCHEMA_VERSION = 2
+
+class _UnsetSentinel(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Any = _UnsetSentinel.UNSET
+
+
+class _ImplicitInt(int):
+    """Int subclass marking preset/default-populated values across dataclass replace()."""
 
 _PLAN_ALLOWED_KEYS = frozenset(
     {
@@ -31,6 +43,7 @@ _PLAN_ALLOWED_KEYS = frozenset(
         "constant_biases",
         "protection",
         "acquisition",
+        "thermal",
         "metadata",
     }
 )
@@ -88,8 +101,13 @@ _PROTECTION_ALLOWED_KEYS = frozenset(
 )
 _ACQUISITION_ALLOWED_KEYS = frozenset(
     {
+        "preset",
         "adc_mode",
         "adc_n",
+        "hsadc_mode",
+        "hsadc_n",
+        "hradc_mode",
+        "hradc_n",
         "auto_zero",
         "hold_s",
         "delay_s",
@@ -103,6 +121,48 @@ _ACQUISITION_ALLOWED_KEYS = frozenset(
         "timestamps_enabled",
         "output_format",
     }
+)
+_THERMAL_STAB_ALLOWED_KEYS = frozenset(
+    {
+        "tolerance_k",
+        "max_slope_k_per_min",
+        "slope_window_s",
+        "min_slope_samples",
+        "min_slope_span_s",
+        "dwell_s",
+        "timeout_s",
+        "max_sample_age_s",
+        "require_ramp_complete",
+        "max_consecutive_comm_errors",
+    }
+)
+_THERMAL_ALLOWED_KEYS = frozenset(
+    {
+        "mode",
+        "control_loop",
+        "control_channel",
+        "monitor_channels",
+        "sensor_labels",
+        "setpoints_k",
+        "min_temp_k",
+        "max_temp_k",
+        "ramp_rate_k_per_min",
+        "heater_range",
+        "poll_interval_s",
+        "stabilization",
+        "max_chunk_sample_age_s",
+        "missing_data_policy",
+        "drift_during_sweep_policy",
+        "abort_thermal_policy",
+        "safe_standby_setpoint_k",
+    }
+)
+_VALID_THERMAL_MODES = frozenset({"monitor_only", "controlled_sweep"})
+_VALID_THERMAL_CHANNELS = frozenset({"A", "B"})
+_VALID_MISSING_DATA_POLICIES = frozenset({"fail", "mark_invalid"})
+_VALID_DRIFT_POLICIES = frozenset({"fail", "pause_and_restabilize", "mark_invalid"})
+_VALID_ABORT_THERMAL_POLICIES = frozenset(
+    {"hold_current", "restore_safe_setpoint", "disable_heater"}
 )
 
 
@@ -182,7 +242,7 @@ class TerminalMapping:
     measure_voltage: bool = False
     current_range_code: int = 0
     voltage_range_code: int = 0
-    adc_type: ADCType = ADCType.HSADC
+    adc_type: ADCType | None = None
     filter_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -193,7 +253,7 @@ class TerminalMapping:
             "measure_voltage": self.measure_voltage,
             "current_range_code": self.current_range_code,
             "voltage_range_code": self.voltage_range_code,
-            "adc_type": int(self.adc_type),
+            "adc_type": int(self.adc_type) if self.adc_type is not None else None,
             "filter_enabled": self.filter_enabled,
         }
 
@@ -201,11 +261,15 @@ class TerminalMapping:
     def from_dict(cls, d: dict[str, Any], idx: int = 0) -> TerminalMapping:
         ctx = f"terminals[{idx}]"
         _reject_unknown_keys(d, _TERMINAL_ALLOWED_KEYS, ctx)
-        adc_raw = _req_int(d, "adc_type", ctx) if "adc_type" in d else int(ADCType.HSADC)
-        try:
-            adc = ADCType(adc_raw)
-        except ValueError as exc:
-            raise PlanValidationError([f"{ctx}.adc_type invalid: {adc_raw}"]) from exc
+        adc: ADCType | None
+        if "adc_type" not in d or d["adc_type"] is None:
+            adc = None
+        else:
+            adc_raw = _req_int(d, "adc_type", ctx)
+            try:
+                adc = ADCType(adc_raw)
+            except ValueError as exc:
+                raise PlanValidationError([f"{ctx}.adc_type invalid: {adc_raw}"]) from exc
         role = _req_str(d, "role", ctx)
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in role):
             raise PlanValidationError(
@@ -578,13 +642,12 @@ class ProtectionPolicy:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class AcquisitionSettings:
-    """Explicit ADC, timing, wait, auto-abort, and output format parameters."""
+    """Explicit ADC, preset, per-ADC integration, timing, wait, auto-abort, and format settings."""
 
-    adc_mode: int = 0
-    adc_n: int = 1
-    auto_zero: bool = False
+    adc_mode: int = _UNSET  # type: ignore[assignment]
+    adc_n: int = _UNSET  # type: ignore[assignment]
     hold_s: float = 0.0
     delay_s: float = 0.0
     step_delay_s: float = 0.0
@@ -596,24 +659,162 @@ class AcquisitionSettings:
     post_sweep_state: int = 1  # 1 = start value, 2 = stop value
     timestamps_enabled: bool = False
     output_format: int | None = None
+    preset: str | None = None
+    hsadc_mode: int | None = None
+    hsadc_n: int | None = None
+    hradc_mode: int | None = None
+    hradc_n: int | None = None
+    _legacy_adc_mode_explicit: bool = field(default=False, repr=False, compare=True)
+    _legacy_adc_n_explicit: bool = field(default=False, repr=False, compare=True)
+    _auto_zero_override: Any = field(default=_UNSET, repr=False, compare=False)
+    _auto_zero_resolved: bool = field(default=False, init=False, repr=False, compare=True)
+
+    def __init__(
+        self,
+        adc_mode: int = _UNSET,  # type: ignore[assignment]
+        adc_n: int = _UNSET,  # type: ignore[assignment]
+        auto_zero: Any = _UNSET,
+        hold_s: float = 0.0,
+        delay_s: float = 0.0,
+        step_delay_s: float = 0.0,
+        wait_source_coeff: float = 1.0,
+        wait_source_offset_s: float = 0.0,
+        wait_meas_coeff: float = 1.0,
+        wait_meas_offset_s: float = 0.0,
+        auto_abort_on_compliance: bool = True,
+        post_sweep_state: int = 1,
+        timestamps_enabled: bool = False,
+        output_format: int | None = None,
+        preset: str | None = None,
+        hsadc_mode: int | None = None,
+        hsadc_n: int | None = None,
+        hradc_mode: int | None = None,
+        hradc_n: int | None = None,
+        _legacy_adc_mode_explicit: bool = False,
+        _legacy_adc_n_explicit: bool = False,
+        _auto_zero_override: Any = _UNSET,
+    ) -> None:
+        raw_mode = adc_mode
+        raw_n = adc_n
+        mode_explicit = raw_mode is not _UNSET and not isinstance(raw_mode, _ImplicitInt)
+        n_explicit = raw_n is not _UNSET and not isinstance(raw_n, _ImplicitInt)
+        az_override = auto_zero if auto_zero is not _UNSET else _auto_zero_override
+
+        spec = None
+        norm_preset = preset
+        if preset is not None:
+            try:
+                parsed_preset = parse_acquisition_preset(preset)
+                if parsed_preset is not None:
+                    spec = ACQUISITION_PRESET_SPECS[parsed_preset]
+                    norm_preset = parsed_preset.value
+            except ValueError:
+                spec = None
+
+        eff_az = (
+            az_override
+            if az_override is not _UNSET
+            else (spec.auto_zero if spec is not None else False)
+        )
+        object.__setattr__(self, "adc_mode", raw_mode if mode_explicit else _ImplicitInt(0))
+        object.__setattr__(self, "adc_n", raw_n if n_explicit else _ImplicitInt(1))
+        object.__setattr__(self, "hold_s", hold_s)
+        object.__setattr__(self, "delay_s", delay_s)
+        object.__setattr__(self, "step_delay_s", step_delay_s)
+        object.__setattr__(self, "wait_source_coeff", wait_source_coeff)
+        object.__setattr__(self, "wait_source_offset_s", wait_source_offset_s)
+        object.__setattr__(self, "wait_meas_coeff", wait_meas_coeff)
+        object.__setattr__(self, "wait_meas_offset_s", wait_meas_offset_s)
+        object.__setattr__(self, "auto_abort_on_compliance", auto_abort_on_compliance)
+        object.__setattr__(self, "post_sweep_state", post_sweep_state)
+        object.__setattr__(self, "timestamps_enabled", timestamps_enabled)
+        object.__setattr__(self, "output_format", output_format)
+        object.__setattr__(self, "preset", norm_preset)
+        object.__setattr__(
+            self, "hsadc_mode", None if isinstance(hsadc_mode, _ImplicitInt) else hsadc_mode
+        )
+        object.__setattr__(
+            self, "hsadc_n", None if isinstance(hsadc_n, _ImplicitInt) else hsadc_n
+        )
+        object.__setattr__(
+            self, "hradc_mode", None if isinstance(hradc_mode, _ImplicitInt) else hradc_mode
+        )
+        object.__setattr__(
+            self, "hradc_n", None if isinstance(hradc_n, _ImplicitInt) else hradc_n
+        )
+        object.__setattr__(self, "_legacy_adc_mode_explicit", mode_explicit)
+        object.__setattr__(self, "_legacy_adc_n_explicit", n_explicit)
+        object.__setattr__(self, "_auto_zero_override", az_override)
+        object.__setattr__(self, "_auto_zero_resolved", eff_az)
+
+        # Populate per-ADC fields from preset unless legacy adc_mode/adc_n explicitly override.
+        if spec is not None and not (mode_explicit or n_explicit):
+            if self.hsadc_mode is None:
+                object.__setattr__(self, "hsadc_mode", _ImplicitInt(spec.hsadc_mode))
+            if self.hsadc_n is None:
+                object.__setattr__(self, "hsadc_n", _ImplicitInt(spec.hsadc_n))
+            if self.hradc_mode is None:
+                object.__setattr__(self, "hradc_mode", _ImplicitInt(spec.hradc_mode))
+            if self.hradc_n is None:
+                object.__setattr__(self, "hradc_n", _ImplicitInt(spec.hradc_n))
+
+    @property
+    def auto_zero(self) -> bool:
+        return self._auto_zero_resolved
+
+    @auto_zero.setter
+    def auto_zero(self, _value: Any) -> None:
+        raise FrozenInstanceError("cannot assign to field 'auto_zero'")
+
+    @property
+    def _auto_zero_explicit(self) -> bool:
+        return self._auto_zero_override is not _UNSET
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "adc_mode": self.adc_mode,
-            "adc_n": self.adc_n,
-            "auto_zero": self.auto_zero,
-            "hold_s": self.hold_s,
-            "delay_s": self.delay_s,
-            "step_delay_s": self.step_delay_s,
-            "wait_source_coeff": self.wait_source_coeff,
-            "wait_source_offset_s": self.wait_source_offset_s,
-            "wait_meas_coeff": self.wait_meas_coeff,
-            "wait_meas_offset_s": self.wait_meas_offset_s,
-            "auto_abort_on_compliance": self.auto_abort_on_compliance,
-            "post_sweep_state": self.post_sweep_state,
-            "timestamps_enabled": self.timestamps_enabled,
-            "output_format": self.output_format,
-        }
+        def _strict_int_override(field_name: str, value: Any) -> int:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise PlanValidationError(
+                    [f"acquisition.{field_name} must be an integer, got {value!r}"]
+                )
+            return int(value)
+
+        out: dict[str, Any] = {}
+        if self._legacy_adc_mode_explicit:
+            out["adc_mode"] = _strict_int_override("adc_mode", self.adc_mode)
+        if self._legacy_adc_n_explicit:
+            out["adc_n"] = _strict_int_override("adc_n", self.adc_n)
+        if self._auto_zero_explicit:
+            if not isinstance(self.auto_zero, bool):
+                raise PlanValidationError(
+                    [f"acquisition.auto_zero must be a boolean, got {self.auto_zero!r}"]
+                )
+            out["auto_zero"] = self.auto_zero
+        out.update(
+            {
+                "hold_s": self.hold_s,
+                "delay_s": self.delay_s,
+                "step_delay_s": self.step_delay_s,
+                "wait_source_coeff": self.wait_source_coeff,
+                "wait_source_offset_s": self.wait_source_offset_s,
+                "wait_meas_coeff": self.wait_meas_coeff,
+                "wait_meas_offset_s": self.wait_meas_offset_s,
+                "auto_abort_on_compliance": self.auto_abort_on_compliance,
+                "post_sweep_state": self.post_sweep_state,
+                "timestamps_enabled": self.timestamps_enabled,
+                "output_format": self.output_format,
+            }
+        )
+        if self.preset is not None:
+            out["preset"] = self.preset
+        if self.hsadc_mode is not None and not isinstance(self.hsadc_mode, _ImplicitInt):
+            out["hsadc_mode"] = _strict_int_override("hsadc_mode", self.hsadc_mode)
+        if self.hsadc_n is not None and not isinstance(self.hsadc_n, _ImplicitInt):
+            out["hsadc_n"] = _strict_int_override("hsadc_n", self.hsadc_n)
+        if self.hradc_mode is not None and not isinstance(self.hradc_mode, _ImplicitInt):
+            out["hradc_mode"] = _strict_int_override("hradc_mode", self.hradc_mode)
+        if self.hradc_n is not None and not isinstance(self.hradc_n, _ImplicitInt):
+            out["hradc_n"] = _strict_int_override("hradc_n", self.hradc_n)
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> AcquisitionSettings:
@@ -622,45 +823,343 @@ class AcquisitionSettings:
         out_fmt = d.get("output_format")
         if out_fmt is not None and (isinstance(out_fmt, bool) or not isinstance(out_fmt, int)):
             raise PlanValidationError([f"{ctx}.output_format must be int or null"])
-        return cls(
-            adc_mode=_req_int(d, "adc_mode", ctx) if "adc_mode" in d else 0,
-            adc_n=_req_int(d, "adc_n", ctx) if "adc_n" in d else 1,
-            auto_zero=_req_bool(d, "auto_zero", ctx, default=False),
-            hold_s=(
+
+        raw_preset = d.get("preset")
+        preset_str: str | None = None
+        if raw_preset is not None:
+            try:
+                parsed_preset = parse_acquisition_preset(raw_preset)
+                preset_str = parsed_preset.value if parsed_preset is not None else None
+            except ValueError as exc:
+                raise PlanValidationError([str(exc)]) from exc
+
+        def _opt_int(key: str) -> int | None:
+            if key not in d or d[key] is None:
+                return None
+            return _req_int(d, key, ctx)
+
+        kwargs: dict[str, Any] = {
+            "preset": preset_str,
+            "hsadc_mode": _opt_int("hsadc_mode"),
+            "hsadc_n": _opt_int("hsadc_n"),
+            "hradc_mode": _opt_int("hradc_mode"),
+            "hradc_n": _opt_int("hradc_n"),
+            "hold_s": (
                 _req_finite_float(d, "hold_s", ctx) if "hold_s" in d else 0.0
-            ),  # type: ignore[arg-type]
-            delay_s=(
+            ),
+            "delay_s": (
                 _req_finite_float(d, "delay_s", ctx) if "delay_s" in d else 0.0
-            ),  # type: ignore[arg-type]
-            step_delay_s=(
+            ),
+            "step_delay_s": (
                 _req_finite_float(d, "step_delay_s", ctx) if "step_delay_s" in d else 0.0
-            ),  # type: ignore[arg-type]
-            wait_source_coeff=(
+            ),
+            "wait_source_coeff": (
                 _req_finite_float(d, "wait_source_coeff", ctx)
                 if "wait_source_coeff" in d
                 else 1.0
-            ),  # type: ignore[arg-type]
-            wait_source_offset_s=(
+            ),
+            "wait_source_offset_s": (
                 _req_finite_float(d, "wait_source_offset_s", ctx)
                 if "wait_source_offset_s" in d
                 else 0.0
-            ),  # type: ignore[arg-type]
-            wait_meas_coeff=(
+            ),
+            "wait_meas_coeff": (
                 _req_finite_float(d, "wait_meas_coeff", ctx)
                 if "wait_meas_coeff" in d
                 else 1.0
-            ),  # type: ignore[arg-type]
-            wait_meas_offset_s=(
+            ),
+            "wait_meas_offset_s": (
                 _req_finite_float(d, "wait_meas_offset_s", ctx)
                 if "wait_meas_offset_s" in d
                 else 0.0
-            ),  # type: ignore[arg-type]
-            auto_abort_on_compliance=_req_bool(
+            ),
+            "auto_abort_on_compliance": _req_bool(
                 d, "auto_abort_on_compliance", ctx, default=True
             ),
-            post_sweep_state=_req_int(d, "post_sweep_state", ctx) if "post_sweep_state" in d else 1,
-            timestamps_enabled=_req_bool(d, "timestamps_enabled", ctx, default=False),
-            output_format=out_fmt,
+            "post_sweep_state": _req_int(d, "post_sweep_state", ctx)
+            if "post_sweep_state" in d
+            else 1,
+            "timestamps_enabled": _req_bool(d, "timestamps_enabled", ctx, default=False),
+            "output_format": out_fmt,
+        }
+        if "adc_mode" in d:
+            kwargs["adc_mode"] = _req_int(d, "adc_mode", ctx)
+        if "adc_n" in d:
+            kwargs["adc_n"] = _req_int(d, "adc_n", ctx)
+        if "auto_zero" in d:
+            kwargs["auto_zero"] = _req_bool(d, "auto_zero", ctx)
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class ThermalStabilizationPolicy:
+    """Criteria requiring continuous error and slope compliance across the full dwell interval."""
+
+    tolerance_k: float = 0.1
+    max_slope_k_per_min: float = 0.05
+    slope_window_s: float = 30.0
+    min_slope_samples: int = 3
+    min_slope_span_s: float | None = None
+    dwell_s: float = 60.0
+    timeout_s: float = 1800.0
+    max_sample_age_s: float = 5.0
+    require_ramp_complete: bool = True
+    max_consecutive_comm_errors: int = 3
+
+    def resolved_min_slope_span_s(self) -> float:
+        if self.min_slope_span_s is not None:
+            return float(self.min_slope_span_s)
+        return min(float(self.slope_window_s) * 0.5, float(self.dwell_s))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tolerance_k": self.tolerance_k,
+            "max_slope_k_per_min": self.max_slope_k_per_min,
+            "slope_window_s": self.slope_window_s,
+            "min_slope_samples": self.min_slope_samples,
+            "min_slope_span_s": self.min_slope_span_s,
+            "dwell_s": self.dwell_s,
+            "timeout_s": self.timeout_s,
+            "max_sample_age_s": self.max_sample_age_s,
+            "require_ramp_complete": self.require_ramp_complete,
+            "max_consecutive_comm_errors": self.max_consecutive_comm_errors,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ThermalStabilizationPolicy:
+        ctx = "thermal.stabilization"
+        _reject_unknown_keys(d, _THERMAL_STAB_ALLOWED_KEYS, ctx)
+        return cls(
+            tolerance_k=(
+                _req_finite_float(d, "tolerance_k", ctx) if "tolerance_k" in d else 0.1
+            ),  # type: ignore[arg-type]
+            max_slope_k_per_min=(
+                _req_finite_float(d, "max_slope_k_per_min", ctx)
+                if "max_slope_k_per_min" in d
+                else 0.05
+            ),  # type: ignore[arg-type]
+            slope_window_s=(
+                _req_finite_float(d, "slope_window_s", ctx) if "slope_window_s" in d else 30.0
+            ),  # type: ignore[arg-type]
+            min_slope_samples=(
+                _req_int(d, "min_slope_samples", ctx) if "min_slope_samples" in d else 3
+            ),
+            min_slope_span_s=_req_finite_float(d, "min_slope_span_s", ctx, allow_none=True),
+            dwell_s=(
+                _req_finite_float(d, "dwell_s", ctx) if "dwell_s" in d else 60.0
+            ),  # type: ignore[arg-type]
+            timeout_s=(
+                _req_finite_float(d, "timeout_s", ctx) if "timeout_s" in d else 1800.0
+            ),  # type: ignore[arg-type]
+            max_sample_age_s=(
+                _req_finite_float(d, "max_sample_age_s", ctx) if "max_sample_age_s" in d else 5.0
+            ),  # type: ignore[arg-type]
+            require_ramp_complete=_req_bool(d, "require_ramp_complete", ctx, default=True),
+            max_consecutive_comm_errors=(
+                _req_int(d, "max_consecutive_comm_errors", ctx)
+                if "max_consecutive_comm_errors" in d
+                else 3
+            ),
+        )
+
+
+def _default_sensor_labels() -> dict[str, str]:
+    return {"A": "cryostat_sensor_A", "B": "cryostat_sensor_B"}
+
+
+@dataclass(frozen=True)
+class ThermalPlanConfig:
+    """Optional Lake Shore Model 335 monitoring or controlled-temperature sweep configuration."""
+
+    mode: Literal["monitor_only", "controlled_sweep"] = "monitor_only"
+    control_loop: int = 1
+    control_channel: Literal["A", "B"] = "A"
+    monitor_channels: tuple[str, ...] = ("A", "B")
+    sensor_labels: dict[str, str] = field(default_factory=_default_sensor_labels)
+    setpoints_k: tuple[float, ...] = ()
+    min_temp_k: float = 2.0
+    max_temp_k: float = 400.0
+    ramp_rate_k_per_min: float | None = None
+    heater_range: int | None = None
+    poll_interval_s: float = 0.5
+    stabilization: ThermalStabilizationPolicy = field(default_factory=ThermalStabilizationPolicy)
+    max_chunk_sample_age_s: float = 5.0
+    missing_data_policy: Literal["fail", "mark_invalid"] = "fail"
+    drift_during_sweep_policy: Literal["fail", "pause_and_restabilize", "mark_invalid"] = "fail"
+    abort_thermal_policy: Literal[
+        "hold_current", "restore_safe_setpoint", "disable_heater"
+    ] = "hold_current"
+    safe_standby_setpoint_k: float | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.monitor_channels, (tuple, str, bytes, bytearray, Mapping))
+            and isinstance(self.monitor_channels, Iterable)
+        ):
+            object.__setattr__(self, "monitor_channels", tuple(self.monitor_channels))
+        if (
+            not isinstance(self.setpoints_k, (tuple, str, bytes, bytearray, Mapping))
+            and isinstance(self.setpoints_k, Iterable)
+        ):
+            object.__setattr__(self, "setpoints_k", tuple(self.setpoints_k))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "control_loop": self.control_loop,
+            "control_channel": self.control_channel,
+            "monitor_channels": list(self.monitor_channels),
+            "sensor_labels": dict(self.sensor_labels),
+            "setpoints_k": list(self.setpoints_k),
+            "min_temp_k": self.min_temp_k,
+            "max_temp_k": self.max_temp_k,
+            "ramp_rate_k_per_min": self.ramp_rate_k_per_min,
+            "heater_range": self.heater_range,
+            "poll_interval_s": self.poll_interval_s,
+            "stabilization": self.stabilization.to_dict(),
+            "max_chunk_sample_age_s": self.max_chunk_sample_age_s,
+            "missing_data_policy": self.missing_data_policy,
+            "drift_during_sweep_policy": self.drift_during_sweep_policy,
+            "abort_thermal_policy": self.abort_thermal_policy,
+            "safe_standby_setpoint_k": self.safe_standby_setpoint_k,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ThermalPlanConfig:
+        ctx = "thermal"
+        _reject_unknown_keys(d, _THERMAL_ALLOWED_KEYS, ctx)
+        mode = _req_str(d, "mode", ctx) if "mode" in d else "monitor_only"
+        if mode not in _VALID_THERMAL_MODES:
+            raise PlanValidationError(
+                [f"{ctx}.mode must be one of {sorted(_VALID_THERMAL_MODES)}, got {mode!r}"]
+            )
+        ctrl_ch = _req_str(d, "control_channel", ctx) if "control_channel" in d else "A"
+        ctrl_ch_u = ctrl_ch.upper()
+        if ctrl_ch_u not in _VALID_THERMAL_CHANNELS:
+            raise PlanValidationError(
+                [f"{ctx}.control_channel must be 'A' or 'B', got {ctrl_ch!r}"]
+            )
+
+        mon_raw = d.get("monitor_channels", ["A", "B"])
+        if not isinstance(mon_raw, list) or not mon_raw:
+            raise PlanValidationError([f"{ctx}.monitor_channels must be a non-empty list"])
+        mon_chs: list[str] = []
+        for idx, ch in enumerate(mon_raw):
+            if not isinstance(ch, str) or ch.strip().upper() not in _VALID_THERMAL_CHANNELS:
+                raise PlanValidationError(
+                    [f"{ctx}.monitor_channels[{idx}] must be 'A' or 'B', got {ch!r}"]
+                )
+            cu = ch.strip().upper()
+            if cu not in mon_chs:
+                mon_chs.append(cu)
+
+        labels_raw = d.get("sensor_labels")
+        if labels_raw is None:
+            labels = _default_sensor_labels()
+        else:
+            if not isinstance(labels_raw, dict):
+                raise PlanValidationError([f"{ctx}.sensor_labels must be an object"])
+            labels = {}
+            for k, v in labels_raw.items():
+                if not isinstance(k, str) or k.strip().upper() not in _VALID_THERMAL_CHANNELS:
+                    raise PlanValidationError([f"{ctx}.sensor_labels has invalid channel {k!r}"])
+                if not isinstance(v, str) or not v.strip():
+                    raise PlanValidationError(
+                        [f"{ctx}.sensor_labels[{k!r}] must be a non-empty string"]
+                    )
+                labels[k.strip().upper()] = v.strip()
+
+        sp_raw = d.get("setpoints_k", [])
+        if not isinstance(sp_raw, list):
+            raise PlanValidationError([f"{ctx}.setpoints_k must be a list of numbers"])
+        setpoints: list[float] = []
+        for idx, sp in enumerate(sp_raw):
+            if isinstance(sp, bool) or not isinstance(sp, (int, float)):
+                raise PlanValidationError([f"{ctx}.setpoints_k[{idx}] must be numeric"])
+            fv = float(sp)
+            if not math.isfinite(fv):
+                raise PlanValidationError([f"{ctx}.setpoints_k[{idx}] must be finite"])
+            setpoints.append(fv)
+
+        missing_pol = (
+            _req_str(d, "missing_data_policy", ctx) if "missing_data_policy" in d else "fail"
+        )
+        if missing_pol not in _VALID_MISSING_DATA_POLICIES:
+            raise PlanValidationError(
+                [
+                    f"{ctx}.missing_data_policy must be one of "
+                    f"{sorted(_VALID_MISSING_DATA_POLICIES)}, got {missing_pol!r}"
+                ]
+            )
+        drift_pol = (
+            _req_str(d, "drift_during_sweep_policy", ctx)
+            if "drift_during_sweep_policy" in d
+            else "fail"
+        )
+        if drift_pol not in _VALID_DRIFT_POLICIES:
+            raise PlanValidationError(
+                [
+                    f"{ctx}.drift_during_sweep_policy must be one of "
+                    f"{sorted(_VALID_DRIFT_POLICIES)}, got {drift_pol!r}"
+                ]
+            )
+        abort_pol = (
+            _req_str(d, "abort_thermal_policy", ctx)
+            if "abort_thermal_policy" in d
+            else "hold_current"
+        )
+        if abort_pol not in _VALID_ABORT_THERMAL_POLICIES:
+            raise PlanValidationError(
+                [
+                    f"{ctx}.abort_thermal_policy must be one of "
+                    f"{sorted(_VALID_ABORT_THERMAL_POLICIES)}, got {abort_pol!r}"
+                ]
+            )
+
+        stab_raw = d.get("stabilization")
+        stab = (
+            ThermalStabilizationPolicy.from_dict(stab_raw)
+            if stab_raw is not None
+            else ThermalStabilizationPolicy()
+        )
+        heater_rng_raw = d.get("heater_range")
+        if heater_rng_raw is not None and (
+            isinstance(heater_rng_raw, bool) or not isinstance(heater_rng_raw, int)
+        ):
+            raise PlanValidationError([f"{ctx}.heater_range must be an int or null"])
+
+        return cls(
+            mode=mode,  # type: ignore[arg-type]
+            control_loop=_req_int(d, "control_loop", ctx) if "control_loop" in d else 1,
+            control_channel=ctrl_ch_u,  # type: ignore[arg-type]
+            monitor_channels=tuple(mon_chs),
+            sensor_labels=labels,
+            setpoints_k=tuple(setpoints),
+            min_temp_k=(
+                _req_finite_float(d, "min_temp_k", ctx) if "min_temp_k" in d else 2.0
+            ),  # type: ignore[arg-type]
+            max_temp_k=(
+                _req_finite_float(d, "max_temp_k", ctx) if "max_temp_k" in d else 400.0
+            ),  # type: ignore[arg-type]
+            ramp_rate_k_per_min=_req_finite_float(
+                d, "ramp_rate_k_per_min", ctx, allow_none=True
+            ),
+            heater_range=heater_rng_raw,
+            poll_interval_s=(
+                _req_finite_float(d, "poll_interval_s", ctx) if "poll_interval_s" in d else 0.5
+            ),  # type: ignore[arg-type]
+            stabilization=stab,
+            max_chunk_sample_age_s=(
+                _req_finite_float(d, "max_chunk_sample_age_s", ctx)
+                if "max_chunk_sample_age_s" in d
+                else 5.0
+            ),  # type: ignore[arg-type]
+            missing_data_policy=missing_pol,  # type: ignore[arg-type]
+            drift_during_sweep_policy=drift_pol,  # type: ignore[arg-type]
+            abort_thermal_policy=abort_pol,  # type: ignore[arg-type]
+            safe_standby_setpoint_k=_req_finite_float(
+                d, "safe_standby_setpoint_k", ctx, allow_none=True
+            ),
         )
 
 
@@ -690,11 +1189,12 @@ class ExperimentPlan:
     acquisition: AcquisitionSettings = field(default_factory=AcquisitionSettings)
     outer_axes: tuple[OuterVoltageAxis, ...] = ()
     constant_biases: tuple[ConstantBias, ...] = ()
+    thermal: ThermalPlanConfig | None = None
     schema_version: int = EXPERIMENT_SCHEMA_VERSION
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "name": self.name,
             "instrument_family": self.instrument_family.value,
@@ -706,6 +1206,9 @@ class ExperimentPlan:
             "acquisition": self.acquisition.to_dict(),
             "metadata": dict(self.metadata),
         }
+        if self.thermal is not None:
+            out["thermal"] = self.thermal.to_dict()
+        return out
 
     @classmethod
     def from_json(cls, raw_text: str, *, source_desc: str = "plan JSON") -> ExperimentPlan:
@@ -795,6 +1298,13 @@ class ExperimentPlan:
         acq_raw = d.get("acquisition", {})
         acquisition = AcquisitionSettings.from_dict(acq_raw)
 
+        thermal_raw = d.get("thermal")
+        thermal: ThermalPlanConfig | None = None
+        if thermal_raw is not None:
+            if not isinstance(thermal_raw, dict):
+                raise PlanValidationError(["plan.thermal must be an object or null"])
+            thermal = ThermalPlanConfig.from_dict(thermal_raw)
+
         meta_raw = d.get("metadata", {})
         if not isinstance(meta_raw, dict):
             raise PlanValidationError(["plan.metadata must be an object"])
@@ -809,5 +1319,6 @@ class ExperimentPlan:
             constant_biases=constant_biases,
             protection=protection,
             acquisition=acquisition,
+            thermal=thermal,
             metadata=dict(meta_raw),
         )

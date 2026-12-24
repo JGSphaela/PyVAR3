@@ -94,6 +94,26 @@ class StorageError(PyVARError):
     """Durable RunStore write, commit, or integrity recovery failure."""
 
 
+class ThermalError(PyVARError):
+    """Base exception for Lake Shore Model 335 / thermal subsystem errors."""
+
+
+class ThermalConfigurationError(ThermalError):
+    """Invalid thermal plan, sensor/unit mismatch, loop mismatch, or TLIMIT violation."""
+
+
+class ThermalFaultError(ThermalError):
+    """Sensor alarm (RDGST?), heater fault (HTRST?), comm loss, or unrecoverable thermal drift."""
+
+
+class ThermalTimeoutError(ThermalError):
+    """Thermal ramp, settle, or continuous dwell exceeded its finite timeout."""
+
+
+class ThermalStaleReadingError(ThermalError):
+    """Cached thermal reading exceeded max allowed age or was unavailable."""
+
+
 class MeasurementAbortedError(PyVARError):
     """Measurement stopped due to user abort or graceful cancellation."""
 

@@ -11,7 +11,13 @@ from pyvar3.exceptions import PlanValidationError, SafetyViolationError
 from pyvar3.experiment.plan import (
     EXPERIMENT_SCHEMA_VERSION,
     ExperimentPlan,
+    ThermalPlanConfig,
     resolve_differential_key,
+)
+from pyvar3.experiment.presets import (
+    ResolvedAcquisitionProfile,
+    parse_acquisition_preset,
+    resolve_acquisition_profile,
 )
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.base import BiasCommandSpec, ChannelSetupSpec, SweepExecutionConfig
@@ -100,6 +106,8 @@ class CurvePointSet:
     outer_coords: dict[str, float]
     constant_biases: dict[str, float]
     bias_commands: tuple[BiasCommandSpec, ...]
+    temperature_setpoint_k: float | None = None
+    temperature_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,8 @@ class CompiledExperimentPlan:
     simultaneous_measurement_reasons: tuple[str, ...]
     preview_commands: tuple[str, ...]
     warnings: tuple[str, ...]
+    acquisition_profile: ResolvedAcquisitionProfile | None = None
+    temperature_setpoints_k: tuple[float, ...] = ()
 
     @property
     def total_curves(self) -> int:
@@ -131,6 +141,7 @@ class CompiledExperimentPlan:
         outer_by_role = {ax.role: ax for ax in self.plan.outer_axes}
         const_by_role = {cb.role: cb for cb in self.plan.constant_biases}
         bias_by_slot = {b.slot: b for b in self.curves[0].bias_commands} if self.curves else {}
+        profile = self.acquisition_profile
 
         channels: list[dict[str, Any]] = []
         for term in self.plan.terminals:
@@ -172,7 +183,14 @@ class CompiledExperimentPlan:
                 )
                 src_pcomp = None
 
-            if term.adc_type == ADCType.HSADC:
+            if profile is not None:
+                resolved_adc = profile.terminal_adcs[term.role]
+                adc_source = profile.terminal_adc_sources[term.role]
+            else:
+                resolved_adc = term.adc_type if term.adc_type is not None else ADCType.HSADC
+                adc_source = "override" if term.adc_type is not None else "default"
+
+            if resolved_adc == ADCType.HSADC:
                 adc_mode = self.execution_config.hsadc_mode
                 adc_n = self.execution_config.hsadc_n
             else:
@@ -208,8 +226,9 @@ class CompiledExperimentPlan:
                     ),
                     "source_compliance_a": src_icomp,
                     "power_compliance_w": src_pcomp,
-                    "adc_type": term.adc_type.name,
-                    "adc_type_code": int(term.adc_type),
+                    "adc_type": resolved_adc.name,
+                    "adc_type_code": int(resolved_adc),
+                    "adc_source": adc_source,
                     "adc_integration_mode": adc_mode,
                     "adc_integration_mode_name": _ADC_INTEGRATION_MODE_NAMES.get(
                         adc_mode, str(adc_mode)
@@ -222,12 +241,26 @@ class CompiledExperimentPlan:
         return channels
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        eff_acq = (
+            self.acquisition_profile.to_dict()
+            if self.acquisition_profile is not None
+            else {
+                "preset": None,
+                "hsadc_mode": self.execution_config.hsadc_mode,
+                "hsadc_n": self.execution_config.hsadc_n,
+                "hradc_mode": self.execution_config.hradc_mode,
+                "hradc_n": self.execution_config.hradc_n,
+                "auto_zero": self.execution_config.auto_zero,
+            }
+        )
+        out: dict[str, Any] = {
             "schema_version": self.plan.schema_version,
             "name": self.plan.name,
             "instrument_family": self.inventory.family.value,
             "fmt": self.execution_config.fmt,
             "fmt_mode": self.execution_config.fmt_mode,
+            "acquisition_preset": eff_acq["preset"],
+            "effective_acquisition": eff_acq,
             "role_to_slot": dict(self.role_to_slot),
             "measured_slots": list(self.execution_config.mm_channels),
             "channels": self._channel_provenance(),
@@ -239,6 +272,146 @@ class CompiledExperimentPlan:
             "preview_commands": list(self.preview_commands),
             "warnings": list(self.warnings),
         }
+        if self.plan.thermal is not None:
+            th = self.plan.thermal
+            out["thermal"] = {
+                "mode": th.mode,
+                "control_loop": th.control_loop,
+                "control_channel": th.control_channel,
+                "monitor_channels": list(th.monitor_channels),
+                "sensor_labels": dict(th.sensor_labels),
+                "setpoints_k": list(self.temperature_setpoints_k),
+                "abort_thermal_policy": th.abort_thermal_policy,
+                "drift_during_sweep_policy": th.drift_during_sweep_policy,
+                "missing_data_policy": th.missing_data_policy,
+                "junction_temperature_measured": False,
+            }
+        return out
+
+
+def _validate_thermal_config(
+    th: ThermalPlanConfig,
+    errors: list[str],
+    safety_errors: list[str],
+) -> None:
+    if th.mode not in ("monitor_only", "controlled_sweep"):
+        errors.append(f"thermal.mode invalid: {th.mode!r}")
+    if isinstance(th.control_loop, bool) or th.control_loop not in (1, 2):
+        errors.append(f"thermal.control_loop must be 1 or 2, got {th.control_loop!r}")
+    if th.control_channel not in ("A", "B"):
+        errors.append(f"thermal.control_channel must be 'A' or 'B', got {th.control_channel!r}")
+    if not th.monitor_channels or any(ch not in ("A", "B") for ch in th.monitor_channels):
+        errors.append(
+            f"thermal.monitor_channels must be a non-empty subset of ('A', 'B'), "
+            f"got {th.monitor_channels!r}"
+        )
+    if th.mode == "controlled_sweep" and th.control_channel not in th.monitor_channels:
+        errors.append(
+            f"thermal.control_channel {th.control_channel!r} must be included in "
+            f"monitor_channels {list(th.monitor_channels)}"
+        )
+
+    def _pos_finite(val: Any, label: str, *, allow_zero: bool = False) -> float | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            errors.append(f"{label} must be a finite number, got {val!r}")
+            return None
+        fv = float(val)
+        if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
+            op = ">= 0" if allow_zero else "> 0"
+            errors.append(f"{label} must be finite {op}, got {val!r}")
+            return None
+        return fv
+
+    min_t = _pos_finite(th.min_temp_k, "thermal.min_temp_k")
+    max_t = _pos_finite(th.max_temp_k, "thermal.max_temp_k")
+    if min_t is not None and max_t is not None and min_t >= max_t:
+        errors.append(f"thermal.min_temp_k ({min_t}) must be < max_temp_k ({max_t})")
+
+    _pos_finite(th.poll_interval_s, "thermal.poll_interval_s")
+    _pos_finite(th.max_chunk_sample_age_s, "thermal.max_chunk_sample_age_s")
+
+    if th.ramp_rate_k_per_min is not None:
+        rr = _pos_finite(th.ramp_rate_k_per_min, "thermal.ramp_rate_k_per_min")
+        if rr is not None and not (0.1 <= rr <= 100.0):
+            errors.append(
+                f"thermal.ramp_rate_k_per_min must be in 0.1..100.0 K/min, got {rr}"
+            )
+    if th.heater_range is not None and (
+        isinstance(th.heater_range, bool) or th.heater_range not in (0, 1, 2, 3)
+    ):
+        errors.append(f"thermal.heater_range must be 0..3 or null, got {th.heater_range!r}")
+
+    if th.mode == "controlled_sweep":
+        if not th.setpoints_k:
+            errors.append("thermal.setpoints_k must be non-empty in 'controlled_sweep' mode")
+        for idx, sp in enumerate(th.setpoints_k):
+            sp_v = _pos_finite(sp, f"thermal.setpoints_k[{idx}]")
+            if sp_v is not None and min_t is not None and max_t is not None:
+                if not (min_t <= sp_v <= max_t):
+                    safety_errors.append(
+                        f"thermal.setpoints_k[{idx}]={sp_v} K outside allowed bounds "
+                        f"[{min_t}, {max_t}] K"
+                    )
+    elif th.setpoints_k:
+        errors.append("thermal.setpoints_k must be empty in 'monitor_only' mode")
+
+    if th.abort_thermal_policy not in ("hold_current", "restore_safe_setpoint", "disable_heater"):
+        errors.append(f"thermal.abort_thermal_policy invalid: {th.abort_thermal_policy!r}")
+    if th.abort_thermal_policy == "restore_safe_setpoint":
+        if th.safe_standby_setpoint_k is None:
+            errors.append(
+                "thermal.safe_standby_setpoint_k is required when "
+                "abort_thermal_policy='restore_safe_setpoint'"
+            )
+        else:
+            sb = _pos_finite(th.safe_standby_setpoint_k, "thermal.safe_standby_setpoint_k")
+            if sb is not None and min_t is not None and max_t is not None:
+                if not (min_t <= sb <= max_t):
+                    safety_errors.append(
+                        f"thermal.safe_standby_setpoint_k={sb} K outside allowed bounds "
+                        f"[{min_t}, {max_t}] K"
+                    )
+
+    if th.missing_data_policy not in ("fail", "mark_invalid"):
+        errors.append(f"thermal.missing_data_policy invalid: {th.missing_data_policy!r}")
+    if th.drift_during_sweep_policy not in ("fail", "pause_and_restabilize", "mark_invalid"):
+        errors.append(
+            f"thermal.drift_during_sweep_policy invalid: {th.drift_during_sweep_policy!r}"
+        )
+
+    stab = th.stabilization
+    _pos_finite(stab.tolerance_k, "thermal.stabilization.tolerance_k")
+    _pos_finite(stab.max_slope_k_per_min, "thermal.stabilization.max_slope_k_per_min")
+    sw = _pos_finite(stab.slope_window_s, "thermal.stabilization.slope_window_s")
+    if isinstance(stab.min_slope_samples, bool) or stab.min_slope_samples < 2:
+        errors.append(
+            f"thermal.stabilization.min_slope_samples must be int >= 2, "
+            f"got {stab.min_slope_samples!r}"
+        )
+    if stab.min_slope_span_s is not None:
+        span = _pos_finite(
+            stab.min_slope_span_s, "thermal.stabilization.min_slope_span_s", allow_zero=True
+        )
+        if span is not None and sw is not None and span > sw:
+            errors.append(
+                f"thermal.stabilization.min_slope_span_s ({span}) must be <= slope_window_s ({sw})"
+            )
+    _pos_finite(stab.dwell_s, "thermal.stabilization.dwell_s", allow_zero=True)
+    _pos_finite(stab.timeout_s, "thermal.stabilization.timeout_s")
+    _pos_finite(stab.max_sample_age_s, "thermal.stabilization.max_sample_age_s")
+    if not isinstance(stab.require_ramp_complete, bool):
+        errors.append(
+            f"thermal.stabilization.require_ramp_complete must be a bool, "
+            f"got {stab.require_ramp_complete!r}"
+        )
+    if (
+        isinstance(stab.max_consecutive_comm_errors, bool)
+        or stab.max_consecutive_comm_errors < 1
+    ):
+        errors.append(
+            "thermal.stabilization.max_consecutive_comm_errors must be int >= 1, "
+            f"got {stab.max_consecutive_comm_errors!r}"
+        )
 
 
 class PlanCompiler:
@@ -398,7 +571,7 @@ class PlanCompiler:
                     f"Slot {term.slot} ({cap.module_type.value}) does not support voltage meas "
                     f"range code {term.voltage_range_code}"
                 )
-            if (
+            if term.adc_type is not None and (
                 isinstance(term.adc_type, bool)
                 or not isinstance(term.adc_type, int)
                 or term.adc_type not in (int(ADCType.HSADC), int(ADCType.HRADC))
@@ -406,19 +579,6 @@ class PlanCompiler:
                 errors.append(
                     f"Terminal {term.role!r} adc_type invalid: {term.adc_type!r}"
                 )
-            else:
-                if term.adc_type == ADCType.HRADC and not (
-                    cap.supports_hradc and canon_cap.supports_hradc
-                ):
-                    errors.append(
-                        f"Slot {term.slot} ({cap.module_type.value}) does not support HRADC"
-                    )
-                if term.adc_type == ADCType.HSADC and not (
-                    cap.supports_hsadc and canon_cap.supports_hsadc
-                ):
-                    errors.append(
-                        f"Slot {term.slot} ({cap.module_type.value}) does not support HSADC"
-                    )
 
             role_to_term[term.role] = term
             role_to_slot[term.role] = term.slot
@@ -555,10 +715,21 @@ class PlanCompiler:
             errors.append(f"acquisition.adc_mode must be an int, got {acq.adc_mode!r}")
         if isinstance(acq.adc_n, bool) or not isinstance(acq.adc_n, int):
             errors.append(f"acquisition.adc_n must be an int, got {acq.adc_n!r}")
+        if acq.preset is not None:
+            try:
+                parse_acquisition_preset(acq.preset)
+            except ValueError as exc:
+                errors.append(str(exc))
+        for opt_name in ("hsadc_mode", "hsadc_n", "hradc_mode", "hradc_n"):
+            oval = getattr(acq, opt_name)
+            if oval is not None and (isinstance(oval, bool) or not isinstance(oval, int)):
+                errors.append(f"acquisition.{opt_name} must be an int or null, got {oval!r}")
         for bname in ("auto_zero", "auto_abort_on_compliance", "timestamps_enabled"):
             bval = getattr(acq, bname)
             if not isinstance(bval, bool):
                 errors.append(f"acquisition.{bname} must be a bool, got {bval!r}")
+        if plan.thermal is not None:
+            _validate_thermal_config(plan.thermal, errors, safety_errors)
         time_limits: tuple[tuple[str, float], ...] = (
             ("hold_s", 655.35),
             ("delay_s", 65.535),
@@ -1024,8 +1195,30 @@ class PlanCompiler:
                 ]
             )
 
+        try:
+            acq_profile = resolve_acquisition_profile(acq, plan.terminals)
+        except ValueError as exc:
+            raise PlanValidationError([str(exc)]) from exc
+
+        for term in plan.terminals:
+            resolved_adc = acq_profile.terminal_adcs[term.role]
+            cap = inventory.slots[term.slot]
+            canon_cap = slot_caps[term.slot]
+            if resolved_adc == ADCType.HRADC and not (
+                cap.supports_hradc and canon_cap.supports_hradc
+            ):
+                raise PlanValidationError(
+                    [f"Slot {term.slot} ({cap.module_type.value}) does not support HRADC"]
+                )
+            if resolved_adc == ADCType.HSADC and not (
+                cap.supports_hsadc and canon_cap.supports_hsadc
+            ):
+                raise PlanValidationError(
+                    [f"Slot {term.slot} ({cap.module_type.value}) does not support HSADC"]
+                )
+
         sim_reasons: list[str] = []
-        if any(t.adc_type != ADCType.HSADC for t in measured_terms):
+        if any(acq_profile.terminal_adcs[t.role] != ADCType.HSADC for t in measured_terms):
             sim_reasons.append(
                 "Simultaneous measurement requires HSADC (AAD ch,0) on all measured slots"
             )
@@ -1042,7 +1235,7 @@ class PlanCompiler:
         channel_setups = tuple(
             ChannelSetupSpec(
                 slot=t.slot,
-                adc_type=t.adc_type,
+                adc_type=acq_profile.terminal_adcs[t.role],
                 cmm_mode=(2 if t.measure_voltage else 1),
                 current_range_code=t.current_range_code,
                 voltage_range_code=t.voltage_range_code,
@@ -1053,10 +1246,8 @@ class PlanCompiler:
             for t in plan.terminals
         )
 
-        # Resolve HSADC vs HRADC AIT parameters only for ADCs used by measured terminals.
-        used_adcs = {t.adc_type for t in measured_terms}
-        hsadc_mode, hsadc_n = (acq.adc_mode, acq.adc_n) if ADCType.HSADC in used_adcs else (0, 1)
-        hradc_mode, hradc_n = (acq.adc_mode, acq.adc_n) if ADCType.HRADC in used_adcs else (0, 6)
+        hsadc_mode, hsadc_n = acq_profile.hsadc_mode, acq_profile.hsadc_n
+        hradc_mode, hradc_n = acq_profile.hradc_mode, acq_profile.hradc_n
 
         # Validate AIT parameters via command builder upfront.
         try:
@@ -1118,7 +1309,7 @@ class PlanCompiler:
             hsadc_n=hsadc_n,
             hradc_mode=hradc_mode,
             hradc_n=hradc_n,
-            auto_zero=acq.auto_zero,
+            auto_zero=acq_profile.auto_zero,
             wait_source_coeff=acq.wait_source_coeff,
             wait_source_offset_s=acq.wait_source_offset_s,
             wait_meas_coeff=acq.wait_meas_coeff,
@@ -1141,12 +1332,15 @@ class PlanCompiler:
             family=inventory.family,
         )
 
-        curves: list[CurvePointSet] = []
+        voltage_curves: list[
+            tuple[dict[str, float], dict[str, float], tuple[BiasCommandSpec, ...]]
+        ] = []
+        const_vals = {r: v for r, (v, _, _) in const_map.items()}
         if outer_grids:
             outer_roles = [og[0] for og in outer_grids]
             outer_value_lists = [og[1] for og in outer_grids]
             outer_ranges = {og[0]: og[2] for og in outer_grids}
-            for c_idx, combo in enumerate(itertools.product(*outer_value_lists)):
+            for combo in itertools.product(*outer_value_lists):
                 o_coords = dict(zip(outer_roles, combo))
                 bias_cmds: list[BiasCommandSpec] = []
                 for role in outer_roles:
@@ -1168,14 +1362,7 @@ class PlanCompiler:
                             current_compliance_a=effective_icomp_by_role[c_role],
                         )
                     )
-                curves.append(
-                    CurvePointSet(
-                        curve_index=c_idx,
-                        outer_coords=o_coords,
-                        constant_biases={r: v for r, (v, _, _) in const_map.items()},
-                        bias_commands=tuple(bias_cmds),
-                    )
-                )
+                voltage_curves.append((o_coords, dict(const_vals), tuple(bias_cmds)))
         else:
             bias_cmds = [
                 BiasCommandSpec(
@@ -1186,14 +1373,39 @@ class PlanCompiler:
                 )
                 for c_role, (c_v, c_rng, _c_ic) in const_map.items()
             ]
-            curves.append(
-                CurvePointSet(
-                    curve_index=0,
-                    outer_coords={},
-                    constant_biases={r: v for r, (v, _, _) in const_map.items()},
-                    bias_commands=tuple(bias_cmds),
+            voltage_curves.append(({}, dict(const_vals), tuple(bias_cmds)))
+
+        temp_setpoints: tuple[float, ...] = (
+            tuple(float(t) for t in plan.thermal.setpoints_k)
+            if plan.thermal is not None and plan.thermal.mode == "controlled_sweep"
+            else ()
+        )
+        curves: list[CurvePointSet] = []
+        if temp_setpoints:
+            c_idx = 0
+            for t_idx, sp_k in enumerate(temp_setpoints):
+                for o_coords, c_biases, b_cmds in voltage_curves:
+                    curves.append(
+                        CurvePointSet(
+                            curve_index=c_idx,
+                            outer_coords=dict(o_coords),
+                            constant_biases=dict(c_biases),
+                            bias_commands=b_cmds,
+                            temperature_setpoint_k=sp_k,
+                            temperature_index=t_idx,
+                        )
+                    )
+                    c_idx += 1
+        else:
+            for c_idx, (o_coords, c_biases, b_cmds) in enumerate(voltage_curves):
+                curves.append(
+                    CurvePointSet(
+                        curve_index=c_idx,
+                        outer_coords=dict(o_coords),
+                        constant_biases=dict(c_biases),
+                        bias_commands=b_cmds,
+                    )
                 )
-            )
 
         # Build exact preview command trace.
         preview = _build_preview_commands(exec_cfg, curves[0].bias_commands if curves else ())
@@ -1210,6 +1422,8 @@ class PlanCompiler:
             simultaneous_measurement_reasons=tuple(sim_reasons),
             preview_commands=preview,
             warnings=tuple(warnings),
+            acquisition_profile=acq_profile,
+            temperature_setpoints_k=temp_setpoints,
         )
 
 

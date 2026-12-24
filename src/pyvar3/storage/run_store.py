@@ -36,6 +36,7 @@ from pyvar3.experiment.plan import (
     OuterVoltageAxis,
     TerminalMapping,
 )
+from pyvar3.experiment.presets import resolve_acquisition_profile
 from pyvar3.instruments import flex_commands as fc
 from pyvar3.instruments.capabilities import (
     ASU_ELIGIBLE_MODULE_TYPES,
@@ -75,6 +76,7 @@ class SweepChunk:
     started_utc: str
     completed_utc: str
     monotonic_s: float
+    thermal_context: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -161,9 +163,17 @@ def _validate_forensic_only_record(rec: dict[str, Any]) -> str | None:
 
 
 def _csv_col_dtypes(cols: Sequence[str]) -> dict[str, Any]:
-    return {
-        col: str for col in cols if col.startswith("status_") or col == "timestamp_utc"
-    }
+    dtypes: dict[str, Any] = {}
+    for col in cols:
+        if (
+            col.startswith("status_")
+            or col == "timestamp_utc"
+            or (col.startswith("temp_") and (col.endswith("_status") or col.endswith("_utc")))
+        ):
+            dtypes[col] = str
+        elif col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+            dtypes[col] = "boolean"
+    return dtypes
 
 
 def _validate_status_metadata(
@@ -729,11 +739,25 @@ def _build_fallback_curves(
             outer_lists.append(vals)
 
     if not outer_roles:
-        return {0: ({}, const_biases)}
-    return {
-        idx: (dict(zip(outer_roles, combo)), dict(const_biases))
-        for idx, combo in enumerate(itertools.product(*outer_lists))
-    }
+        voltage_combos: list[tuple[dict[str, float], dict[str, float]]] = [({}, const_biases)]
+    else:
+        voltage_combos = [
+            (dict(zip(outer_roles, combo)), dict(const_biases))
+            for combo in itertools.product(*outer_lists)
+        ]
+
+    th_raw = req_plan.get("thermal")
+    if isinstance(th_raw, dict) and th_raw.get("mode") == "controlled_sweep":
+        sp_raw = th_raw.get("setpoints_k")
+        if isinstance(sp_raw, list) and sp_raw:
+            out: dict[int, tuple[dict[str, float], dict[str, float]]] = {}
+            idx = 0
+            for _sp in sp_raw:
+                for o_coords, c_biases in voltage_combos:
+                    out[idx] = (dict(o_coords), dict(c_biases))
+                    idx += 1
+            return out
+    return {idx: pair for idx, pair in enumerate(voltage_combos)}
 
 
 def _build_recovery_spec(
@@ -953,6 +977,12 @@ def _validate_manifest_metadata(
         errors.append(f"manifest.json invalid run_id: {rid!r}")
 
     expected_units = {"voltage": "V", "current": "A", "power": "W", "time": "s"}
+    has_thermal_plan = (
+        isinstance(manifest.get("requested_plan"), dict)
+        and manifest["requested_plan"].get("thermal") is not None
+    )
+    if manifest.get("thermal") is not None or has_thermal_plan:
+        expected_units["temperature"] = "K"
     if manifest.get("units") != expected_units:
         errors.append(
             f"manifest.json units ({manifest.get('units')!r}) must equal canonical SI mapping "
@@ -1413,42 +1443,55 @@ def _validate_manifest_metadata(
 
                 acq_raw = req_plan.get("acquisition")
                 acq_dict = acq_raw if isinstance(acq_raw, dict) else {}
-                adc_mode_raw = acq_dict.get("adc_mode", 0)
-                adc_n_raw = acq_dict.get("adc_n", 1)
-                auto_zero_raw = acq_dict.get("auto_zero", False)
                 adc_meta_valid = True
-                if isinstance(adc_mode_raw, bool) or not isinstance(adc_mode_raw, int):
-                    errors.append(
-                        "manifest.json requested_plan.acquisition.adc_mode invalid: "
-                        f"{adc_mode_raw!r}"
-                    )
-                    adc_meta_valid = False
-                if isinstance(adc_n_raw, bool) or not isinstance(adc_n_raw, int):
-                    errors.append(
-                        f"manifest.json requested_plan.acquisition.adc_n invalid: {adc_n_raw!r}"
-                    )
-                    adc_meta_valid = False
-                if not isinstance(auto_zero_raw, bool):
-                    errors.append(
-                        "manifest.json requested_plan.acquisition.auto_zero invalid: "
-                        f"{auto_zero_raw!r}"
-                    )
-                    adc_meta_valid = False
-                adc_mode_val = adc_mode_raw if adc_meta_valid else 0
-                adc_n_val = adc_n_raw if adc_meta_valid else 1
-                auto_zero_val = auto_zero_raw if isinstance(auto_zero_raw, bool) else False
-                used_adcs: set[int] = set()
-                for t_raw in req_terms_raw:
-                    if t_raw.get("measure_current", True) or t_raw.get("measure_voltage", False):
-                        a_raw = t_raw.get("adc_type", int(ADCType.HSADC))
-                        if not isinstance(a_raw, bool) and isinstance(a_raw, int):
-                            used_adcs.add(a_raw)
-                hsadc_pair = (
-                    (adc_mode_val, adc_n_val) if int(ADCType.HSADC) in used_adcs else (0, 1)
-                )
-                hradc_pair = (
-                    (adc_mode_val, adc_n_val) if int(ADCType.HRADC) in used_adcs else (0, 6)
-                )
+                for int_key in (
+                    "adc_mode",
+                    "adc_n",
+                    "hsadc_mode",
+                    "hsadc_n",
+                    "hradc_mode",
+                    "hradc_n",
+                ):
+                    if int_key in acq_dict and acq_dict[int_key] is not None:
+                        ival = acq_dict[int_key]
+                        if isinstance(ival, bool) or not isinstance(ival, int):
+                            errors.append(
+                                f"manifest.json requested_plan.acquisition.{int_key} invalid: "
+                                f"{ival!r}"
+                            )
+                            adc_meta_valid = False
+                if "auto_zero" in acq_dict and acq_dict["auto_zero"] is not None:
+                    if not isinstance(acq_dict["auto_zero"], bool):
+                        errors.append(
+                            "manifest.json requested_plan.acquisition.auto_zero invalid: "
+                            f"{acq_dict['auto_zero']!r}"
+                        )
+                        adc_meta_valid = False
+
+                resolved_profile = None
+                if adc_meta_valid:
+                    try:
+                        resolved_profile = resolve_acquisition_profile(acq_dict, req_terms_raw)
+                    except ValueError as exc:
+                        errors.append(f"manifest.json requested_plan acquisition invalid: {exc}")
+                        adc_meta_valid = False
+
+                if resolved_profile is not None and "effective_acquisition" in eff_plan:
+                    eff_acq = eff_plan["effective_acquisition"]
+                    if eff_acq != resolved_profile.to_dict():
+                        errors.append(
+                            "manifest.json effective_plan.effective_acquisition "
+                            f"({eff_acq!r}) disagrees with requested_plan "
+                            f"({resolved_profile.to_dict()!r})"
+                        )
+                if resolved_profile is not None:
+                    hsadc_pair = (resolved_profile.hsadc_mode, resolved_profile.hsadc_n)
+                    hradc_pair = (resolved_profile.hradc_mode, resolved_profile.hradc_n)
+                    auto_zero_val = resolved_profile.auto_zero
+                else:
+                    hsadc_pair = (0, 1)
+                    hradc_pair = (0, 6)
+                    auto_zero_val = False
 
                 eff_channels = eff_plan.get("channels")
                 if not isinstance(eff_channels, list) or len(eff_channels) != len(req_terms_raw):
@@ -1652,9 +1695,17 @@ def _validate_manifest_metadata(
                                 f"requested_plan ({exp_pcomp!r})"
                             )
 
-                        t_adc_raw = t_raw.get("adc_type", int(ADCType.HSADC))
+                        t_adc_raw = t_raw.get("adc_type")
                         t_adc: ADCType | None = None
-                        if isinstance(t_adc_raw, bool) or not isinstance(t_adc_raw, int):
+                        if t_adc_raw is None:
+                            if (
+                                resolved_profile is not None
+                                and t_role in resolved_profile.terminal_adcs
+                            ):
+                                t_adc = resolved_profile.terminal_adcs[t_role]
+                            else:
+                                t_adc = ADCType.HSADC
+                        elif isinstance(t_adc_raw, bool) or not isinstance(t_adc_raw, int):
                             err_msg = (
                                 f"manifest.json requested_plan.terminals[{c_idx}].adc_type "
                                 f"invalid: {t_adc_raw!r}"
@@ -1681,9 +1732,20 @@ def _validate_manifest_metadata(
 
                         if t_adc is not None and adc_meta_valid and isinstance(t_filter_raw, bool):
                             exp_adc_pair = hsadc_pair if t_adc == ADCType.HSADC else hradc_pair
+                            exp_adc_src = (
+                                resolved_profile.terminal_adc_sources.get(t_role)
+                                if resolved_profile is not None
+                                else None
+                            )
+                            src_mismatch = (
+                                "adc_source" in ch_obj
+                                and exp_adc_src is not None
+                                and ch_obj.get("adc_source") != exp_adc_src
+                            )
                             if (
                                 ch_obj.get("adc_type") != t_adc.name
                                 or ch_obj.get("adc_type_code") != int(t_adc)
+                                or src_mismatch
                                 or ch_obj.get("adc_integration_mode") != exp_adc_pair[0]
                                 or ch_obj.get("adc_integration_mode_name")
                                 != _ADC_INTEGRATION_MODE_NAMES.get(
@@ -1705,8 +1767,17 @@ def _validate_manifest_metadata(
                         t_raw.get("measure_current", True) or t_raw.get("measure_voltage", False)
                     ):
                         continue
-                    t_adc_v = t_raw.get("adc_type", int(ADCType.HSADC))
-                    if isinstance(t_adc_v, bool) or not isinstance(t_adc_v, int):
+                    t_role_s = str(t_raw.get("role", ""))
+                    t_adc_v = t_raw.get("adc_type")
+                    if t_adc_v is None:
+                        if (
+                            resolved_profile is not None
+                            and t_role_s in resolved_profile.terminal_adcs
+                        ):
+                            t_adc_v = int(resolved_profile.terminal_adcs[t_role_s])
+                        else:
+                            t_adc_v = int(ADCType.HSADC)
+                    elif isinstance(t_adc_v, bool) or not isinstance(t_adc_v, int):
                         err_msg = (
                             f"manifest.json requested_plan.terminals[{t_idx}].adc_type invalid: "
                             f"{t_adc_v!r}"
@@ -1815,6 +1886,35 @@ def _validate_manifest_metadata(
                                     f"requested_plan inner sweep ({exp_wv_cmd!r})"
                                 )
 
+    if "execution_provenance" in manifest:
+        prov = manifest["execution_provenance"]
+        if not isinstance(prov, dict):
+            errors.append("manifest.json execution_provenance must be an object")
+        else:
+            for bkey in ("smu_is_simulated", "mixed_sim_live", "mixed_sim_live_allowed"):
+                if bkey in prov and not isinstance(prov[bkey], bool):
+                    errors.append(
+                        f"manifest.json execution_provenance.{bkey} must be a bool, "
+                        f"got {prov[bkey]!r}"
+                    )
+            if "thermal_is_simulated" in prov and prov["thermal_is_simulated"] is not None:
+                if not isinstance(prov["thermal_is_simulated"], bool):
+                    errors.append(
+                        "manifest.json execution_provenance.thermal_is_simulated must be "
+                        f"a bool or null, got {prov['thermal_is_simulated']!r}"
+                    )
+            if "smu_resource" in prov and not isinstance(prov["smu_resource"], str):
+                errors.append(
+                    "manifest.json execution_provenance.smu_resource must be a string, "
+                    f"got {prov['smu_resource']!r}"
+                )
+            if "thermal_resource" in prov and prov["thermal_resource"] is not None:
+                if not isinstance(prov["thermal_resource"], str):
+                    errors.append(
+                        "manifest.json execution_provenance.thermal_resource must be "
+                        f"a string or null, got {prov['thermal_resource']!r}"
+                    )
+
     return errors
 
 
@@ -1865,6 +1965,18 @@ def _validate_and_resolve_chunk_coords(
     return None, [f"Missing curve coordinates for committed chunk {cid}"]
 
 
+def _rec_thermal_channels_and_ctx(
+    rec: dict[str, Any],
+) -> tuple[tuple[str, ...], dict[str, Any] | None]:
+    th_raw = rec.get("thermal")
+    if not isinstance(th_raw, dict):
+        return (), None
+    chs_raw = th_raw.get("channels")
+    if not isinstance(chs_raw, list) or any(not isinstance(c, str) for c in chs_raw):
+        return (), th_raw
+    return tuple(chs_raw), th_raw
+
+
 def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str] | None:
     """Return canonical CSV column order for a committed chunk record."""
     inner_role, inner_grid, meas_terms, schema, fallback_curves = spec
@@ -1872,6 +1984,7 @@ def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str
     if coords is None:
         return None
     outer_coords, constant_biases = coords
+    th_chs, th_ctx = _rec_thermal_channels_and_ctx(rec)
     empty_parsed = ParsedSweepResult(
         schema=schema,
         raw_text="",
@@ -1891,6 +2004,8 @@ def _expected_chunk_columns(rec: dict[str, Any], spec: RecoverySpec) -> list[str
         parsed=empty_parsed,
         monotonic_s=0.0,
         timestamp_utc="",
+        thermal_channels=th_chs,
+        thermal_context=th_ctx,
     )
     return list(empty_df.columns)
 
@@ -1902,18 +2017,29 @@ def _candidate_column_lists(rec: dict[str, Any], spec: RecoverySpec | None) -> l
     cols = _expected_chunk_columns(rec, spec)
     if cols is None:
         return []
-    candidates: list[list[str]] = [cols]
     rep_col = f"reported_{spec[0]}_V"
-    no_pt = [c for c in cols if c != "is_point_valid"]
-    if no_pt != cols and no_pt not in candidates:
-        candidates.append(no_pt)
-    if rep_col in cols:
-        no_rep = [c for c in cols if c != rep_col]
-        if no_rep not in candidates:
-            candidates.append(no_rep)
-        no_both = [c for c in no_rep if c != "is_point_valid"]
-        if no_both not in candidates:
-            candidates.append(no_both)
+    alarm_cols = {
+        c for c in cols if c.startswith("temp_") and c.endswith(("_alarm_high", "_alarm_low"))
+    }
+    base_variants: list[list[str]] = [cols]
+    if alarm_cols:
+        no_alarm = [c for c in cols if c not in alarm_cols]
+        if no_alarm not in base_variants:
+            base_variants.append(no_alarm)
+    candidates: list[list[str]] = []
+    for base in base_variants:
+        if base not in candidates:
+            candidates.append(base)
+        no_pt = [c for c in base if c != "is_point_valid"]
+        if no_pt != base and no_pt not in candidates:
+            candidates.append(no_pt)
+        if rep_col in base:
+            no_rep = [c for c in base if c != rep_col]
+            if no_rep not in candidates:
+                candidates.append(no_rep)
+            no_both = [c for c in no_rep if c != "is_point_valid"]
+            if no_both not in candidates:
+                candidates.append(no_both)
     return candidates
 
 
@@ -2030,6 +2156,7 @@ def _rebuild_single_chunk_from_raw(
         else 0.0
     )
 
+    th_chs, th_ctx = _rec_thermal_channels_and_ctx(rec)
     df_chunk = build_chunk_dataframe_from_spec(
         chunk_id=cid,
         inner_role=inner_role,
@@ -2041,6 +2168,8 @@ def _rebuild_single_chunk_from_raw(
         parsed=parsed,
         monotonic_s=mono_s,
         timestamp_utc=str(rec.get("completed_utc") or ""),
+        thermal_channels=th_chs,
+        thermal_context=th_ctx,
     )
     row_cap = rec.get("row_count")
     if not isinstance(row_cap, bool) and isinstance(row_cap, int) and len(df_chunk) != row_cap:
@@ -2222,6 +2351,14 @@ def _strict_bool_match(actual: Any, expected: Any) -> bool:
     return bool(actual) is bool(expected)
 
 
+def _strict_nullable_bool_match(actual: Any, expected: Any) -> bool:
+    act_na = bool(pd.isna(actual))
+    exp_na = bool(pd.isna(expected))
+    if act_na or exp_na:
+        return act_na and exp_na
+    return _strict_bool_match(actual, expected)
+
+
 def _strict_int_match(actual: Any, expected: Any) -> bool:
     if isinstance(actual, (bool, np.bool_)) or not isinstance(actual, (int, np.integer)):
         return False
@@ -2391,6 +2528,63 @@ def _compare_csv_chunk_with_rebuilt_raw(
                     f"({exp!r})"
                 )
                 break
+
+    # Cross-check any thermal provenance columns present in rebuilt_df.
+    for col in expected_cols:
+        is_th_col = col in (
+            "set_temperature_K",
+            "heater_output_pct",
+            "thermal_stabilized",
+            "thermal_drift_ok",
+        ) or col.startswith(("meas_temp_", "temp_"))
+        if not is_th_col:
+            continue
+        is_alarm_col = col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low"))
+        if col not in csv_df.columns:
+            if (
+                allow_missing_reported
+                and is_alarm_col
+                and bool(rebuilt_df[col].isna().all())
+            ):
+                continue
+            errors.append(f"CSV missing {col} column for chunk {cid}")
+            continue
+        actual_vals = csv_df[col].tolist()
+        exp_vals = rebuilt_df[col].tolist()
+        if is_alarm_col:
+            for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+                if not _strict_nullable_bool_match(act, exp):
+                    errors.append(
+                        f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with "
+                        f"journal thermal record ({exp!r})"
+                    )
+                    break
+        elif col in ("thermal_stabilized", "thermal_drift_ok") or col.endswith("_valid"):
+            for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+                if not _strict_bool_match(act, exp):
+                    errors.append(
+                        f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with "
+                        f"journal thermal record ({exp!r})"
+                    )
+                    break
+        elif col.endswith("_status") or col.endswith("_utc"):
+            for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+                exp_s = "" if exp is None else str(exp)
+                act_s = "" if (isinstance(act, float) and math.isnan(act)) or act is None else act
+                if not isinstance(act_s, str) or act_s != exp_s:
+                    errors.append(
+                        f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with "
+                        f"journal thermal record ({exp_s!r})"
+                    )
+                    break
+        else:
+            for row_idx, (act, exp) in enumerate(zip(actual_vals, exp_vals)):
+                if not _nums_close_or_both_nan(act, exp, rel_tol=1e-9, abs_tol=1e-9):
+                    errors.append(
+                        f"Chunk {cid} CSV {col} row {row_idx} ({act!r}) disagrees with "
+                        f"journal thermal record ({exp!r})"
+                    )
+                    break
 
     return errors
 
@@ -2896,6 +3090,9 @@ class RunStore:
         compiled: CompiledExperimentPlan,
         inventory: MainframeInventory,
         requested_plan: ExperimentPlan,
+        *,
+        thermal_inventory: Any = None,
+        execution_provenance: dict[str, Any] | None = None,
     ) -> RunStore:
         root = Path(out_root)
         try:
@@ -2931,23 +3128,53 @@ class RunStore:
                 f"Failed creating raw chunk directory {store.raw_dir}: {exc}"
             ) from exc
 
-        manifest = {
+        units_meta: dict[str, str] = {
+            "voltage": "V",
+            "current": "A",
+            "power": "W",
+            "time": "s",
+        }
+        if requested_plan.thermal is not None:
+            units_meta["temperature"] = "K"
+        manifest: dict[str, Any] = {
             "schema_version": 2,
             "run_id": run_dir.name,
             "created_utc": now.isoformat(),
             "pyvar3_version": pyvar3.__version__,
             "git_commit": _detect_pyvar3_git_commit(),
             "working_dir_git_commit": _detect_working_dir_git_commit(),
-            "units": {
-                "voltage": "V",
-                "current": "A",
-                "power": "W",
-                "time": "s",
-            },
+            "units": units_meta,
             "requested_plan": requested_plan.to_dict(),
             "effective_plan": compiled.to_dict(),
             "inventory": inventory.to_dict(),
         }
+        if execution_provenance is not None:
+            manifest["execution_provenance"] = dict(execution_provenance)
+        if requested_plan.thermal is not None:
+            th_meta: dict[str, Any] = {
+                "mode": requested_plan.thermal.mode,
+                "control_loop": requested_plan.thermal.control_loop,
+                "control_channel": requested_plan.thermal.control_channel,
+                "monitor_channels": list(requested_plan.thermal.monitor_channels),
+                "sensor_labels": dict(requested_plan.thermal.sensor_labels),
+                "abort_thermal_policy": requested_plan.thermal.abort_thermal_policy,
+                "inventory": (
+                    thermal_inventory.to_dict()
+                    if thermal_inventory is not None and hasattr(thermal_inventory, "to_dict")
+                    else thermal_inventory
+                ),
+                "junction_temperature_measured": False,
+                "limitations": (
+                    "Temperatures reflect cryostat/stage sensor readings from Lake Shore "
+                    "Model 335, not direct DUT junction temperature."
+                ),
+            }
+            if execution_provenance is not None:
+                if "thermal_is_simulated" in execution_provenance:
+                    th_meta["is_simulated"] = execution_provenance["thermal_is_simulated"]
+                if "thermal_resource" in execution_provenance:
+                    th_meta["resource"] = execution_provenance["thermal_resource"]
+            manifest["thermal"] = th_meta
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         store._manifest_sha256 = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
         store._recovery_spec = _build_recovery_spec(manifest)
@@ -2965,8 +3192,11 @@ class RunStore:
         completed_chunks: int | None = None,
         incomplete_chunks: int | None = None,
         last_chunk_id: Any = _UNSET,
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "run_id": self.run_dir.name,
             "state": state,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
@@ -2985,6 +3215,13 @@ class RunStore:
             "close_errors": list(close_errors),
             "shutdown_report": shutdown_report.to_dict() if shutdown_report else None,
         }
+        if timing_summary is not None:
+            payload["timing_summary"] = timing_summary
+        if thermal_shutdown_report is not None:
+            payload["thermal_shutdown_report"] = thermal_shutdown_report
+        if stabilization_reports is not None:
+            payload["stabilization_reports"] = list(stabilization_reports)
+        return payload
 
     def _write_status(
         self,
@@ -2998,6 +3235,9 @@ class RunStore:
         last_chunk_id: Any = _UNSET,
         on_replace_attempted: Callable[[], None] | None = None,
         on_replaced: Callable[[], None] | None = None,
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         payload = self._build_status_payload(
             state=state,
@@ -3007,6 +3247,9 @@ class RunStore:
             completed_chunks=completed_chunks,
             incomplete_chunks=incomplete_chunks,
             last_chunk_id=last_chunk_id,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         _atomic_write_text(
             self.status_path,
@@ -3099,6 +3342,8 @@ class RunStore:
                 "completed_utc": chunk.completed_utc,
                 "monotonic_s": chunk.monotonic_s,
             }
+            if chunk.thermal_context is not None:
+                pre_rec["thermal"] = chunk.thermal_context
             if chunk.parsed.abort_salvage_framing:
                 pre_rec["abort_salvage_framing"] = True
             is_forensic_abort_readback = (
@@ -3210,6 +3455,8 @@ class RunStore:
             "committed_utc": committed_utc,
             "monotonic_s": chunk.monotonic_s,
         }
+        if chunk.thermal_context is not None:
+            record["thermal"] = chunk.thermal_context
         if chunk.parsed.abort_salvage_framing:
             record["abort_salvage_framing"] = True
         record_body = json.dumps(record, ensure_ascii=False)
@@ -3345,6 +3592,9 @@ class RunStore:
         incomplete_chunks: int,
         last_chunk_id: int | None,
         as_terminal: bool,
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         """Persist status.json while preventing downgrade if post-replace sync fails."""
         prev_completed_state = self._completed_commit_state
@@ -3389,6 +3639,9 @@ class RunStore:
                 last_chunk_id=last_chunk_id,
                 on_replace_attempted=_on_replace_attempted,
                 on_replaced=_on_replaced,
+                timing_summary=timing_summary,
+                thermal_shutdown_report=thermal_shutdown_report,
+                stabilization_reports=stabilization_reports,
             )
         except BaseException:
             if replace_attempted:
@@ -3452,6 +3705,9 @@ class RunStore:
         *,
         shutdown_report: ShutdownReport,
         close_errors: Sequence[str] = (),
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> str:
         """Record verified electrical shutdown state before blocking on user callbacks."""
         self._check_status_mutable("checkpoint shutdown")
@@ -3471,6 +3727,9 @@ class RunStore:
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
                 as_terminal=False,
+                timing_summary=timing_summary,
+                thermal_shutdown_report=thermal_shutdown_report,
+                stabilization_reports=stabilization_reports,
             )
             return "UNKNOWN_OUTPUT_STATE"
         if close_errors:
@@ -3490,6 +3749,9 @@ class RunStore:
                 incomplete_chunks=incomplete_cnt,
                 last_chunk_id=last_cid,
                 as_terminal=False,
+                timing_summary=timing_summary,
+                thermal_shutdown_report=thermal_shutdown_report,
+                stabilization_reports=stabilization_reports,
             )
             return "FAILED"
         self._validate_monotonic_transition("FINALIZING", error=None, allow_completed=False)
@@ -3502,6 +3764,9 @@ class RunStore:
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
             as_terminal=False,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         return "FINALIZING"
 
@@ -3512,6 +3777,9 @@ class RunStore:
         shutdown_report: ShutdownReport,
         error: str | None = None,
         close_errors: Sequence[str] = (),
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> str:
         """Persist or enrich a provisional non-COMPLETED teardown status without sealing."""
         self._check_status_mutable("checkpoint provisional status")
@@ -3552,6 +3820,9 @@ class RunStore:
             incomplete_chunks=incomplete_cnt,
             last_chunk_id=last_cid,
             as_terminal=False,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         return next_state
 
@@ -3915,6 +4186,9 @@ class RunStore:
         shutdown_report: ShutdownReport,
         error: str | None = None,
         close_errors: Sequence[str] = (),
+        timing_summary: dict[str, Any] | None = None,
+        thermal_shutdown_report: dict[str, Any] | None = None,
+        stabilization_reports: Sequence[dict[str, Any]] | None = None,
     ) -> str:
         """Finalize run status, strictly forbidding COMPLETED on incomplete or unsafe runs."""
         self._check_status_mutable("finalize")
@@ -4025,6 +4299,9 @@ class RunStore:
             incomplete_chunks=out_incomplete,
             last_chunk_id=out_last_cid,
             as_terminal=True,
+            timing_summary=timing_summary,
+            thermal_shutdown_report=thermal_shutdown_report,
+            stabilization_reports=stabilization_reports,
         )
         return final_state
 

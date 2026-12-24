@@ -14,6 +14,100 @@ if TYPE_CHECKING:
     from pyvar3.experiment.plan import TerminalMapping
 
 
+def _thermal_row_fields(
+    thermal_channels: Sequence[str],
+    thermal_context: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build deterministic thermal DataFrame columns from an immutable chunk context dict."""
+    if not thermal_channels:
+        return {}
+    ctx = thermal_context if isinstance(thermal_context, dict) else {}
+    sp = ctx.get("set_temperature_k")
+    out: dict[str, Any] = {
+        "set_temperature_K": (
+            float(sp)
+            if sp is not None and not isinstance(sp, bool) and isinstance(sp, (int, float))
+            else math.nan
+        )
+    }
+    readings = ctx.get("readings")
+    rd_map = readings if isinstance(readings, dict) else {}
+    for ch in thermal_channels:
+        r = rd_map.get(ch)
+        if isinstance(r, dict):
+            tv = r.get("temperature_k")
+            out[f"meas_temp_{ch}_K"] = (
+                float(tv)
+                if tv is not None and not isinstance(tv, bool) and isinstance(tv, (int, float))
+                else math.nan
+            )
+            st_raw = r.get("status_code")
+            out[f"temp_{ch}_status"] = str(st_raw) if st_raw is not None else "MISSING"
+            out[f"temp_{ch}_valid"] = bool(r.get("is_valid", False))
+            al_hi_raw = r.get("alarm_high")
+            al_lo_raw = r.get("alarm_low")
+            out[f"temp_{ch}_alarm_high"] = al_hi_raw if isinstance(al_hi_raw, bool) else pd.NA
+            out[f"temp_{ch}_alarm_low"] = al_lo_raw if isinstance(al_lo_raw, bool) else pd.NA
+            age_raw = r.get("age_s")
+            out[f"temp_{ch}_age_s"] = (
+                float(age_raw)
+                if age_raw is not None
+                and not isinstance(age_raw, bool)
+                and isinstance(age_raw, (int, float))
+                else math.nan
+            )
+            utc_raw = r.get("timestamp_utc")
+            out[f"temp_{ch}_utc"] = str(utc_raw) if utc_raw is not None else ""
+            mono_raw = r.get("monotonic_s")
+            out[f"temp_{ch}_monotonic_s"] = (
+                float(mono_raw)
+                if mono_raw is not None
+                and not isinstance(mono_raw, bool)
+                and isinstance(mono_raw, (int, float))
+                else math.nan
+            )
+        else:
+            out[f"meas_temp_{ch}_K"] = math.nan
+            out[f"temp_{ch}_status"] = "MISSING"
+            out[f"temp_{ch}_valid"] = False
+            out[f"temp_{ch}_alarm_high"] = pd.NA
+            out[f"temp_{ch}_alarm_low"] = pd.NA
+            out[f"temp_{ch}_age_s"] = math.nan
+            out[f"temp_{ch}_utc"] = ""
+            out[f"temp_{ch}_monotonic_s"] = math.nan
+
+    htr = ctx.get("heater_output_pct")
+    out["heater_output_pct"] = (
+        float(htr)
+        if htr is not None and not isinstance(htr, bool) and isinstance(htr, (int, float))
+        else math.nan
+    )
+    out["thermal_stabilized"] = bool(ctx.get("thermal_stabilized", False))
+    out["thermal_drift_ok"] = bool(ctx.get("thermal_drift_ok", False))
+    return out
+
+
+def _thermal_column_names(thermal_channels: Sequence[str]) -> list[str]:
+    if not thermal_channels:
+        return []
+    cols = ["set_temperature_K"]
+    for ch in thermal_channels:
+        cols.extend(
+            [
+                f"meas_temp_{ch}_K",
+                f"temp_{ch}_status",
+                f"temp_{ch}_valid",
+                f"temp_{ch}_alarm_high",
+                f"temp_{ch}_alarm_low",
+                f"temp_{ch}_age_s",
+                f"temp_{ch}_utc",
+                f"temp_{ch}_monotonic_s",
+            ]
+        )
+    cols.extend(["heater_output_pct", "thermal_stabilized", "thermal_drift_ok"])
+    return cols
+
+
 def build_chunk_dataframe_from_spec(
     *,
     chunk_id: int,
@@ -26,8 +120,11 @@ def build_chunk_dataframe_from_spec(
     parsed: ParsedSweepResult,
     monotonic_s: float,
     timestamp_utc: str,
+    thermal_channels: Sequence[str] = (),
+    thermal_context: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Convert ParsedSweepResult into a scientifically explicit DataFrame."""
+    thermal_fields = _thermal_row_fields(thermal_channels, thermal_context)
     rows: list[dict[str, Any]] = []
     for p in parsed.points:
         cmd_inner_v = (
@@ -78,6 +175,8 @@ def build_chunk_dataframe_from_spec(
                 )
                 row[f"meas_{role}_t_s"] = t_tok.numeric_value if (t_tok and ts_ok) else math.nan
 
+        if thermal_fields:
+            row.update(thermal_fields)
         rows.append(row)
 
     if not rows:
@@ -106,9 +205,18 @@ def build_chunk_dataframe_from_spec(
             )
             if timestamps_enabled:
                 cols.append(f"meas_{term.role}_t_s")
-        return pd.DataFrame(columns=cols)
+        cols.extend(_thermal_column_names(thermal_channels))
+        empty_df = pd.DataFrame(columns=cols)
+        for col in cols:
+            if col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+                empty_df[col] = empty_df[col].astype("boolean")
+        return empty_df
 
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    for col in df.columns:
+        if col.startswith("temp_") and col.endswith(("_alarm_high", "_alarm_low")):
+            df[col] = df[col].astype("boolean")
+    return df
 
 
 def build_chunk_dataframe(
@@ -119,6 +227,7 @@ def build_chunk_dataframe(
     *,
     monotonic_s: float,
     timestamp_utc: str,
+    thermal_context: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Convert ParsedSweepResult into a scientifically explicit DataFrame.
 
@@ -127,6 +236,9 @@ def build_chunk_dataframe(
     separate columns and never overwrite one another.
     """
     meas_terms = [t for t in compiled.plan.terminals if t.measure_current or t.measure_voltage]
+    thermal_channels: Sequence[str] = (
+        compiled.plan.thermal.monitor_channels if compiled.plan.thermal is not None else ()
+    )
     return build_chunk_dataframe_from_spec(
         chunk_id=chunk_id,
         inner_role=compiled.plan.inner_sweep.role,
@@ -138,4 +250,6 @@ def build_chunk_dataframe(
         parsed=parsed,
         monotonic_s=monotonic_s,
         timestamp_utc=timestamp_utc,
+        thermal_channels=thermal_channels,
+        thermal_context=thermal_context,
     )

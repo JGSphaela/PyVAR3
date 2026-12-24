@@ -7,13 +7,15 @@ Multi-parameter sweep measurement tool for semiconductor device characterization
 > [!IMPORTANT] Hardware Qualification Status
 > The v2 P0 core in PR `#13` is currently verified **offline** against the `E5260-90010` (Ed. 4)-grounded FLEX simulator (`sim://e5270b`, `sim://b1500`, `sim://e5270b-resistor`). Physical E5270B lab PC qualification (`probe`, sacrificial resistor `hil-resistor`, golden captures, and reference MOSFET checks) is the next hardware bring-up gate on Windows.
 
-## Features (PR 1 of 3 — Headless P0 Core)
+## Features (PR 1–2 — Headless Core, Speed Presets & Model 335 Thermal Control)
 
 - **E5270B & B1500 FLEX Backends** (`CM 0` auto-cal suppression, comma-separated `FL`, standalone `FMT 21,1` / `11,1` / `1` / `5` / `15` / `25`, strict `StatusFlag` bitmask parsing & `199.999E+99` sentinel quarantine)
+- **EasyEXPERT Speed Presets & `VAR2` Feasibility (`#2`, `#8`)** — `fast` / `balanced` / `precision` presets (`WAT` settling always preserved), independent `hsadc_*` / `hradc_*` mixed-ADC overrides, unchanged-bias `DV` elision, per-stage `SweepTimingSummary`, `docs/var2_feasibility.md`, and `pyvar3 benchmark` harness
+- **Lake Shore Model 335 Thermal Control (`#9`)** — single-owner VISA backend, read-only `probe-thermal`, Kelvin unit & `TLIMIT` validation, zero-I/O cached `ThermalMonitor`, continuous-dwell `ThermalStabilizer` (error + OLS slope + freshness + ramp-done), separate electrical vs. thermal abort policies (`hold_current` default), `sim://model335` emulator, and `"junction_temperature_measured": false` provenance
 - **Pre-Energize `PlanCompiler`** — validates module capabilities (`E5281B` `1 nA` min vs. `E5287A` `10 pA` / verified-ASU `1 pA`), `Icomp` derating, `>42 V` interlocks, differential stress, resolved default compliance, ADC `AIT` bounds, and `1,001`/`10,001` step caps *before* sending `CN`
 - **Exclusive Session, Active Interrupt & Persistent `SafetyLatch`** — standalone `XE` + out-of-band `read_stb()` polling, `AB` → VISA Device Clear escalation, `IN` → bare `CL` → strict full-slot `LOP?`/`WZ?`/`ERR?` verification, and per-resource `UNKNOWN_OUTPUT_STATE` disk persistence
-- **Durable Streaming `RunStore`** — chunked JSONL checkpoints, raw SHA-256 checksums, NTFS-safe atomic writes, explicit separation of commanded `set_*_V` vs. measured `meas_*`, and torn CSV / raw-chunk recovery
-- **3-Layer Offline Simulator & HIL Bring-Up CLI** — `probe`, `validate`, `run`, `hil-resistor`, `capture-golden`, `recover`, and `safe-shutdown`
+- **Durable Streaming `RunStore`** — chunked JSONL checkpoints, raw SHA-256 checksums, NTFS-safe atomic writes, explicit separation of commanded `set_*_V` vs. measured `meas_*`, thermal provenance columns, and torn CSV / raw-chunk recovery
+- **3-Layer Offline Simulator & HIL Bring-Up CLI** — `probe`, `probe-thermal`, `validate`, `run`, `benchmark`, `hil-resistor`, `capture-golden`, `recover`, and `safe-shutdown`
 
 ## Installation
 
@@ -45,6 +47,16 @@ pyvar3 probe --resource sim://e5270b --backend e5270b --out hw_inventory.json
 pyvar3 hil-resistor --resource sim://e5270b-resistor --force-slot 4 --sense-slot 5 \
   --expected-ohms 1000 --confirm-sacrificial-load --out-dir hil_runs
 
+# Read-only Model 335 identity, sensor unit, loop mapping & TLIMIT probe
+pyvar3 probe-thermal --resource sim://model335
+
+# Coupled multi-temperature NMOS Id-Vg sweep offline
+pyvar3 run examples/plans/e5270b_nmos_idvg_cryo_thermal.json \
+  --resource sim://e5270b --thermal-resource sim://model335-fast --out-dir runs
+
+# Offline speed/noise benchmark across fast/balanced/precision/legacy_v1
+pyvar3 benchmark --resource sim://e5270b --backend e5270b --out-dir bench_runs --repeats 2
+
 # Recover or inspect a RunStore directory / clear a latched fault after verified safe shutdown
 pyvar3 recover <run_dir> --export-csv recovered.csv
 pyvar3 safe-shutdown --resource <VISA_RESOURCE> --backend e5270b
@@ -53,6 +65,8 @@ pyvar3 safe-shutdown --resource <VISA_RESOURCE> --backend e5270b
 Preset E5270B plans live in `examples/plans/`:
 - `examples/plans/e5270b_resistor_check.json`
 - `examples/plans/e5270b_nmos_idvg.json`
+- `examples/plans/e5270b_nmos_idvg_fast_preset.json`
+- `examples/plans/e5270b_nmos_idvg_cryo_thermal.json`
 - `examples/plans/e5270b_pmos_idvg.json`
 - `examples/plans/e5270b_nmos_idvd_vsub.json`
 
@@ -125,8 +139,8 @@ pytest tests/ -m "not gui and not hardware" -v --cov=pyvar3 --cov-report=term-mi
 
 ## Roadmap
 
-- **PR 1 (Current — `#4`, `#5`, `#6`, `#7`, `#10`, `#12` offline scope):** Headless P0 core, safety lifecycle, E5270B support, simulator & HIL kit
-- **PR 2 (Milestone 4 — `#2`, `#8`, `#9`):** EasyEXPERT speed presets, `VAR2` feasibility benchmark, Lakeshore Model 335 thermal control
+- **PR 1 (Merged on `main` — `#4`, `#5`, `#6`, `#7`, `#10`, `#12` offline scope):** Headless P0 core, safety lifecycle, E5270B support, simulator & HIL kit
+- **PR 2 (Current — `#2`, `#8`, `#9` offline scope):** EasyEXPERT speed presets, mixed-ADC overrides, `VAR2` feasibility report (`docs/var2_feasibility.md`), `pyvar3 benchmark`, Lake Shore Model 335 thermal control & simulator
 - **PR 3 (Milestones 5–6 — `#11` + docs):** PySide6 + `pyqtgraph` live GUI, v2 profiles, Windows lab bring-up runbook
 
 ## License

@@ -2748,3 +2748,44 @@ def test_rereview_partial_poll_preserves_completed_readings_immutably() -> None:
         finally:
             tr.query = orig_query  # type: ignore[method-assign]
             mon.stop(timeout_s=2.0)
+
+
+@pytest.mark.parametrize("bad_field", ["krdg", "rdgst"])
+def test_rereview_malformed_krdg_or_rdgst_still_queries_and_records_alarm(
+    bad_field: str,
+) -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        f"sim://m335-malformed-{bad_field}", transport_factory=lambda _r, _t: tr
+    )
+    orig_query = tr.query
+    alarm_queries = 0
+
+    def _query(cmd: str) -> str:
+        nonlocal alarm_queries
+        c = cmd.strip()
+        if c == "KRDG? A" and bad_field == "krdg":
+            return "ERR_TEMP"
+        if c == "RDGST? A" and bad_field == "rdgst":
+            return "ERR_STATUS"
+        if c == "ALARMST? A":
+            alarm_queries += 1
+            return "1,0"
+        return orig_query(cmd)
+
+    tr.query = _query  # type: ignore[method-assign]
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        mon = ThermalMonitor(backend, monitor_channels=("A",), poll_interval_s=0.02)
+        mon.start()
+        try:
+            snap = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
+            assert snap is not None and snap.comm_ok is False
+            assert alarm_queries >= 1
+            assert dict(snap.readings) == {}
+            assert snap.observed_alarms == {"A": (True, False)}
+            assert "A" in snap.observed_alarm_intervals
+        finally:
+            tr.query = orig_query  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)

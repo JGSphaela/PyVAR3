@@ -397,21 +397,21 @@ def _check_thermal_snapshot(
                 reason=f"Missing control sensor {th.control_channel}",
                 is_stale=True,
             )
-        if obs_drift_msg is not None:
-            return _ThermalCheckResult(
-                heater_fault=None,
-                fresh_and_valid=True,
-                drift_ok=False,
-                reason=obs_drift_msg,
-                is_stale=False,
-                drift_fault=obs_drift_msg,
-            )
     if unknown_alarm_msg is not None:
         return _ThermalCheckResult(
             heater_fault=None,
             fresh_and_valid=False,
             drift_ok=False,
             reason=unknown_alarm_msg,
+            is_stale=False,
+            drift_fault=obs_drift_msg,
+        )
+    if setpoint_k is not None and obs_drift_msg is not None:
+        return _ThermalCheckResult(
+            heater_fault=None,
+            fresh_and_valid=True,
+            drift_ok=False,
+            reason=obs_drift_msg,
             is_stale=False,
             drift_fault=obs_drift_msg,
         )
@@ -3298,7 +3298,7 @@ class SweepEngine:
                                                     pre_chk.reason or "Invalid thermal reading"
                                                 )
                                             pre_drift_ok = False
-                                        elif pre_chk.alarm_fault is not None:
+                                        if pre_chk.alarm_fault is not None:
                                             if (
                                                 is_controlled_thermal
                                                 or th_cfg.missing_data_policy == "fail"
@@ -3306,10 +3306,25 @@ class SweepEngine:
                                             ):
                                                 raise ThermalFaultError(pre_chk.alarm_fault)
                                             pre_drift_ok = False
-                                        elif not pre_chk.drift_ok:
+                                        pre_has_confirmed_drift = (
+                                            pre_chk.drift_fault is not None
+                                            or (
+                                                pre_chk.fresh_and_valid
+                                                and not pre_chk.drift_ok
+                                            )
+                                        )
+                                        pre_drift_exc_msg = (
+                                            pre_chk.drift_fault
+                                            if pre_chk.drift_fault is not None
+                                            else pre_chk.reason
+                                        )
+                                        if (
+                                            pre_chk.alarm_fault is None
+                                            and pre_has_confirmed_drift
+                                        ):
                                             if th_cfg.drift_during_sweep_policy == "fail":
                                                 raise ThermalFaultError(
-                                                    pre_chk.reason
+                                                    pre_drift_exc_msg
                                                     or "Thermal drift exceeded tolerance"
                                                 )
                                             if (
@@ -3368,7 +3383,7 @@ class SweepEngine:
                                                 and retries_left <= 0
                                             ):
                                                 raise ThermalFaultError(
-                                                    pre_chk.reason
+                                                    pre_drift_exc_msg
                                                     or "Thermal drift persisted after max retries"
                                                 )
                                             pre_drift_ok = False

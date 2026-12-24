@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -2783,9 +2784,102 @@ def test_rereview_malformed_krdg_or_rdgst_still_queries_and_records_alarm(
             snap = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
             assert snap is not None and snap.comm_ok is False
             assert alarm_queries >= 1
-            assert dict(snap.readings) == {}
+            if bad_field == "krdg":
+                assert set(snap.readings.keys()) == {"A"}
+                r_a = snap.readings["A"]
+                assert math.isnan(r_a.temperature_k)
+                assert r_a.is_valid is False
+                assert r_a.raw_status_code == 0
+                assert r_a.alarm_known is True
+                assert r_a.alarm_high is True
+                assert r_a.alarm_low is False
+            else:
+                assert dict(snap.readings) == {}
             assert snap.observed_alarms == {"A": (True, False)}
             assert "A" in snap.observed_alarm_intervals
+        finally:
+            tr.query = orig_query  # type: ignore[method-assign]
+            mon.stop(timeout_s=2.0)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["krdg_a_alarm_b", "krdg_a_heater_short", "setp_heater_short"],
+)
+def test_rereview_malformed_parse_continues_to_other_channel_and_heater_status(
+    case: str,
+) -> None:
+    emu = Model335Emulator(initial_temp_k=300.0)
+    tr = MockVisaTransport(emu)
+    backend = Model335Backend(
+        f"sim://m335-parse-cont-{case}", transport_factory=lambda _r, _t: tr
+    )
+    orig_query = tr.query
+    seen_queries: list[str] = []
+    armed = {"on": False}
+
+    def _query(cmd: str) -> str:
+        c = cmd.strip()
+        if not armed["on"]:
+            return orig_query(cmd)
+        seen_queries.append(c)
+        if case == "krdg_a_alarm_b":
+            if c == "KRDG? A":
+                return "ERR_TEMP"
+            if c == "RDGST? A":
+                return "0"
+            if c == "ALARMST? A":
+                return "0,0"
+            if c == "KRDG? B":
+                return "301.0"
+            if c == "RDGST? B":
+                return "0"
+            if c == "ALARMST? B":
+                return "1,0"
+        elif case == "krdg_a_heater_short":
+            if c == "KRDG? A":
+                return "ERR_TEMP"
+            if c == "ALARMST? A":
+                return "0,0"
+            if c == "ALARMST? B":
+                return "0,0"
+            if c == "HTRST? 1":
+                return "2"
+        elif case == "setp_heater_short":
+            if c == "SETP? 1":
+                return "BAD_SETP"
+            if c == "HTRST? 1":
+                return "2"
+        return orig_query(cmd)
+
+    tr.query = _query  # type: ignore[method-assign]
+    with backend:
+        backend.discover_inventory(query_heater_status=True)
+        armed["on"] = True
+        mon = ThermalMonitor(backend, monitor_channels=("A", "B"), poll_interval_s=0.02)
+        mon.start()
+        try:
+            snap = mon.wait_for_fresh_snapshot(after_sequence_id=0, timeout_s=2.0)
+            assert snap is not None and snap.comm_ok is False
+            assert "HTRST? 1" in seen_queries
+            if case == "krdg_a_alarm_b":
+                assert "ALARMST? B" in seen_queries
+                assert set(snap.readings.keys()) == {"A", "B"}
+                r_a = snap.readings["A"]
+                assert math.isnan(r_a.temperature_k)
+                assert r_a.is_valid is False
+                assert r_a.raw_status_code == 0
+                assert r_a.alarm_known is True
+                assert r_a.alarm_high is False
+                assert r_a.alarm_low is False
+                r_b = snap.readings["B"]
+                assert r_b.temperature_k == pytest.approx(301.0)
+                assert r_b.is_valid is True
+                assert r_b.alarm_high is True
+                assert snap.observed_alarms == {"B": (True, False)}
+                assert "B" in snap.observed_alarm_intervals
+            else:
+                assert snap.heater_status == mc.HeaterStatus.SHORT
         finally:
             tr.query = orig_query  # type: ignore[method-assign]
             mon.stop(timeout_s=2.0)

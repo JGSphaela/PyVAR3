@@ -1582,6 +1582,7 @@ class Model335Backend:
             self._last_poll_observed_control_mapping = None
             readings: dict[str, ThermalReading] = {}
 
+            first_parse_err: ProtocolError | None = None
             for raw_ch in monitor_channels:
                 ch = mc.normalize_channel(raw_ch)
                 (
@@ -1600,14 +1601,31 @@ class Model335Backend:
                     st_done_perf_ns,
                     _st_utc,
                 ) = self._query_timed(mc.cmd_reading_status(ch), transport=pinned)
-                parse_err: Exception | None = None
+                code: int | None = None
+                flags = mc.ThermalReadingStatusFlag.NONE
+                st_ok = False
+                temp_val: float | None = None
                 provisional_reading: ThermalReading | None = None
                 try:
                     code, flags, st_ok = mc.parse_reading_status(raw_st)
+                except ProtocolError as exc:
+                    if first_parse_err is None:
+                        first_parse_err = exc
+                try:
                     temp_val = mc.parse_float_reading(raw_k, label=f"KRDG? {ch}")
-                    valid = st_ok and math.isfinite(temp_val) and temp_val > 0.0
-                    # Persist completed KRDG?/RDGST? before ALARMST? so an alarm query
-                    # failure never drops definite excursion or invalid-status evidence.
+                except ProtocolError as exc:
+                    if first_parse_err is None:
+                        first_parse_err = exc
+                if code is not None:
+                    valid = (
+                        st_ok
+                        and temp_val is not None
+                        and math.isfinite(temp_val)
+                        and temp_val > 0.0
+                    )
+                    # Persist completed RDGST? (and KRDG? when parsed) before ALARMST?
+                    # so an alarm query failure or malformed KRDG? never drops
+                    # definite excursion or valid status evidence.
                     provisional_reading = ThermalReading(
                         channel=ch,
                         sensor_label=labels.get(ch, f"cryostat_sensor_{ch}"),
@@ -1631,8 +1649,6 @@ class Model335Backend:
                         status_completed_perf_ns=st_done_perf_ns,
                     )
                     self._last_poll_observed_readings[ch] = provisional_reading
-                except Exception as exc:
-                    parse_err = exc
                 (
                     raw_al,
                     al_start_s,
@@ -1641,59 +1657,91 @@ class Model335Backend:
                     al_done_perf_ns,
                     _al_utc,
                 ) = self._query_timed(mc.cmd_query_alarm_status(ch), transport=pinned)
-                alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
-                if alarm_high or alarm_low:
-                    self._last_poll_observed_alarms[ch] = (alarm_high, alarm_low)
-                    self._last_poll_observed_alarm_intervals[ch] = (
-                        al_start_s,
-                        al_start_perf_ns,
-                        al_done_s,
-                        al_done_perf_ns,
-                    )
-                if parse_err is not None:
-                    raise parse_err
-                assert provisional_reading is not None
-                reading = replace(
-                    provisional_reading,
-                    alarm_high=alarm_high,
-                    alarm_low=alarm_low,
-                    alarm_known=True,
-                    alarm_started_monotonic_s=al_start_s,
-                    alarm_completed_monotonic_s=al_done_s,
-                    alarm_started_perf_ns=al_start_perf_ns,
-                    alarm_completed_perf_ns=al_done_perf_ns,
-                )
-                readings[ch] = reading
-                self._last_poll_observed_readings[ch] = reading
+                alarm_high: bool | None = None
+                alarm_low: bool | None = None
+                try:
+                    alarm_high, alarm_low = mc.parse_alarm_status(raw_al)
+                except ProtocolError as exc:
+                    if first_parse_err is None:
+                        first_parse_err = exc
+                if alarm_high is not None and alarm_low is not None:
+                    if alarm_high or alarm_low:
+                        self._last_poll_observed_alarms[ch] = (alarm_high, alarm_low)
+                        self._last_poll_observed_alarm_intervals[ch] = (
+                            al_start_s,
+                            al_start_perf_ns,
+                            al_done_s,
+                            al_done_perf_ns,
+                        )
+                    if provisional_reading is not None:
+                        reading = replace(
+                            provisional_reading,
+                            alarm_high=alarm_high,
+                            alarm_low=alarm_low,
+                            alarm_known=True,
+                            alarm_started_monotonic_s=al_start_s,
+                            alarm_completed_monotonic_s=al_done_s,
+                            alarm_started_perf_ns=al_start_perf_ns,
+                            alarm_completed_perf_ns=al_done_perf_ns,
+                        )
+                        self._last_poll_observed_readings[ch] = reading
+                        if temp_val is not None:
+                            readings[ch] = reading
 
-            ctrl_mode, ctrl_in, _pu = mc.parse_outmode(
-                self._query(mc.cmd_query_outmode(lp), transport=pinned)
-            )
-            if ctrl_mode in (
-                mc.OutputControlMode.MONITOR_OUT,
-                mc.OutputControlMode.WARMUP_SUPPLY,
-            ):
-                self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
-            if ctrl_in == mc.ControlInputChannel.A:
-                ctrl_ch: str | None = "A"
-            elif ctrl_in == mc.ControlInputChannel.B:
-                ctrl_ch = "B"
-            else:
-                ctrl_ch = None
-            self._last_poll_observed_control_mapping = (ctrl_mode, ctrl_ch)
+            ctrl_mode: mc.OutputControlMode | None = None
+            ctrl_ch: str | None = None
+            raw_outmode = self._query(mc.cmd_query_outmode(lp), transport=pinned)
+            try:
+                ctrl_mode, ctrl_in, _pu = mc.parse_outmode(raw_outmode)
+                if ctrl_mode in (
+                    mc.OutputControlMode.MONITOR_OUT,
+                    mc.OutputControlMode.WARMUP_SUPPLY,
+                ):
+                    self._invalidate_loop_evidence_locked(lp, expected_gen=observed_gen)
+                if ctrl_in == mc.ControlInputChannel.A:
+                    ctrl_ch = "A"
+                elif ctrl_in == mc.ControlInputChannel.B:
+                    ctrl_ch = "B"
+                else:
+                    ctrl_ch = None
+                self._last_poll_observed_control_mapping = (ctrl_mode, ctrl_ch)
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
 
-            setp_val = mc.parse_float_reading(
-                self._query(mc.cmd_query_setpoint(lp), transport=pinned), label=f"SETP? {lp}"
-            )
-            ramp_en, ramp_rate = mc.parse_ramp(
-                self._query(mc.cmd_query_ramp(lp), transport=pinned)
-            )
-            is_ramping = mc.parse_ramp_status(
-                self._query(mc.cmd_query_ramp_status(lp), transport=pinned)
-            )
-            h_rng = mc.parse_heater_range(
-                self._query(mc.cmd_query_range(lp), transport=pinned)
-            )
+            raw_setp = self._query(mc.cmd_query_setpoint(lp), transport=pinned)
+            setp_val: float | None = None
+            try:
+                setp_val = mc.parse_float_reading(raw_setp, label=f"SETP? {lp}")
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
+
+            raw_ramp = self._query(mc.cmd_query_ramp(lp), transport=pinned)
+            ramp_en: bool | None = None
+            ramp_rate: float | None = None
+            try:
+                ramp_en, ramp_rate = mc.parse_ramp(raw_ramp)
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
+
+            raw_ramp_st = self._query(mc.cmd_query_ramp_status(lp), transport=pinned)
+            is_ramping: bool | None = None
+            try:
+                is_ramping = mc.parse_ramp_status(raw_ramp_st)
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
+
+            raw_rng = self._query(mc.cmd_query_range(lp), transport=pinned)
+            h_rng: int | None = None
+            try:
+                h_rng = mc.parse_heater_range(raw_rng)
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
+
             (
                 raw_htr,
                 htr_start_s,
@@ -1702,13 +1750,32 @@ class Model335Backend:
                 htr_done_perf_ns,
                 _htr_utc,
             ) = self._query_timed(mc.cmd_query_heater_output(lp), transport=pinned)
-            h_pct = mc.parse_float_reading(raw_htr, label=f"HTR? {lp}")
-            h_st = mc.parse_heater_status(
-                self._query(mc.cmd_query_heater_status(lp), transport=pinned)
-            )
-            if h_st != mc.HeaterStatus.NO_ERROR:
-                self._latched_heater_status[lp] = h_st
+            h_pct: float | None = None
+            try:
+                h_pct = mc.parse_float_reading(raw_htr, label=f"HTR? {lp}")
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
+
+            raw_hst = self._query(mc.cmd_query_heater_status(lp), transport=pinned)
+            try:
+                h_st = mc.parse_heater_status(raw_hst)
+                if h_st != mc.HeaterStatus.NO_ERROR:
+                    self._latched_heater_status[lp] = h_st
+            except ProtocolError as exc:
+                if first_parse_err is None:
+                    first_parse_err = exc
             eff_h_st = self._latched_heater_status[lp]
+
+            if first_parse_err is not None:
+                raise first_parse_err
+            assert ctrl_mode is not None
+            assert setp_val is not None
+            assert ramp_en is not None
+            assert ramp_rate is not None
+            assert is_ramping is not None
+            assert h_rng is not None
+            assert h_pct is not None
 
             with self._verified_cache_lock:
                 inv = self._inventory

@@ -337,46 +337,69 @@ def _check_thermal_snapshot(
         )
     alarm_msg: str | None = None
     unknown_alarm_msg: str | None = None
+    invalid_reason: str | None = None
+    invalid_is_stale = False
     for ch in th.monitor_channels:
         r = snap.readings.get(ch)
+        obs_al = snap.observed_alarms.get(ch)
         if r is None:
-            return _ThermalCheckResult(
-                heater_fault=None,
-                fresh_and_valid=False,
-                drift_ok=False,
-                reason=f"Missing thermal reading for sensor {ch}",
-                is_stale=True,
-                drift_fault=obs_drift_msg,
-            )
-        if not r.is_valid or r.raw_status_code != 0:
-            return _ThermalCheckResult(
-                heater_fault=None,
-                fresh_and_valid=False,
-                drift_ok=False,
-                reason=f"Sensor {ch} invalid status {r.raw_status_code:03d}",
-                is_stale=False,
-                drift_fault=obs_drift_msg,
-            )
-        age_s = max(0.0, now_s - r.monotonic_s)
-        if age_s > th.max_chunk_sample_age_s:
-            return _ThermalCheckResult(
-                heater_fault=None,
-                fresh_and_valid=False,
-                drift_ok=False,
-                reason=(
-                    f"Sensor {ch} reading age {age_s:.2f}s exceeds max_chunk_sample_age_s "
-                    f"({th.max_chunk_sample_age_s:.2f}s)"
-                ),
-                is_stale=True,
-                drift_fault=obs_drift_msg,
-            )
-        if r.alarm_active and alarm_msg is None:
-            alarm_msg = (
-                f"Model 335 sensor {ch} active temperature alarm "
-                f"(high={int(r.alarm_high)}, low={int(r.alarm_low)})"
-            )
+            if invalid_reason is None:
+                invalid_reason = f"Missing thermal reading for sensor {ch}"
+                invalid_is_stale = True
+            if obs_al is not None and (obs_al[0] or obs_al[1]) and alarm_msg is None:
+                alarm_msg = (
+                    f"Model 335 sensor {ch} active temperature alarm "
+                    f"(high={int(obs_al[0])}, low={int(obs_al[1])})"
+                )
+            continue
+        if r.alarm_active:
+            if alarm_msg is None:
+                alarm_msg = (
+                    f"Model 335 sensor {ch} active temperature alarm "
+                    f"(high={int(r.alarm_high)}, low={int(r.alarm_low)})"
+                )
+        elif obs_al is not None and (obs_al[0] or obs_al[1]):
+            if alarm_msg is None:
+                alarm_msg = (
+                    f"Model 335 sensor {ch} active temperature alarm "
+                    f"(high={int(obs_al[0])}, low={int(obs_al[1])})"
+                )
         elif not r.alarm_known and unknown_alarm_msg is None:
             unknown_alarm_msg = f"Sensor {ch} alarm status unknown"
+        if not r.is_valid or r.raw_status_code != 0:
+            if invalid_reason is None:
+                invalid_reason = f"Sensor {ch} invalid status {r.raw_status_code:03d}"
+                invalid_is_stale = False
+            continue
+        age_s = max(0.0, now_s - r.monotonic_s)
+        if age_s > th.max_chunk_sample_age_s:
+            if invalid_reason is None:
+                invalid_reason = (
+                    f"Sensor {ch} reading age {age_s:.2f}s exceeds max_chunk_sample_age_s "
+                    f"({th.max_chunk_sample_age_s:.2f}s)"
+                )
+                invalid_is_stale = True
+            continue
+    if invalid_reason is not None:
+        return _ThermalCheckResult(
+            heater_fault=None,
+            fresh_and_valid=False,
+            drift_ok=False,
+            reason=alarm_msg or invalid_reason,
+            is_stale=(invalid_is_stale if alarm_msg is None else False),
+            alarm_fault=alarm_msg,
+            drift_fault=obs_drift_msg,
+        )
+    if unknown_alarm_msg is not None:
+        return _ThermalCheckResult(
+            heater_fault=None,
+            fresh_and_valid=False,
+            drift_ok=False,
+            reason=alarm_msg or unknown_alarm_msg,
+            is_stale=False,
+            alarm_fault=alarm_msg,
+            drift_fault=obs_drift_msg,
+        )
     if alarm_msg is not None:
         return _ThermalCheckResult(
             heater_fault=None,
@@ -397,15 +420,6 @@ def _check_thermal_snapshot(
                 reason=f"Missing control sensor {th.control_channel}",
                 is_stale=True,
             )
-    if unknown_alarm_msg is not None:
-        return _ThermalCheckResult(
-            heater_fault=None,
-            fresh_and_valid=False,
-            drift_ok=False,
-            reason=unknown_alarm_msg,
-            is_stale=False,
-            drift_fault=obs_drift_msg,
-        )
     if setpoint_k is not None and obs_drift_msg is not None:
         return _ThermalCheckResult(
             heater_fault=None,
